@@ -1,12 +1,15 @@
 pub mod config;
+pub mod doctor;
 pub mod endpoint;
 pub mod ingress;
+pub mod ipc;
 pub mod net_bypass;
 pub mod pool;
 pub mod protocol;
+pub mod service;
 pub mod stun;
 
-use std::{collections::BTreeMap, net::SocketAddr, str::FromStr, sync::Arc};
+use std::{collections::BTreeMap, net::SocketAddr, str::FromStr, sync::Arc, time::Duration};
 
 use anyhow::Result;
 use tokio::task::JoinHandle;
@@ -30,6 +33,7 @@ pub struct XlinkRuntime {
     pub pool: Arc<PeerPool>,
     pub socks5_addr: Option<SocketAddr>,
     pub bound_forwards: Vec<(String, SocketAddr)>,
+    config: XlinkConfig,
     tasks: Vec<JoinHandle<()>>,
 }
 
@@ -89,12 +93,45 @@ impl XlinkRuntime {
             }));
         }
 
+        // Background peer auto-connect & UDP NAT hole-punching keep-warm reconciler:
+        // Periodically dials disconnected peers so mutual Cone NATs punch simultaneously without a relay
+        // and router UDP NAT mapping tables never expire while idle.
+        if !cfg.node.loopback_only && cfg.node.auto_connect && !resolved_peers.is_empty() {
+            let pool_auto = pool.clone();
+            tasks.push(tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                let mut ticker = tokio::time::interval(Duration::from_secs(12));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    ticker.tick().await;
+                    let peers = pool_auto.configured_peers();
+                    for (_alias, peer_id) in peers {
+                        if !pool_auto.is_peer_connected(peer_id).await {
+                            let p = pool_auto.clone();
+                            tokio::spawn(async move {
+                                let _ = tokio::time::timeout(
+                                    Duration::from_secs(8),
+                                    p.get_or_connect(peer_id),
+                                )
+                                .await;
+                            });
+                        }
+                    }
+                }
+            }));
+        }
+
         // Start local SOCKS5 / HTTP Connect transparent gateway if configured
         let mut socks5_addr = None;
         if let Some(s5) = &cfg.socks5 {
             let (actual, handle) =
                 spawn_hybrid_socks5_gateway(s5.listen, pool.clone(), router).await?;
             socks5_addr = Some(actual);
+            pool.record_event(
+                "info",
+                "network",
+                format!("本地透明网关已监听 {actual} (支持SOCKS5/HTTP及*.xlink路由)"),
+            );
             tasks.push(handle);
         }
 
@@ -128,8 +165,13 @@ impl XlinkRuntime {
             pool,
             socks5_addr,
             bound_forwards,
+            config: cfg,
             tasks,
         })
+    }
+
+    pub fn config(&self) -> &XlinkConfig {
+        &self.config
     }
 
     pub async fn status(&self) -> NodeStatusReport {
@@ -137,10 +179,14 @@ impl XlinkRuntime {
         self.pool.collect_status(self.socks5_addr, forwards).await
     }
 
-    pub async fn shutdown(self) {
-        for t in self.tasks {
+    pub async fn abort_all(&self) {
+        for t in &self.tasks {
             t.abort();
         }
         self.pool.shutdown().await;
+    }
+
+    pub async fn shutdown(self) {
+        self.abort_all().await;
     }
 }

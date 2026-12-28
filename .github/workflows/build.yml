@@ -1,0 +1,152 @@
+name: Build & Package Xlink
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Core Unit & Mesh Workload Tests
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run xlink-core and xlink-cli tests
+        run: |
+          cargo test -p xlink-core --lib
+          cargo test --release -p xlink-core --test full_mesh_workload
+          cargo check -p xlink-cli --all-targets
+
+  package:
+    name: Package (${{ matrix.label }})
+    needs: verify
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: windows-x64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - label: macos-arm64
+            os: macos-latest
+            target: aarch64-apple-darwin
+          - label: macos-x64
+            os: macos-latest
+            target: x86_64-apple-darwin
+          - label: linux-x64
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux WebKitGTK & Tray dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libssl-dev \
+            pkg-config
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.label }}
+
+      - name: Setup Node.js for Tauri bundler CLI
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Build xlink CLI daemon
+        run: cargo build --release --target ${{ matrix.target }} -p xlink-cli
+
+      - name: Build & bundle Xlink Tauri 2.0 Desktop GUI
+        working-directory: crates/xlink-gui
+        run: npx --yes @tauri-apps/cli@^2.10.0 build --target ${{ matrix.target }}
+
+      - name: Stage Windows installers & portable bundle
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/portable | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/xlink.exe" "dist/portable/xlink.exe"
+          Copy-Item "target/${{ matrix.target }}/release/xlink-gui.exe" "dist/portable/xlink-gui.exe"
+          Copy-Item "xlink.example.toml" "dist/portable/xlink.example.toml"
+          Copy-Item "README.md" "dist/portable/README.md"
+          Compress-Archive -Path "dist/portable/*" -DestinationPath "dist/xlink-${{ matrix.label }}-portable.zip" -Force
+
+          Get-ChildItem -Path "target/${{ matrix.target }}/release/bundle" -Recurse -Include *.exe,*.msi | ForEach-Object {
+            Copy-Item $_.FullName -Destination "dist/$($_.Name)" -Force
+          }
+          Remove-Item -Recurse -Force dist/portable
+
+      - name: Stage macOS DMG & CLI+App archive
+        if: runner.os == 'macOS'
+        run: |
+          mkdir -p dist/stage
+          cp "target/${{ matrix.target }}/release/xlink" dist/stage/xlink
+          chmod +x dist/stage/xlink
+          cp -R "target/${{ matrix.target }}/release/bundle/macos/Xlink.app" dist/stage/Xlink.app
+          # 将CLI守护程序一并放入Xlink.app/Contents/MacOS目录，使GUI服务模板开箱定位同目录xlink
+          cp "target/${{ matrix.target }}/release/xlink" "dist/stage/Xlink.app/Contents/MacOS/xlink"
+          chmod +x "dist/stage/Xlink.app/Contents/MacOS/xlink"
+          cp xlink.example.toml dist/stage/xlink.example.toml
+          cp README.md dist/stage/README.md
+          tar -C dist/stage -czf "dist/xlink-${{ matrix.label }}.tar.gz" .
+          find "target/${{ matrix.target }}/release/bundle/dmg" -name "*.dmg" -exec cp {} dist/ \; || true
+          rm -rf dist/stage
+
+      - name: Stage Linux DEB & binary archive
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p dist/stage
+          cp "target/${{ matrix.target }}/release/xlink" dist/stage/xlink
+          cp "target/${{ matrix.target }}/release/xlink-gui" dist/stage/xlink-gui
+          chmod +x dist/stage/xlink dist/stage/xlink-gui
+          cp xlink.example.toml dist/stage/xlink.example.toml
+          cp README.md dist/stage/README.md
+          tar -C dist/stage -czf "dist/xlink-${{ matrix.label }}.tar.gz" .
+          find "target/${{ matrix.target }}/release/bundle/deb" -name "*.deb" -exec cp {} dist/ \; || true
+          rm -rf dist/stage
+
+      - name: Upload Actions build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: xlink-${{ matrix.label }}
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Publish to GitHub Release on version tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true

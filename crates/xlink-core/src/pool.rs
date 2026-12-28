@@ -1,11 +1,11 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, VecDeque},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{
         Arc, RwLock,
         atomic::{AtomicU16, AtomicU32, Ordering},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -35,8 +35,54 @@ use crate::{
 
 const COPY_BUF_SIZE: usize = 256 * 1024;
 const UDP_CHANNEL_CAPACITY: usize = 4096;
+const EVENT_RING_CAPACITY: usize = 200;
 
-/// Live status report serialized over local IPC for `xlink status`.
+/// Structured runtime & cross-network diagnostic event stored in memory for CLI/GUI troubleshooting.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiagEvent {
+    pub timestamp_ms: u64,
+    pub level: String,
+    pub category: String,
+    pub message: String,
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+#[derive(Clone, Default)]
+pub struct DiagEventLog {
+    inner: Arc<RwLock<VecDeque<DiagEvent>>>,
+}
+
+impl DiagEventLog {
+    pub fn push(&self, level: &str, category: &str, message: impl Into<String>) {
+        let mut guard = self.inner.write().expect("rwlock poisoned");
+        if guard.len() >= EVENT_RING_CAPACITY {
+            guard.pop_front();
+        }
+        guard.push_back(DiagEvent {
+            timestamp_ms: now_unix_ms(),
+            level: level.to_string(),
+            category: category.to_string(),
+            message: message.into(),
+        });
+    }
+
+    pub fn snapshot(&self) -> Vec<DiagEvent> {
+        self.inner
+            .read()
+            .expect("rwlock poisoned")
+            .iter()
+            .cloned()
+            .collect()
+    }
+}
+
+/// Live status report serialized over local IPC for `xlink status` and Desktop GUI.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeStatusReport {
     pub node_name: String,
@@ -48,6 +94,8 @@ pub struct NodeStatusReport {
     pub socks5_listen: Option<SocketAddr>,
     pub active_forwards: Vec<String>,
     pub peers: Vec<PeerLinkTelemetry>,
+    #[serde(default)]
+    pub recent_events: Vec<DiagEvent>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -115,6 +163,7 @@ pub struct ConnectionMux {
     local_id: EndpointId,
     conn: Connection,
     acl: Arc<AclPolicy>,
+    events: DiagEventLog,
     datagram_sessions: Arc<RwLock<HashMap<u16, mpsc::Sender<Bytes>>>>,
     reverse_acceptors: Arc<RwLock<HashMap<u16, mpsc::Sender<(SendStream, RecvStream)>>>>,
     next_session_id: AtomicU16,
@@ -122,12 +171,18 @@ pub struct ConnectionMux {
 }
 
 impl ConnectionMux {
-    pub fn spawn(local_id: EndpointId, conn: Connection, acl: Arc<AclPolicy>) -> Arc<Self> {
+    pub fn spawn(
+        local_id: EndpointId,
+        conn: Connection,
+        acl: Arc<AclPolicy>,
+        events: DiagEventLog,
+    ) -> Arc<Self> {
         let stats = conn.stats();
         let mux = Arc::new(Self {
             local_id,
             conn,
             acl,
+            events,
             datagram_sessions: Arc::new(RwLock::new(HashMap::new())),
             reverse_acceptors: Arc::new(RwLock::new(HashMap::new())),
             next_session_id: AtomicU16::new(1),
@@ -653,6 +708,16 @@ impl ConnectionMux {
                 cmd = ?req.command,
                 "Rejected unauthorized stream request"
             );
+            self.events.push(
+                "warn",
+                "auth",
+                format!(
+                    "拒绝对端 {} 的 {:?} 请求: {}",
+                    self.conn.remote_id().fmt_short(),
+                    req.command,
+                    err_resp.message
+                ),
+            );
             err_resp.write_to(&mut send).await?;
             let _ = send.finish();
             return Ok(());
@@ -749,6 +814,17 @@ impl ConnectionMux {
                 {
                     Ok(sa) => sa,
                     Err(e) => {
+                        self.events.push(
+                            "warn",
+                            "acl",
+                            format!(
+                                "拦截对端 {} 访问未授权目标 {}:{}: {}",
+                                self.conn.remote_id().fmt_short(),
+                                req.target_host,
+                                req.target_port,
+                                e
+                            ),
+                        );
                         OpenResponse::err(ResponseStatus::AclDenied, e.to_string())
                             .write_to(&mut send)
                             .await?;
@@ -791,6 +867,17 @@ impl ConnectionMux {
                 {
                     Ok(sa) => sa,
                     Err(e) => {
+                        self.events.push(
+                            "warn",
+                            "acl",
+                            format!(
+                                "拦截对端 {} 访问未授权目标 {}:{}: {}",
+                                self.conn.remote_id().fmt_short(),
+                                req.target_host,
+                                req.target_port,
+                                e
+                            ),
+                        );
                         OpenResponse::err(ResponseStatus::AclDenied, e.to_string())
                             .write_to(&mut send)
                             .await?;
@@ -864,6 +951,17 @@ impl ConnectionMux {
                 {
                     Ok(sa) => sa,
                     Err(e) => {
+                        self.events.push(
+                            "warn",
+                            "acl",
+                            format!(
+                                "拦截对端 {} 访问未授权目标 {}:{}: {}",
+                                self.conn.remote_id().fmt_short(),
+                                req.target_host,
+                                req.target_port,
+                                e
+                            ),
+                        );
                         OpenResponse::err(ResponseStatus::AclDenied, e.to_string())
                             .write_to(&mut send)
                             .await?;
@@ -897,6 +995,17 @@ impl ConnectionMux {
                 {
                     Ok(sa) => sa,
                     Err(e) => {
+                        self.events.push(
+                            "warn",
+                            "acl",
+                            format!(
+                                "拦截对端 {} 访问未授权目标 {}:{}: {}",
+                                self.conn.remote_id().fmt_short(),
+                                req.target_host,
+                                req.target_port,
+                                e
+                            ),
+                        );
                         OpenResponse::err(ResponseStatus::AclDenied, e.to_string())
                             .write_to(&mut send)
                             .await?;
@@ -1033,6 +1142,7 @@ pub struct PeerPool {
     ticket: XlinkTicket,
     acl: Arc<AclPolicy>,
     outbound_token: Option<String>,
+    events: DiagEventLog,
     slots: RwLock<HashMap<EndpointId, Arc<PeerSlot>>>,
     alias_to_id: RwLock<BTreeMap<String, EndpointId>>,
     inbound_muxes: Arc<RwLock<HashMap<EndpointId, Arc<ConnectionMux>>>>,
@@ -1061,6 +1171,20 @@ impl PeerPool {
             );
         }
 
+        let events = DiagEventLog::default();
+        events.push(
+            "info",
+            "network",
+            format!(
+                "节点 {} 已绑定物理接口 {:?} (IPv4: {:?}, IPv6: {:?}, NAT: {})",
+                node_name,
+                bound.physical_nic.interface_name.as_deref().unwrap_or("default"),
+                bound.physical_nic.ipv4,
+                bound.physical_nic.ipv6,
+                bound.nat_profile.nat_kind
+            ),
+        );
+
         let pool = Arc::new(Self {
             node_name,
             endpoint: bound.endpoint,
@@ -1069,6 +1193,7 @@ impl PeerPool {
             ticket: bound.ticket,
             acl: Arc::new(acl),
             outbound_token,
+            events,
             slots: RwLock::new(slots),
             alias_to_id: RwLock::new(alias_to_id),
             inbound_muxes: Arc::new(RwLock::new(HashMap::new())),
@@ -1076,6 +1201,56 @@ impl PeerPool {
 
         Self::spawn_inbound_acceptor(pool.clone());
         pool
+    }
+
+    pub fn record_event(&self, level: &str, category: &str, message: impl Into<String>) {
+        self.events.push(level, category, message);
+    }
+
+    pub fn recent_events(&self) -> Vec<DiagEvent> {
+        self.events.snapshot()
+    }
+
+    pub fn physical_nic_snapshot(&self) -> PhysicalInterfaceProfile {
+        self.physical_nic.read().expect("rwlock poisoned").clone()
+    }
+
+    pub fn nat_profile(&self) -> &NatProfile {
+        &self.nat_profile
+    }
+
+    pub fn configured_peers(&self) -> Vec<(String, EndpointId)> {
+        self.slots
+            .read()
+            .expect("rwlock poisoned")
+            .iter()
+            .map(|(id, slot)| (slot.alias.clone(), *id))
+            .collect()
+    }
+
+    pub async fn is_peer_connected(&self, peer_id: EndpointId) -> bool {
+        if let Some(in_mux) = self
+            .inbound_muxes
+            .read()
+            .expect("rwlock poisoned")
+            .get(&peer_id)
+            .cloned()
+            && in_mux.is_alive()
+        {
+            return true;
+        }
+        let maybe_slot = self
+            .slots
+            .read()
+            .expect("rwlock poisoned")
+            .get(&peer_id)
+            .cloned();
+        if let Some(slot) = maybe_slot
+            && let Some(mux) = slot.mux_lock.lock().await.as_ref()
+        {
+            return mux.is_alive();
+        }
+        false
     }
 
     pub fn endpoint(&self) -> &Endpoint {
@@ -1095,9 +1270,14 @@ impl PeerPool {
     }
 
     pub fn update_physical_nic_snapshot(&self, next: PhysicalInterfaceProfile) {
-        for bound in self.endpoint.bound_sockets() {
-            let _ = bound;
-        }
+        self.events.push(
+            "info",
+            "network",
+            format!(
+                "检测到物理网卡变更: 接口 {:?} (IPv4: {:?}, IPv6: {:?})",
+                next.interface_name, next.ipv4, next.ipv6
+            ),
+        );
         *self.physical_nic.write().expect("rwlock poisoned") = next;
     }
 
@@ -1202,13 +1382,30 @@ impl PeerPool {
             "Dialing P2P QUIC connection to peer"
         );
 
-        let conn = self
-            .endpoint
-            .connect(target_addr, XLINK_ALPN)
-            .await
-            .with_context(|| format!("Failed to establish QUIC connection to {}", slot.alias))?;
+        let conn = match self.endpoint.connect(target_addr, XLINK_ALPN).await {
+            Ok(c) => c,
+            Err(err) => {
+                self.events.push(
+                    "warn",
+                    "peer",
+                    format!(
+                        "连接节点 {} ({}) 失败: {err:#}",
+                        slot.alias,
+                        peer_id.fmt_short()
+                    ),
+                );
+                return Err(err).with_context(|| {
+                    format!("Failed to establish QUIC connection to {}", slot.alias)
+                });
+            }
+        };
 
-        let mux = ConnectionMux::spawn(self.endpoint.id(), conn, self.acl.clone());
+        let mux = ConnectionMux::spawn(
+            self.endpoint.id(),
+            conn,
+            self.acl.clone(),
+            self.events.clone(),
+        );
         let (path_kind, sel_addr, rtt, mtu) = mux.inspect_path_summary();
         info!(
             alias = %slot.alias,
@@ -1217,6 +1414,18 @@ impl PeerPool {
             rtt_ms = ?rtt,
             datagram_mtu = ?mtu,
             "P2P QUIC connection established"
+        );
+        self.events.push(
+            "info",
+            "peer",
+            format!(
+                "已连接节点 {} ({}) 路径={} 地址={} RTT={}",
+                slot.alias,
+                peer_id.fmt_short(),
+                path_kind,
+                sel_addr.as_deref().unwrap_or("-"),
+                rtt.map(|v| format!("{v:.1}ms")).unwrap_or_else(|| "-".to_string())
+            ),
         );
 
         *guard = Some(mux.clone());
@@ -1295,6 +1504,7 @@ impl PeerPool {
             socks5_listen,
             active_forwards,
             peers,
+            recent_events: self.events.snapshot(),
         }
     }
 
@@ -1322,6 +1532,14 @@ impl PeerPool {
                                     remote = %remote_id,
                                     "Closing connection from non-whitelisted peer"
                                 );
+                                pool_clone.events.push(
+                                    "warn",
+                                    "auth",
+                                    format!(
+                                        "拦截未在 allow_peers 白名单中的入站节点 {}",
+                                        remote_id.fmt_short()
+                                    ),
+                                );
                                 conn.close(403u32.into(), b"peer not allowed");
                                 return;
                             }
@@ -1333,6 +1551,18 @@ impl PeerPool {
                                 pool_clone.endpoint.id(),
                                 conn,
                                 pool_clone.acl.clone(),
+                                pool_clone.events.clone(),
+                            );
+                            let (path_kind, sel_addr, _, _) = mux.inspect_path_summary();
+                            pool_clone.events.push(
+                                "info",
+                                "peer",
+                                format!(
+                                    "接受对端节点 {} 入站连接 路径={} 地址={}",
+                                    remote_id.fmt_short(),
+                                    path_kind,
+                                    sel_addr.as_deref().unwrap_or("-")
+                                ),
                             );
                             pool_clone
                                 .inbound_muxes

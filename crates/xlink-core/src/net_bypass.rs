@@ -25,6 +25,135 @@ pub struct PhysicalInterfaceProfile {
     pub skipped_virtual_interfaces: Vec<String>,
 }
 
+/// Candidate physical network adapter discovered on the host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PhysicalAdapterCandidate {
+    pub name: String,
+    pub ipv4: Option<Ipv4Addr>,
+    pub ipv6: Option<Ipv6Addr>,
+    pub lan_cidr: Option<String>,
+}
+
+/// Full inventory of real physical adapters, skipped virtual VPN/proxy interfaces, and LAN CIDRs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostNetworkInventory {
+    pub physical_candidates: Vec<PhysicalAdapterCandidate>,
+    pub skipped_virtual_interfaces: Vec<String>,
+    pub detected_lan_subnets: Vec<String>,
+}
+
+/// Enumerates all physical network interfaces, skipped virtual adapters, and local LAN subnets
+/// so desktop UI and diagnostics can offer real environment options without static placeholders.
+pub fn list_host_network_inventory() -> HostNetworkInventory {
+    let Ok(interfaces) = get_if_addrs() else {
+        return HostNetworkInventory::default();
+    };
+
+    let mut skipped = BTreeSet::new();
+    let mut subnets = BTreeSet::new();
+    let mut candidates: Vec<PhysicalAdapterCandidate> = Vec::new();
+
+    for iface in interfaces {
+        if iface.is_loopback() {
+            continue;
+        }
+        if is_virtual_or_vpn_interface_name(&iface.name) {
+            skipped.insert(format!("{} ({})", iface.name, iface.ip()));
+            continue;
+        }
+
+        match iface.addr {
+            IfAddr::V4(v4) => {
+                if is_fake_or_virtual_ipv4(v4.ip) {
+                    skipped.insert(format!("{} ({})", iface.name, v4.ip));
+                    continue;
+                }
+                if v4.ip.is_loopback() || v4.ip.is_unspecified() || v4.ip.is_link_local() {
+                    continue;
+                }
+                let cidr = compute_ipv4_network_cidr(v4.ip, v4.netmask);
+                if let Some(ref c) = cidr
+                    && v4.ip.is_private()
+                {
+                    subnets.insert(c.clone());
+                }
+                if let Some(entry) = candidates.iter_mut().find(|c| c.name == iface.name) {
+                    if entry.ipv4.is_none() {
+                        entry.ipv4 = Some(v4.ip);
+                        entry.lan_cidr = cidr;
+                    }
+                } else {
+                    candidates.push(PhysicalAdapterCandidate {
+                        name: iface.name,
+                        ipv4: Some(v4.ip),
+                        ipv6: None,
+                        lan_cidr: cidr,
+                    });
+                }
+            }
+            IfAddr::V6(v6) => {
+                if !is_usable_global_ipv6(v6.ip) {
+                    continue;
+                }
+                if let Some(entry) = candidates.iter_mut().find(|c| c.name == iface.name) {
+                    if entry.ipv6.is_none() {
+                        entry.ipv6 = Some(v6.ip);
+                    }
+                } else {
+                    candidates.push(PhysicalAdapterCandidate {
+                        name: iface.name,
+                        ipv4: None,
+                        ipv6: Some(v6.ip),
+                        lan_cidr: None,
+                    });
+                }
+            }
+        }
+    }
+
+    candidates.sort_by_key(|c| {
+        let primary_bonus = if c.name == "en0"
+            || c.name == "eth0"
+            || c.name.starts_with("enp")
+            || c.name.starts_with("wlan")
+            || c.name.starts_with("wlp")
+            || c.name.eq_ignore_ascii_case("Ethernet")
+            || c.name.eq_ignore_ascii_case("Wi-Fi")
+        {
+            0
+        } else {
+            1
+        };
+        let stack_score = match (c.ipv4.is_some(), c.ipv6.is_some()) {
+            (true, true) => 0,
+            (true, false) => 1,
+            (false, true) => 2,
+            (false, false) => 3,
+        };
+        (stack_score, primary_bonus, c.name.clone())
+    });
+
+    HostNetworkInventory {
+        physical_candidates: candidates,
+        skipped_virtual_interfaces: skipped.into_iter().collect(),
+        detected_lan_subnets: subnets.into_iter().collect(),
+    }
+}
+
+fn compute_ipv4_network_cidr(ip: Ipv4Addr, mask: Ipv4Addr) -> Option<String> {
+    let mask_u32 = u32::from(mask);
+    if mask_u32 == 0 {
+        return None;
+    }
+    let prefix = mask_u32.leading_ones();
+    if prefix == 0 || prefix > 30 || (mask_u32.count_ones() != prefix) {
+        return None;
+    }
+    let net_u32 = u32::from(ip) & mask_u32;
+    let net_ip = Ipv4Addr::from(net_u32);
+    Some(format!("{net_ip}/{prefix}"))
+}
+
 /// Discovers the optimal real physical network interface (e.g. `en0`, `eth0`, `Wi-Fi`, `Ethernet`)
 /// while skipping Clash, Mihomo, Surge, Sing-box, Tailscale, WireGuard, Corporate VPN TUN adapters,
 /// and Fake-IP ranges (`198.18.0.0/15`, `28.0.0.0/8`).

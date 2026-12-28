@@ -1,0 +1,839 @@
+use std::{
+    fs,
+    path::PathBuf,
+    str::FromStr,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+use rand::RngExt;
+use serde::{Deserialize, Serialize};
+use tokio::{sync::Mutex, task::JoinHandle};
+use xlink_core::{
+    XlinkRuntime,
+    config::{
+        AclPolicy, ParsedPeerInput, PortMappingRule, XlinkConfig, candidate_ipc_addr_files,
+        default_config_file, default_ipc_addr_file, inspect_peer_input,
+    },
+    doctor::{NetworkDoctorReport, export_diagnostic_snapshot, run_network_doctor},
+    ipc::{
+        DaemonController, IpcRequest, IpcResponse, call_daemon_ipc, discover_running_daemon,
+        execute_bench, execute_ping, start_ipc_server,
+    },
+    net_bypass::{HostNetworkInventory, list_host_network_inventory},
+    pool::{BenchmarkReport, NodeStatusReport},
+    service::{ServicePlatform, render_service_config},
+};
+
+pub struct GuiAppState {
+    engine: Mutex<EngineMode>,
+    pub allow_exit: Arc<AtomicBool>,
+}
+
+enum EngineMode {
+    Uninitialized,
+    Attached {
+        ipc_path: PathBuf,
+        daemon_pid: u32,
+        config_path: PathBuf,
+        cached_config: XlinkConfig,
+    },
+    Embedded {
+        controller: Arc<DaemonController>,
+        ipc_path: PathBuf,
+        ipc_task: JoinHandle<()>,
+        config_path: PathBuf,
+    },
+    Stopped {
+        config_path: PathBuf,
+        config: XlinkConfig,
+        last_error: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GuiBootstrapPayload {
+    pub mode: String,
+    pub daemon_pid: Option<u32>,
+    pub config_path: String,
+    pub cli_binary_path: String,
+    pub host_os: String,
+    pub network_inventory: HostNetworkInventory,
+    pub config: XlinkConfig,
+    pub status: Option<NodeStatusReport>,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GuiPollPayload {
+    pub mode: String,
+    pub daemon_pid: Option<u32>,
+    pub status: Option<NodeStatusReport>,
+    pub network_inventory: HostNetworkInventory,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PingResultPayload {
+    pub peer_id: String,
+    pub path_kind: String,
+    pub samples_ms: Vec<f64>,
+    pub min_ms: f64,
+    pub avg_ms: f64,
+    pub max_ms: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ValidatedMappingPayload {
+    pub canonical: String,
+    pub proto: String,
+    pub listen_addr: String,
+    pub target_host: String,
+    pub target_port: u16,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ServiceRenderInput {
+    pub platform: String,
+    pub binary_path: String,
+    pub config_path: String,
+}
+
+impl GuiAppState {
+    pub fn new() -> Self {
+        Self {
+            engine: Mutex::new(EngineMode::Uninitialized),
+            allow_exit: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn mark_allow_exit(&self) {
+        self.allow_exit.store(true, Ordering::SeqCst);
+    }
+
+    pub fn should_allow_exit(&self) -> bool {
+        self.allow_exit.load(Ordering::SeqCst)
+    }
+
+    ///优雅退出前仅关闭内嵌引擎并清理自身IPC文件，接管模式下保留后台系统服务继续运行
+    pub async fn cleanup_on_exit(&self) {
+        let mut guard = self.engine.lock().await;
+        if let EngineMode::Embedded {
+            controller,
+            ipc_path,
+            ipc_task,
+            config_path,
+        } = std::mem::replace(&mut *guard, EngineMode::Uninitialized)
+        {
+            ipc_task.abort();
+            let _ = fs::remove_file(&ipc_path);
+            let cfg = controller.runtime().await.config().clone();
+            controller.runtime().await.abort_all().await;
+            *guard = EngineMode::Stopped {
+                config_path,
+                config: cfg,
+                last_error: None,
+            };
+        }
+    }
+
+    pub async fn bootstrap(&self) -> Result<GuiBootstrapPayload, String> {
+        let mut guard = self.engine.lock().await;
+        if matches!(*guard, EngineMode::Uninitialized) {
+            *guard = initialize_dual_mode_engine().await;
+        }
+        build_bootstrap_payload(&mut guard).await
+    }
+
+    pub async fn poll_status(&self) -> Result<GuiPollPayload, String> {
+        let mut guard = self.engine.lock().await;
+        if matches!(*guard, EngineMode::Uninitialized) {
+            *guard = initialize_dual_mode_engine().await;
+        }
+
+        let inventory = list_host_network_inventory();
+        match &*guard {
+            EngineMode::Attached {
+                ipc_path,
+                daemon_pid,
+                config_path,
+                cached_config,
+            } => {
+                match call_daemon_ipc(ipc_path, IpcRequest::Status).await {
+                    Ok(IpcResponse::Status { report, pid, .. }) => Ok(GuiPollPayload {
+                        mode: "attached".to_string(),
+                        daemon_pid: Some(pid),
+                        status: Some(*report),
+                        network_inventory: inventory,
+                        last_error: None,
+                    }),
+                    _ => {
+                        //后台服务已退出，平滑退回未启动态并保留最新配置
+                        let cp = config_path.clone();
+                        let cfg = cached_config.clone();
+                        let _ = daemon_pid;
+                        let msg = "后台服务连接已断开，可重新检测后台服务或直接启动内嵌引擎".to_string();
+                        *guard = EngineMode::Stopped {
+                            config_path: cp,
+                            config: cfg,
+                            last_error: Some(msg.clone()),
+                        };
+                        Ok(GuiPollPayload {
+                            mode: "stopped".to_string(),
+                            daemon_pid: None,
+                            status: None,
+                            network_inventory: inventory,
+                            last_error: Some(msg),
+                        })
+                    }
+                }
+            }
+            EngineMode::Embedded { controller, .. } => {
+                let rt = controller.runtime().await;
+                let report = rt.status().await;
+                Ok(GuiPollPayload {
+                    mode: "embedded".to_string(),
+                    daemon_pid: Some(std::process::id()),
+                    status: Some(report),
+                    network_inventory: inventory,
+                    last_error: None,
+                })
+            }
+            EngineMode::Stopped { last_error, .. } => Ok(GuiPollPayload {
+                mode: "stopped".to_string(),
+                daemon_pid: None,
+                status: None,
+                network_inventory: inventory,
+                last_error: last_error.clone(),
+            }),
+            EngineMode::Uninitialized => unreachable!(),
+        }
+    }
+
+    pub async fn start_embedded(&self) -> Result<GuiBootstrapPayload, String> {
+        let mut guard = self.engine.lock().await;
+        //若当前已有外部后台服务在线，优先接管避免19820/1080端口冲突
+        if let Some(attached) = try_attach_external_daemon().await {
+            *guard = attached;
+            return build_bootstrap_payload(&mut guard).await;
+        }
+
+        let (config_path, cfg) = match &*guard {
+            EngineMode::Stopped {
+                config_path,
+                config,
+                ..
+            } => (config_path.clone(), config.clone()),
+            EngineMode::Embedded { .. } | EngineMode::Attached { .. } => {
+                return build_bootstrap_payload(&mut guard).await;
+            }
+            EngineMode::Uninitialized => {
+                let p = default_config_file();
+                let c = XlinkConfig::load_or_default(&p).map_err(|e| format!("{e:#}"))?;
+                (p, c)
+            }
+        };
+
+        *guard = boot_embedded_mode(config_path, cfg).await;
+        build_bootstrap_payload(&mut guard).await
+    }
+
+    pub async fn stop_engine(&self, stop_external_daemon: bool) -> Result<GuiBootstrapPayload, String> {
+        let mut guard = self.engine.lock().await;
+        let prev = std::mem::replace(&mut *guard, EngineMode::Uninitialized);
+        *guard = match prev {
+            EngineMode::Embedded {
+                controller,
+                ipc_path,
+                ipc_task,
+                config_path,
+            } => {
+                ipc_task.abort();
+                let _ = fs::remove_file(&ipc_path);
+                let cfg = controller.runtime().await.config().clone();
+                controller.runtime().await.abort_all().await;
+                EngineMode::Stopped {
+                    config_path,
+                    config: cfg,
+                    last_error: None,
+                }
+            }
+            EngineMode::Attached {
+                ipc_path,
+                config_path,
+                cached_config,
+                daemon_pid,
+            } => {
+                if stop_external_daemon {
+                    let _ = call_daemon_ipc(&ipc_path, IpcRequest::Shutdown).await;
+                    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                    EngineMode::Stopped {
+                        config_path,
+                        config: cached_config,
+                        last_error: None,
+                    }
+                } else {
+                    //仅释放GUI接管不杀后台服务時，允许用户保持停止态查看离线配置
+                    let _ = daemon_pid;
+                    EngineMode::Stopped {
+                        config_path,
+                        config: cached_config,
+                        last_error: None,
+                    }
+                }
+            }
+            other => other,
+        };
+        build_bootstrap_payload(&mut guard).await
+    }
+
+    pub async fn probe_and_attach_daemon(&self) -> Result<GuiBootstrapPayload, String> {
+        let mut guard = self.engine.lock().await;
+        if matches!(*guard, EngineMode::Embedded { .. }) {
+            return Err("当前正运行内嵌引擎，请先停止内嵌引擎后再检测外部后台服务".to_string());
+        }
+        if let Some(attached) = try_attach_external_daemon().await {
+            *guard = attached;
+            build_bootstrap_payload(&mut guard).await
+        } else {
+            Err("未检测到正在运行的xlink后台服务(LaunchDaemon/Scheduled Task/xlink up)".to_string())
+        }
+    }
+
+    pub async fn apply_config(&self, next_cfg: XlinkConfig) -> Result<GuiBootstrapPayload, String> {
+        validate_full_config(&next_cfg)?;
+
+        let mut guard = self.engine.lock().await;
+        match &mut *guard {
+            EngineMode::Attached {
+                ipc_path,
+                cached_config,
+                ..
+            } => {
+                match call_daemon_ipc(
+                    ipc_path,
+                    IpcRequest::ApplyConfig {
+                        config: Box::new(next_cfg.clone()),
+                        save_to_disk: true,
+                    },
+                )
+                .await
+                .map_err(|e| format!("通过IPC同步后台服务配置失败: {e:#}"))?
+                {
+                    IpcResponse::Ack { .. } => {
+                        *cached_config = next_cfg;
+                    }
+                    IpcResponse::Error { message } => return Err(message),
+                    _ => return Err("后台服务返回了非预期的IPC响应".to_string()),
+                }
+            }
+            EngineMode::Embedded {
+                controller,
+                config_path,
+                ..
+            } => {
+                next_cfg
+                    .save(config_path)
+                    .map_err(|e| format!("保存配置文件失败: {e:#}"))?;
+                controller
+                    .apply_config(next_cfg, false)
+                    .await
+                    .map_err(|e| format!("热重载内嵌引擎失败: {e:#}"))?;
+            }
+            EngineMode::Stopped {
+                config_path,
+                config,
+                last_error,
+            } => {
+                next_cfg
+                    .save(config_path)
+                    .map_err(|e| format!("保存配置文件失败: {e:#}"))?;
+                *config = next_cfg;
+                *last_error = None;
+            }
+            EngineMode::Uninitialized => {
+                let path = default_config_file();
+                next_cfg
+                    .save(&path)
+                    .map_err(|e| format!("保存配置文件失败: {e:#}"))?;
+                *guard = boot_embedded_mode(path, next_cfg).await;
+            }
+        }
+
+        build_bootstrap_payload(&mut guard).await
+    }
+
+    pub async fn run_ping(&self, peer: String, count: u32) -> Result<PingResultPayload, String> {
+        let guard = self.engine.lock().await;
+        let (peer_id, path_kind, samples_ms) = match &*guard {
+            EngineMode::Attached { ipc_path, .. } => {
+                match call_daemon_ipc(ipc_path, IpcRequest::Ping { peer, count })
+                    .await
+                    .map_err(|e| format!("{e:#}"))?
+                {
+                    IpcResponse::Ping {
+                        peer_id,
+                        path_kind,
+                        samples_ms,
+                    } => (peer_id, path_kind, samples_ms),
+                    IpcResponse::Error { message } => return Err(message),
+                    _ => return Err("非预期的IPC Ping响应".to_string()),
+                }
+            }
+            EngineMode::Embedded { controller, .. } => {
+                let rt = controller.runtime().await;
+                execute_ping(&rt, &peer, count)
+                    .await
+                    .map_err(|e| format!("{e:#}"))?
+            }
+            _ => return Err("引擎未启动，请先启动内嵌引擎或接管后台服务".to_string()),
+        };
+
+        let (min_ms, avg_ms, max_ms) = if samples_ms.is_empty() {
+            (0.0, 0.0, 0.0)
+        } else {
+            let min = samples_ms.iter().copied().fold(f64::INFINITY, f64::min);
+            let max = samples_ms.iter().copied().fold(0.0, f64::max);
+            let avg = samples_ms.iter().sum::<f64>() / (samples_ms.len() as f64);
+            (min, avg, max)
+        };
+
+        Ok(PingResultPayload {
+            peer_id,
+            path_kind,
+            samples_ms,
+            min_ms,
+            avg_ms,
+            max_ms,
+        })
+    }
+
+    pub async fn run_bench(
+        &self,
+        peer: String,
+        duration_secs: u64,
+        udp_mbps: u64,
+    ) -> Result<BenchmarkReport, String> {
+        let guard = self.engine.lock().await;
+        match &*guard {
+            EngineMode::Attached { ipc_path, .. } => {
+                match call_daemon_ipc(
+                    ipc_path,
+                    IpcRequest::Bench {
+                        peer,
+                        duration_secs,
+                        udp_mbps,
+                    },
+                )
+                .await
+                .map_err(|e| format!("{e:#}"))?
+                {
+                    IpcResponse::Bench { report } => Ok(*report),
+                    IpcResponse::Error { message } => Err(message),
+                    _ => Err("非预期的IPC压测响应".to_string()),
+                }
+            }
+            EngineMode::Embedded { controller, .. } => {
+                let rt = controller.runtime().await;
+                execute_bench(&rt, &peer, duration_secs, udp_mbps)
+                    .await
+                    .map_err(|e| format!("{e:#}"))
+            }
+            _ => Err("引擎未启动，请先启动内嵌引擎或接管后台服务".to_string()),
+        }
+    }
+
+    pub async fn run_doctor(&self, peer: Option<String>) -> Result<NetworkDoctorReport, String> {
+        let guard = self.engine.lock().await;
+        match &*guard {
+            EngineMode::Attached { ipc_path, .. } => {
+                match call_daemon_ipc(ipc_path, IpcRequest::Doctor { peer })
+                    .await
+                    .map_err(|e| format!("{e:#}"))?
+                {
+                    IpcResponse::Doctor { report } => Ok(*report),
+                    IpcResponse::Error { message } => Err(message),
+                    _ => Err("非预期的IPC自检响应".to_string()),
+                }
+            }
+            EngineMode::Embedded { controller, .. } => {
+                let rt = controller.runtime().await;
+                Ok(run_network_doctor(&rt, peer.as_deref()).await)
+            }
+            _ => Err("引擎未启动，请先启动内嵌引擎或接管后台服务".to_string()),
+        }
+    }
+
+    pub async fn export_snapshot(&self) -> Result<String, String> {
+        let guard = self.engine.lock().await;
+        let val = match &*guard {
+            EngineMode::Attached { ipc_path, .. } => {
+                match call_daemon_ipc(ipc_path, IpcRequest::ExportSnapshot)
+                    .await
+                    .map_err(|e| format!("{e:#}"))?
+                {
+                    IpcResponse::Snapshot { bundle } => bundle,
+                    IpcResponse::Error { message } => return Err(message),
+                    _ => return Err("非预期的IPC快照响应".to_string()),
+                }
+            }
+            EngineMode::Embedded { controller, .. } => {
+                let rt = controller.runtime().await;
+                let doc = run_network_doctor(&rt, None).await;
+                export_diagnostic_snapshot(&rt, "gui_embedded", Some(&doc)).await
+            }
+            EngineMode::Stopped {
+                config_path,
+                config,
+                last_error,
+            } => serde_json::json!({
+                "xlink_version": env!("CARGO_PKG_VERSION"),
+                "os": std::env::consts::OS,
+                "arch": std::env::consts::ARCH,
+                "runtime_mode": "gui_stopped",
+                "config_path": config_path,
+                "config_redacted": config.redacted(),
+                "network_inventory": list_host_network_inventory(),
+                "last_error": last_error,
+            }),
+            EngineMode::Uninitialized => return Err("状态尚未初始化".to_string()),
+        };
+
+        serde_json::to_string_pretty(&val).map_err(|e| e.to_string())
+    }
+}
+
+fn validate_full_config(cfg: &XlinkConfig) -> Result<(), String> {
+    AclPolicy::from_security_section(&cfg.security).map_err(|e| format!("安全策略配置有误: {e:#}"))?;
+    for (alias, pcfg) in &cfg.peers {
+        if alias.trim().is_empty() {
+            return Err("节点别名不能为空".to_string());
+        }
+        pcfg.to_endpoint_addr()
+            .map_err(|e| format!("节点 [{alias}] 标识无效: {e:#}"))?;
+        for f in &pcfg.forwards {
+            PortMappingRule::from_str(f)
+                .map_err(|e| format!("节点 [{alias}] 正向映射规则 '{f}' 无效: {e:#}"))?;
+        }
+        for r in &pcfg.reverse_forwards {
+            PortMappingRule::from_str(r)
+                .map_err(|e| format!("节点 [{alias}] 反向映射规则 '{r}' 无效: {e:#}"))?;
+        }
+    }
+    Ok(())
+}
+
+async fn initialize_dual_mode_engine() -> EngineMode {
+    if let Some(attached) = try_attach_external_daemon().await {
+        return attached;
+    }
+
+    let config_path = default_config_file();
+    let cfg = match XlinkConfig::load_or_default(&config_path) {
+        Ok(c) => {
+            if !config_path.exists() {
+                let _ = c.save(&config_path);
+            }
+            c
+        }
+        Err(e) => {
+            return EngineMode::Stopped {
+                config_path,
+                config: XlinkConfig::default(),
+                last_error: Some(format!("读取配置文件失败: {e:#}")),
+            };
+        }
+    };
+
+    boot_embedded_mode(config_path, cfg).await
+}
+
+async fn try_attach_external_daemon() -> Option<EngineMode> {
+    let candidates = candidate_ipc_addr_files();
+    let (ipc_path, _report, daemon_cfg_path, pid) = discover_running_daemon(&candidates).await?;
+    if pid == std::process::id() {
+        return None;
+    }
+
+    let fallback_cfg_path = daemon_cfg_path.unwrap_or_else(default_config_file);
+    let cached_config = match call_daemon_ipc(&ipc_path, IpcRequest::GetConfig).await {
+        Ok(IpcResponse::Config { config, .. }) => *config,
+        _ => XlinkConfig::load_or_default(&fallback_cfg_path).unwrap_or_default(),
+    };
+
+    Some(EngineMode::Attached {
+        ipc_path,
+        daemon_pid: pid,
+        config_path: fallback_cfg_path,
+        cached_config,
+    })
+}
+
+async fn boot_embedded_mode(config_path: PathBuf, cfg: XlinkConfig) -> EngineMode {
+    let ipc_path = default_ipc_addr_file();
+    let ipc_listen = cfg.node.ipc_listen;
+    match XlinkRuntime::start(cfg.clone()).await {
+        Ok(rt) => {
+            let (controller, _rx) = DaemonController::new(Arc::new(rt), Some(config_path.clone()));
+            match start_ipc_server(controller.clone(), ipc_listen, ipc_path.clone()).await {
+                Ok((_addr, ipc_task)) => EngineMode::Embedded {
+                    controller,
+                    ipc_path,
+                    ipc_task,
+                    config_path,
+                },
+                Err(e) => {
+                    controller.runtime().await.abort_all().await;
+                    EngineMode::Stopped {
+                        config_path,
+                        config: cfg,
+                        last_error: Some(format!("绑定本地IPC控制通道失败: {e:#}")),
+                    }
+                }
+            }
+        }
+        Err(e) => EngineMode::Stopped {
+            config_path,
+            config: cfg,
+            last_error: Some(format!("启动内嵌引擎失败: {e:#}")),
+        },
+    }
+}
+
+async fn build_bootstrap_payload(guard: &mut EngineMode) -> Result<GuiBootstrapPayload, String> {
+    let host_os = ServicePlatform::detect_current().as_str().to_string();
+    let cli_binary_path = discover_cli_binary_path().display().to_string();
+    let network_inventory = list_host_network_inventory();
+
+    match guard {
+        EngineMode::Attached {
+            ipc_path,
+            daemon_pid,
+            config_path,
+            cached_config,
+        } => {
+            if let Ok(IpcResponse::Config {
+                config,
+                config_path: remote_cp,
+            }) = call_daemon_ipc(ipc_path, IpcRequest::GetConfig).await
+            {
+                *cached_config = *config;
+                if let Some(rcp) = remote_cp {
+                    *config_path = rcp;
+                }
+            }
+
+            let status = match call_daemon_ipc(ipc_path, IpcRequest::Status).await {
+                Ok(IpcResponse::Status { report, pid, .. }) => {
+                    *daemon_pid = pid;
+                    Some(*report)
+                }
+                _ => None,
+            };
+
+            Ok(GuiBootstrapPayload {
+                mode: "attached".to_string(),
+                daemon_pid: Some(*daemon_pid),
+                config_path: config_path.display().to_string(),
+                cli_binary_path,
+                host_os,
+                network_inventory,
+                config: cached_config.clone(),
+                status,
+                last_error: None,
+            })
+        }
+        EngineMode::Embedded {
+            controller,
+            config_path,
+            ..
+        } => {
+            let rt = controller.runtime().await;
+            let cfg = rt.config().clone();
+            let status = rt.status().await;
+            Ok(GuiBootstrapPayload {
+                mode: "embedded".to_string(),
+                daemon_pid: Some(std::process::id()),
+                config_path: config_path.display().to_string(),
+                cli_binary_path,
+                host_os,
+                network_inventory,
+                config: cfg,
+                status: Some(status),
+                last_error: None,
+            })
+        }
+        EngineMode::Stopped {
+            config_path,
+            config,
+            last_error,
+        } => Ok(GuiBootstrapPayload {
+            mode: "stopped".to_string(),
+            daemon_pid: None,
+            config_path: config_path.display().to_string(),
+            cli_binary_path,
+            host_os,
+            network_inventory,
+            config: config.clone(),
+            status: None,
+            last_error: last_error.clone(),
+        }),
+        EngineMode::Uninitialized => Err("状态未初始化".to_string()),
+    }
+}
+
+fn discover_cli_binary_path() -> PathBuf {
+    let bin_name = if cfg!(windows) { "xlink.exe" } else { "xlink" };
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join(bin_name);
+        if sibling.exists() {
+            return sibling;
+        }
+    }
+    if let Some(path_os) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_os) {
+            let cand = dir.join(bin_name);
+            if cand.exists() {
+                return cand;
+            }
+        }
+    }
+    if cfg!(windows) {
+        PathBuf::from(r"C:\Program Files\Xlink\xlink.exe")
+    } else {
+        PathBuf::from("/usr/local/bin/xlink")
+    }
+}
+
+// ---------------- Tauri Commands ----------------
+
+#[tauri::command]
+pub async fn gui_bootstrap(
+    state: tauri::State<'_, Arc<GuiAppState>>,
+) -> Result<GuiBootstrapPayload, String> {
+    state.bootstrap().await
+}
+
+#[tauri::command]
+pub async fn gui_poll_status(
+    state: tauri::State<'_, Arc<GuiAppState>>,
+) -> Result<GuiPollPayload, String> {
+    state.poll_status().await
+}
+
+#[tauri::command]
+pub async fn gui_start_embedded(
+    state: tauri::State<'_, Arc<GuiAppState>>,
+) -> Result<GuiBootstrapPayload, String> {
+    state.start_embedded().await
+}
+
+#[tauri::command]
+pub async fn gui_stop_engine(
+    state: tauri::State<'_, Arc<GuiAppState>>,
+    stop_external_daemon: bool,
+) -> Result<GuiBootstrapPayload, String> {
+    state.stop_engine(stop_external_daemon).await
+}
+
+#[tauri::command]
+pub async fn gui_attach_daemon(
+    state: tauri::State<'_, Arc<GuiAppState>>,
+) -> Result<GuiBootstrapPayload, String> {
+    state.probe_and_attach_daemon().await
+}
+
+#[tauri::command]
+pub async fn gui_apply_config(
+    state: tauri::State<'_, Arc<GuiAppState>>,
+    config: XlinkConfig,
+) -> Result<GuiBootstrapPayload, String> {
+    state.apply_config(config).await
+}
+
+#[tauri::command]
+pub fn gui_inspect_peer_input(input: String) -> Result<ParsedPeerInput, String> {
+    inspect_peer_input(&input).map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+pub fn gui_validate_mapping(spec: String) -> Result<ValidatedMappingPayload, String> {
+    let rule = PortMappingRule::from_str(&spec).map_err(|e| format!("{e:#}"))?;
+    Ok(ValidatedMappingPayload {
+        canonical: rule.to_string(),
+        proto: rule.proto.to_string(),
+        listen_addr: rule.listen_addr.to_string(),
+        target_host: rule.target_host,
+        target_port: rule.target_port,
+    })
+}
+
+#[tauri::command]
+pub fn gui_generate_token() -> String {
+    let mut bytes = [0u8; 20];
+    rand::rng().fill(&mut bytes);
+    let mut out = String::with_capacity(40);
+    for b in bytes {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+#[tauri::command]
+pub async fn gui_run_ping(
+    state: tauri::State<'_, Arc<GuiAppState>>,
+    peer: String,
+    count: u32,
+) -> Result<PingResultPayload, String> {
+    state.run_ping(peer, count).await
+}
+
+#[tauri::command]
+pub async fn gui_run_bench(
+    state: tauri::State<'_, Arc<GuiAppState>>,
+    peer: String,
+    duration_secs: u64,
+    udp_mbps: u64,
+) -> Result<BenchmarkReport, String> {
+    state.run_bench(peer, duration_secs, udp_mbps).await
+}
+
+#[tauri::command]
+pub async fn gui_run_doctor(
+    state: tauri::State<'_, Arc<GuiAppState>>,
+    peer: Option<String>,
+) -> Result<NetworkDoctorReport, String> {
+    state.run_doctor(peer).await
+}
+
+#[tauri::command]
+pub async fn gui_export_snapshot(
+    state: tauri::State<'_, Arc<GuiAppState>>,
+) -> Result<String, String> {
+    state.export_snapshot().await
+}
+
+#[tauri::command]
+pub fn gui_render_service(input: ServiceRenderInput) -> Result<String, String> {
+    let plat = ServicePlatform::from_str(&input.platform).map_err(|e| format!("{e:#}"))?;
+    Ok(render_service_config(
+        plat,
+        std::path::Path::new(input.binary_path.trim()),
+        std::path::Path::new(input.config_path.trim()),
+    ))
+}
+
+#[tauri::command]
+pub async fn gui_quit_app(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, Arc<GuiAppState>>,
+) -> Result<(), String> {
+    state.mark_allow_exit();
+    state.cleanup_on_exit().await;
+    app.exit(0);
+    Ok(())
+}

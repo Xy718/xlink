@@ -11,10 +11,14 @@ use serde::{Deserialize, Serialize};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
+    sync::{RwLock, watch},
     task::JoinHandle,
 };
-use xlink_core::{
+
+use crate::{
     XlinkRuntime,
+    config::XlinkConfig,
+    doctor::{NetworkDoctorReport, export_diagnostic_snapshot, run_network_doctor},
     pool::{BenchmarkReport, NodeStatusReport},
 };
 
@@ -22,6 +26,10 @@ use xlink_core::{
 pub struct IpcEndpointFile {
     pub addr: SocketAddr,
     pub auth_secret: String,
+    #[serde(default)]
+    pub pid: u32,
+    #[serde(default)]
+    pub config_path: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -34,6 +42,11 @@ pub struct IpcEnvelope {
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum IpcRequest {
     Status,
+    GetConfig,
+    ApplyConfig {
+        config: Box<XlinkConfig>,
+        save_to_disk: bool,
+    },
     Ping {
         peer: String,
         count: u32,
@@ -43,6 +56,11 @@ pub enum IpcRequest {
         duration_secs: u64,
         udp_mbps: u64,
     },
+    Doctor {
+        peer: Option<String>,
+    },
+    ExportSnapshot,
+    Shutdown,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -50,6 +68,12 @@ pub enum IpcRequest {
 pub enum IpcResponse {
     Status {
         report: Box<NodeStatusReport>,
+        config_path: Option<PathBuf>,
+        pid: u32,
+    },
+    Config {
+        config: Box<XlinkConfig>,
+        config_path: Option<PathBuf>,
     },
     Ping {
         peer_id: String,
@@ -59,13 +83,78 @@ pub enum IpcResponse {
     Bench {
         report: Box<BenchmarkReport>,
     },
+    Doctor {
+        report: Box<NetworkDoctorReport>,
+    },
+    Snapshot {
+        bundle: serde_json::Value,
+    },
+    Ack {
+        message: String,
+    },
     Error {
         message: String,
     },
 }
 
-pub async fn start_ipc_server(
+/// Hot-reloadable runtime holder shared between the IPC server and either CLI `xlink up` or Tauri GUI.
+pub struct DaemonController {
+    inner: RwLock<ManagedDaemonState>,
+    shutdown_tx: watch::Sender<bool>,
+}
+
+struct ManagedDaemonState {
     runtime: Arc<XlinkRuntime>,
+    config_path: Option<PathBuf>,
+}
+
+impl DaemonController {
+    pub fn new(
+        runtime: Arc<XlinkRuntime>,
+        config_path: Option<PathBuf>,
+    ) -> (Arc<Self>, watch::Receiver<bool>) {
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let ctrl = Arc::new(Self {
+            inner: RwLock::new(ManagedDaemonState {
+                runtime,
+                config_path,
+            }),
+            shutdown_tx,
+        });
+        (ctrl, shutdown_rx)
+    }
+
+    pub async fn runtime(&self) -> Arc<XlinkRuntime> {
+        self.inner.read().await.runtime.clone()
+    }
+
+    pub async fn config_path(&self) -> Option<PathBuf> {
+        self.inner.read().await.config_path.clone()
+    }
+
+    pub async fn apply_config(&self, next_cfg: XlinkConfig, save_to_disk: bool) -> Result<()> {
+        let mut guard = self.inner.write().await;
+        if save_to_disk && let Some(ref path) = guard.config_path {
+            next_cfg.save(path)?;
+        }
+
+        // Shut down existing sockets first so fixed bind_port (e.g. 19820) and SOCKS5 port (1080)
+        // can be cleanly rebound immediately without EADDRINUSE.
+        guard.runtime.abort_all().await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let fresh = Arc::new(XlinkRuntime::start(next_cfg).await?);
+        guard.runtime = fresh;
+        Ok(())
+    }
+
+    pub fn request_shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+    }
+}
+
+pub async fn start_ipc_server(
+    controller: Arc<DaemonController>,
     listen_override: Option<SocketAddr>,
     ipc_file_path: PathBuf,
 ) -> Result<(SocketAddr, JoinHandle<()>)> {
@@ -80,6 +169,8 @@ pub async fn start_ipc_server(
     let info = IpcEndpointFile {
         addr: actual_addr,
         auth_secret: secret.clone(),
+        pid: std::process::id(),
+        config_path: controller.config_path().await,
     };
 
     if let Some(parent) = ipc_file_path.parent()
@@ -97,10 +188,10 @@ pub async fn start_ipc_server(
 
     let handle = tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
-            let rt = runtime.clone();
+            let ctrl = controller.clone();
             let expected_secret = secret.clone();
             tokio::spawn(async move {
-                let _ = handle_ipc_conn(stream, rt, &expected_secret).await;
+                let _ = handle_ipc_conn(stream, ctrl, &expected_secret).await;
             });
         }
     });
@@ -110,7 +201,7 @@ pub async fn start_ipc_server(
 
 async fn handle_ipc_conn(
     stream: TcpStream,
-    runtime: Arc<XlinkRuntime>,
+    controller: Arc<DaemonController>,
     expected_secret: &str,
 ) -> Result<()> {
     let (rd, mut wr) = stream.into_split();
@@ -142,31 +233,79 @@ async fn handle_ipc_conn(
     }
 
     let resp = match env.request {
-        IpcRequest::Status => IpcResponse::Status {
-            report: Box::new(runtime.status().await),
-        },
-        IpcRequest::Ping { peer, count } => match execute_ping(&runtime, &peer, count).await {
-            Ok((peer_id, path_kind, samples_ms)) => IpcResponse::Ping {
-                peer_id,
-                path_kind,
-                samples_ms,
+        IpcRequest::Status => {
+            let rt = controller.runtime().await;
+            IpcResponse::Status {
+                report: Box::new(rt.status().await),
+                config_path: controller.config_path().await,
+                pid: std::process::id(),
+            }
+        }
+        IpcRequest::GetConfig => {
+            let rt = controller.runtime().await;
+            IpcResponse::Config {
+                config: Box::new(rt.config().clone()),
+                config_path: controller.config_path().await,
+            }
+        }
+        IpcRequest::ApplyConfig {
+            config,
+            save_to_disk,
+        } => match controller.apply_config(*config, save_to_disk).await {
+            Ok(()) => IpcResponse::Ack {
+                message: "Configuration applied".to_string(),
             },
             Err(e) => IpcResponse::Error {
                 message: format!("{e:#}"),
             },
         },
+        IpcRequest::Ping { peer, count } => {
+            let rt = controller.runtime().await;
+            match execute_ping(&rt, &peer, count).await {
+                Ok((peer_id, path_kind, samples_ms)) => IpcResponse::Ping {
+                    peer_id,
+                    path_kind,
+                    samples_ms,
+                },
+                Err(e) => IpcResponse::Error {
+                    message: format!("{e:#}"),
+                },
+            }
+        }
         IpcRequest::Bench {
             peer,
             duration_secs,
             udp_mbps,
-        } => match execute_bench(&runtime, &peer, duration_secs, udp_mbps).await {
-            Ok(rep) => IpcResponse::Bench {
+        } => {
+            let rt = controller.runtime().await;
+            match execute_bench(&rt, &peer, duration_secs, udp_mbps).await {
+                Ok(rep) => IpcResponse::Bench {
+                    report: Box::new(rep),
+                },
+                Err(e) => IpcResponse::Error {
+                    message: format!("{e:#}"),
+                },
+            }
+        }
+        IpcRequest::Doctor { peer } => {
+            let rt = controller.runtime().await;
+            let rep = run_network_doctor(&rt, peer.as_deref()).await;
+            IpcResponse::Doctor {
                 report: Box::new(rep),
-            },
-            Err(e) => IpcResponse::Error {
-                message: format!("{e:#}"),
-            },
-        },
+            }
+        }
+        IpcRequest::ExportSnapshot => {
+            let rt = controller.runtime().await;
+            let doc = run_network_doctor(&rt, None).await;
+            let bundle = export_diagnostic_snapshot(&rt, "daemon_ipc", Some(&doc)).await;
+            IpcResponse::Snapshot { bundle }
+        }
+        IpcRequest::Shutdown => {
+            controller.request_shutdown();
+            IpcResponse::Ack {
+                message: "Shutdown initiated".to_string(),
+            }
+        }
     };
 
     wr.write_all(&serde_json::to_vec(&resp)?).await?;
@@ -218,8 +357,9 @@ pub async fn call_daemon_ipc(ipc_file_path: &Path, request: IpcRequest) -> Resul
         )
     })?;
     let info: IpcEndpointFile = serde_json::from_str(&raw)?;
-    let stream = TcpStream::connect(info.addr)
+    let stream = tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(info.addr))
         .await
+        .with_context(|| format!("Timed out connecting to xlink daemon IPC at {}", info.addr))?
         .with_context(|| format!("Could not connect to xlink daemon IPC at {}", info.addr))?;
     let (rd, mut wr) = stream.into_split();
     let env = IpcEnvelope {
@@ -236,6 +376,26 @@ pub async fn call_daemon_ipc(ipc_file_path: &Path, request: IpcRequest) -> Resul
     }
     let resp: IpcResponse = serde_json::from_str(&line)?;
     Ok(resp)
+}
+
+/// Probes candidate IPC files to discover a currently alive background `xlink` service.
+pub async fn discover_running_daemon(
+    candidates: &[PathBuf],
+) -> Option<(PathBuf, NodeStatusReport, Option<PathBuf>, u32)> {
+    for path in candidates {
+        if !path.exists() {
+            continue;
+        }
+        if let Ok(IpcResponse::Status {
+            report,
+            config_path,
+            pid,
+        }) = call_daemon_ipc(path, IpcRequest::Status).await
+        {
+            return Some((path.clone(), *report, config_path, pid));
+        }
+    }
+    None
 }
 
 fn rand_u128() -> u128 {

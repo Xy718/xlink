@@ -219,6 +219,40 @@ impl XlinkConfig {
         toml::from_str(&raw)
             .with_context(|| format!("Failed to parse TOML config {}", path.display()))
     }
+
+    pub fn load_or_default(path: &Path) -> Result<Self> {
+        if path.exists() {
+            Self::load(path)
+        } else {
+            let mut cfg = Self::default();
+            cfg.socks5 = Some(Socks5Section {
+                listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1080),
+                default_peer: None,
+            });
+            Ok(cfg)
+        }
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("Failed to create config directory {}", parent.display()))?;
+        }
+        let body = toml::to_string_pretty(self).context("Failed to serialize XlinkConfig to TOML")?;
+        fs::write(path, body)
+            .with_context(|| format!("Failed to write config file {}", path.display()))
+    }
+
+    /// Returns a sanitized copy with sensitive credentials masked for diagnostic sharing.
+    pub fn redacted(&self) -> Self {
+        let mut copy = self.clone();
+        if copy.security.token.as_ref().is_some_and(|t| !t.is_empty()) {
+            copy.security.token = Some("***redacted***".to_string());
+        }
+        copy
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -234,6 +268,8 @@ pub struct NodeSection {
     pub enable_dht: bool,
     #[serde(default = "default_true")]
     pub enable_pkarr_https: bool,
+    #[serde(default = "default_true")]
+    pub auto_connect: bool,
     #[serde(default)]
     pub relay_mode: RelayStrategy,
     pub relay_url: Option<String>,
@@ -252,6 +288,7 @@ impl Default for NodeSection {
             bypass_vpn: true,
             enable_dht: true,
             enable_pkarr_https: true,
+            auto_connect: true,
             relay_mode: RelayStrategy::Disabled,
             relay_url: None,
             ipc_listen: None,
@@ -603,9 +640,69 @@ pub fn default_state_dir() -> PathBuf {
     home.join(".xlink")
 }
 
+/// Default configuration file inside `~/.xlink/xlink.toml`.
+pub fn default_config_file() -> PathBuf {
+    default_state_dir().join("xlink.toml")
+}
+
 /// Default local IPC control address file inside `~/.xlink/ipc.addr`.
 pub fn default_ipc_addr_file() -> PathBuf {
     default_state_dir().join("ipc.addr")
+}
+
+/// Ordered candidate IPC control files checked by CLI and Desktop GUI to discover a running daemon.
+pub fn candidate_ipc_addr_files() -> Vec<PathBuf> {
+    let mut list = vec![default_ipc_addr_file()];
+    #[cfg(unix)]
+    {
+        list.push(PathBuf::from("/etc/xlink/ipc.addr"));
+        list.push(PathBuf::from("/var/run/xlink.ipc.addr"));
+    }
+    #[cfg(windows)]
+    {
+        if let Some(pd) = std::env::var_os("ProgramData") {
+            list.push(PathBuf::from(pd).join("xlink").join("ipc.addr"));
+        }
+    }
+    list
+}
+
+/// Structured preview returned when validating a pasted `NodeId` or `xlk1:` ticket in GUI/CLI.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ParsedPeerInput {
+    pub node_id: String,
+    pub short_id: String,
+    pub is_ticket: bool,
+    pub direct_addrs: Vec<String>,
+    pub relay_url: Option<String>,
+}
+
+/// Validates and parses a raw `EndpointId` or `xlk1:...` ticket string without touching the network.
+pub fn inspect_peer_input(raw: &str) -> Result<ParsedPeerInput> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("Peer identifier is empty");
+    }
+    if trimmed.starts_with("xlk1:") {
+        let t = XlinkTicket::decode(trimmed)?;
+        return Ok(ParsedPeerInput {
+            node_id: t.id.to_string(),
+            short_id: t.id.fmt_short().to_string(),
+            is_ticket: true,
+            direct_addrs: t.addrs.iter().map(ToString::to_string).collect(),
+            relay_url: t.relay,
+        });
+    }
+    let id: EndpointId = trimmed
+        .parse()
+        .with_context(|| format!("Invalid Ed25519 NodeId '{trimmed}'"))?;
+    Ok(ParsedPeerInput {
+        node_id: id.to_string(),
+        short_id: id.fmt_short().to_string(),
+        is_ticket: false,
+        direct_addrs: Vec::new(),
+        relay_url: None,
+    })
 }
 
 /// Loads or creates a persistent 32-byte Ed25519 `SecretKey`.

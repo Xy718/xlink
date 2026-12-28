@@ -1,80 +1,78 @@
 # `xlink`
 
-跨 **Windows / macOS / Linux** 的通用、无中心、免驱动高性能 P2P 组网系统（基于 Rust + `iroh` QUIC BBRv3）。
+跨Windows、macOS、Linux的通用无中心免驱动高性能P2P组网系统，基于Rust与`iroh` QUIC(Google BBRv3)构建，同时提供命令行守护进程(`xlink`)与Tauri 2.0双模式托盘桌面端(`Xlink`)。
 
-## 核心特性
+## 核心架构特性
 
-1. **三端对等全通（免驱动、免管理员权限）**：纯用户态单二进制 `xlink`，每个节点地位对等（均运行 `xlink up`），不装虚拟网卡驱动、不弹 UAC、无需 macOS Network Extension 付费签名。
-2. **与本机 VPN / 代理软件双向零冲突**：
-   - **正向零触碰**：不创建系统 TUN 网卡、不改系统路由表、不改系统 DNS、不读系统代理环境变量。
-   - **反向防劫持**：自动跳过 `utun`、`wintun`、`Clash`、`Mihomo`、`Surge`、`Sing-box` 及 `198.18.0.0/15` Fake-IP 段，将外部 P2P UDP Socket 直接绑定到真实物理网卡（macOS `IP_BOUND_IF` / Windows `IP_UNICAST_IF` / Linux 物理源 IP），内置纯净直连 DNS 与双节点 STUN NAT 类型自诊断，并支持移动办公切网漫游感知。
-3. **零公网服务器优先（中继仅做可选盲转兜底）**：基于 Ed25519 公钥身份 + BitTorrent Mainline DHT + Pkarr HTTPS 443 离线签名解析 + 原生 IPv6/STUN UDP 打洞，0 台自有公网服务器即可跨网自动寻址直连；极端双端对称 NAT4 网络可按需配置无状态加密中继。
-4. **串流级高带宽低延迟底座**：
-   - 启用 **Google BBRv3** 拥塞控制 + `32 MiB` 单流 / `128 MiB` 连接级流控窗口 + `8 MiB` 内核 UDP Socket 缓冲区。
-   - **三档 QUIC 流优先级调度**（交互流 `Interactive` > 常规流 `Normal` > 批量流 `Bulk`），后台跑满大文件或高码率视频流时 SSH 终端依然毫秒级响应。
-   - **RFC 9221 不可靠数据报 + 256 槽位 O(1) 环形微帧分片重组器**，任意包长 UDP 流（含 1316B 实时音视频流至 32KB 大报文）零队头阻塞、零跨包卡顿。
-5. **通用无感接入**：
-   - **混合透明网关（`--socks5 127.0.0.1:1080`）**：单端口同时支持 SOCKS5（`CONNECT` + `UDP ASSOCIATE`）与 HTTP `CONNECT` / 普通 HTTP 代理，原生支持 `<节点别名>.xlink` 语义化虚拟域名（如 `office-mac.xlink`）与远端内网子网路由，免改宿主机 `/etc/hosts`。
-   - **正/反向原生端口映射（`-L` / `-R`）**：零代理握手开销承载 SMB、远程桌面、4K60 实时桌面串流与音视频推拉流。
-   - **内置链路诊断与一键带宽/抖动自检**：内置 `xlink status`、`xlink ping`、`xlink bench`（无需额外部署 `iperf3`）。
+1. **三端对等免驱动**：纯用户态运行，不安装系统虚拟网卡驱动、不弹管理员UAC、无需macOS Network Extension签名。
+2. **宿主机VPN与代理双向零冲突**：
+   - 正向零触碰：不创建TUN网卡、不修改系统路由表、不修改系统DNS。
+   - 反向物理直绑：自动识别并跳过`utun`、`wintun`、`Clash`、`Mihomo`、`Surge`、`Sing-box`及`198.18.0.0/15` Fake-IP网段，将外部P2P UDP Socket直接硬件绑定至真实物理网卡(macOS `IP_BOUND_IF`、Windows `IP_UNICAST_IF`、Linux物理源IP)，内置纯净直连DNS与多节点STUN NAT判定，并支持切网漫游监控。
+3. **无中心多源寻址与双向并发打洞**：基于Ed25519公钥身份，结合BitTorrent Mainline DHT、Pkarr HTTPS 443离线签名解析、原生全局IPv6及后台双向NAT保活打洞实现零服务器直连；双端严格对称型NAT4且无IPv6场景可一键切换公共中继或自定义中继兜底。
+4. **高带宽低抖动传输底座**：启用Google BBRv3拥塞控制、128MiB连接窗口、三档QUIC流优先级调度(`Interactive`、`Normal`、`Bulk`)，以及RFC 9221不可靠数据报配合256槽位O(1)环形微帧分片重组器。
+5. **Tauri 2.0双模式桌面端**：
+   - **自动接管模式**：启动桌面端时自动探测本机是否已运行开机系统服务(如macOS `LaunchDaemon`或Windows开机计划任务)；若已运行则通过本地鉴权IPC无缝接管，支持在界面直接热重载配置、测速与自检，关闭窗口退驻系统托盘，退出面板时不影响后台服务持续在线。
+   - **内嵌引擎模式**：未安装系统服务时，双击桌面端即在进程内直接启动`xlink-core`引擎并同步暴露本地IPC控制端口，终端执行`xlink status`同样可实时联查。
 
 ---
 
-## 快速上手
+## 编译与获取安装包
 
-### 1. 编译
+### GitHub Actions自动构建产物
 
-```bash
-cargo build --release -p xlink-cli
-# 产物位于: target/release/xlink (Windows 下为 target\release\xlink.exe)
-```
+推送到GitHub仓库后，[build.yml](.github/workflows/build.yml)会自动运行单元与混合负载压测，并在Actions页面产出多端构建包：
+- `xlink-windows-x64`：包含Windows安装包(`-setup.exe`/`msi`)与免安装便携包(`xlink-windows-x64-portable.zip`，内含同目录的`xlink-gui.exe`与`xlink.exe`)。
+- `xlink-macos-arm64` / `xlink-macos-x64`：包含`Xlink.dmg`与`xlink-macos-*.tar.gz`(`Xlink.app`已内置`xlink` CLI守护二进制)。
+- `xlink-linux-x64`：包含`.deb`包与`xlink-linux-x64.tar.gz`。
 
-### 2. 在公司 Mac mini 上启动对等守护进程
+打标签推送(如`git tag v0.1.0 && git push origin v0.1.0`)将自动发布到仓库私有Release页面。
 
-```bash
-# 生成固定节点密钥并查看 NodeId
-./target/release/xlink keygen
-
-# 启动守护进程 (零公网服务器模式)
-./target/release/xlink up --name office-mac --token "your-secret-token"
-```
-
-启动面板会直接打印出固定的 `NodeId` 与包含直连坐标的 `Quick Ticket (xlk1:...)`。
-
-若需配置公司 Mac mini 断电重启未登录桌面即自动入网，可生成 `LaunchDaemon` 并关闭系统休眠：
+### 本地编译
 
 ```bash
-sudo pmset -a sleep 0 disksleep 0 autorestart 1
-./target/release/xlink service --platform macos --config /etc/xlink/xlink.toml
+#编译CLI守护进程与Tauri桌面端
+cargo build --release -p xlink-cli -p xlink-gui
 ```
 
-### 3. 在外网 Windows / macOS / Linux 电脑上连接使用
+---
 
-```bash
-./target/release/xlink up \
-  --name my-laptop \
-  --token "your-secret-token" \
-  --peer office-mac=<公司MacMini的NodeId或xlk1_Ticket> \
-  --socks5 127.0.0.1:1080 \
-  -L tcp:2222:127.0.0.1:22 \
-  -L udp:9000:127.0.0.1:9000
-```
+## 跨网真机联调与排障流程(macOS无人值守端 + Windows客户端)
 
-连接后即可通过多种方式无缝访问：
-- **免记端口虚拟域名访问**：
-  - SSH 直连：`ssh -o ProxyCommand="nc -X 5 -x 127.0.0.1:1080 %h %p" user@office-mac.xlink`
-  - 浏览器或 HTTP 请求：`curl -x socks5h://127.0.0.1:1080 http://office-mac.xlink:3000`
-- **本地静态映射直连**：直接连 `127.0.0.1:2222` (SSH) 或向 `127.0.0.1:9000` 推拉高码率实时 UDP 流。
+### 第一步：部署公司macOS端(无人值守开机入网 + 桌面端接管)
 
-### 4. 实时链路状态与串流级带宽自检
+1. 从Actions下载`xlink-macos-arm64`(或`x64`)产物，将`Xlink.app`拖入`/Applications`。
+2. 打开`Xlink.app`：
+   - 进入**服务与设置 -> 网络与安全策略**，设置本机节点名称为`office-mac`，生成或填写共享鉴权密钥`Token`，点击**保存并热重载**。
+   - 回到**总览**，点击右上角**复制本机凭证**(获取`xlk1:...`连接凭证或节点公钥`NodeId`)。
+3. 若需断电重启后在未登录桌面状态下自动上线：
+   - 进入**服务与设置 -> 开机后台服务部署**，复制界面已自动填好真实路径的`macOS LaunchDaemon`配置，写入`/Library/LaunchDaemons/com.xlink.daemon.plist`：
+   ```bash
+   sudo pmset -a sleep 0 disksleep 0 autorestart 1
+   #先在Xlink桌面端点击“停止引擎”释放19820端口，再拉起系统级守护服务
+   sudo chown root:wheel /Library/LaunchDaemons/com.xlink.daemon.plist
+   sudo launchctl bootstrap system /Library/LaunchDaemons/com.xlink.daemon.plist
+   ```
+   - 随后在`Xlink.app`点击顶部**接管后台服务**，状态胶囊显示`已接管后台服务(PID ...)`即表示开机守护与桌面控制面板已打通。
 
-```bash
-# 查看物理网卡绑定、已绕过的虚拟 VPN 网卡、NAT 类型及 P2P 直连路径 (DIRECT_IPV6 / DIRECT_IPV4)
-./target/release/xlink status
+### 第二步：配置家里Windows端并双向添加节点
 
-# 测试应用层真实往返延迟
-./target/release/xlink ping office-mac
+1. 解压`xlink-windows-x64-portable.zip`或安装Setup程序，运行`xlink-gui.exe`。
+2. **首次弹出Windows Defender防火墙提示时，务必同时勾选“专用网络”与“公用网络”并允许访问**，确保UDP打洞端口收发畅通。
+3. 进入**服务与设置**，填入与macOS端一致的`Token`并保存。
+4. 进入**节点与映射 -> 对等节点通讯录**，添加别名`office-mac`并粘贴macOS端的`xlk1:`凭证(或公钥`NodeId`)保存。
+   - *双向打洞建议*：若两端均无公网IPv6且处于纯零中继模式(`仅直连`)，建议把Windows端的连接凭证也添加到macOS端的节点通讯录中；两端后台自动连接器会双向并发发送QUIC握手包，无需中继即可穿透双端锥型NAT(NAT2/NAT3)。
+5. 在**端口映射规则**按需点击`SSH 22`、`VNC 5900`等快捷模板一键生效，或直接将本地SSH/浏览器的SOCKS5代理指向`127.0.0.1:1080`访问`office-mac.xlink`。
 
-# 一键实测 BBRv3 可靠流极限吞吐 + 1316B 实时 UDP 流丢包率与抖动 (Jitter)
-./target/release/xlink bench office-mac --duration 4 --udp-mbps 100
-```
+### 第三步：真机跨网不通时的一键排障定位
+
+打开桌面端**网络诊断**页签(或终端执行`xlink doctor`)：
+
+1. 点击**连通性自检**：
+   - 检查**物理网卡与代理隔离**：确认已绑定真实联网网卡(如`en0`、`Ethernet`、`Wi-Fi`)且已跳过本机开启的`utun`、`wintun`、`Mihomo`等虚拟网卡。
+   - 检查**NAT穿透与公网可达性**：
+     - 若一端或双端显示`对称型NAT4`且无全局IPv6，纯零服务器UDP端口预测易受企业级防火墙随机端口策略阻断，直接点击自检建议右侧的**一键启用公共中继辅助**(切换为`public`或填入自定义Relay)，完成信令打洞与加密转发兜底。
+   - 检查**节点探测**：
+     - 报`QUIC握手超时`：核查对端是否在线、Windows防火墙是否拦截了`xlink-gui.exe`/`xlink.exe`的UDP入站，或尝试开启公共中继辅助。
+     - 报`底层QUIC已连通，但应用层鉴权失败`：两端`Token`不一致，或被访问端开启了`allow_peers`白名单但未包含本机`NodeId`。
+2. 连通后点击**带宽与抖动压测**(或终端`xlink bench office-mac --udp-mbps 100`)，实测当前跨网链路的BBRv3可靠吞吐、1316B实时UDP到达码率、丢包率与毫秒级抖动。
+3. 若遇到复杂企业网策略，点击**复制排障快照**(或执行`xlink snapshot`)，系统会自动对`Token`脱敏并导出双端网卡、NAT观测样本与最近连接事件JSON，便于直接对比定位。

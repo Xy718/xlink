@@ -1,6 +1,3 @@
-mod ipc;
-mod service;
-
 use std::{
     fs,
     net::SocketAddr,
@@ -15,14 +12,15 @@ use ipnet::IpNet;
 use xlink_core::{
     XlinkRuntime,
     config::{
-        RelayStrategy, Socks5Section, XlinkConfig, default_ipc_addr_file, default_state_dir,
-        load_or_create_secret_key,
+        RelayStrategy, Socks5Section, XlinkConfig, candidate_ipc_addr_files,
+        default_config_file, default_ipc_addr_file, default_state_dir, load_or_create_secret_key,
+    },
+    doctor::{NetworkDoctorReport, export_diagnostic_snapshot, run_network_doctor},
+    ipc::{
+        DaemonController, IpcRequest, IpcResponse, call_daemon_ipc, discover_running_daemon,
+        execute_bench, execute_ping, start_ipc_server,
     },
     pool::{BenchmarkReport, NodeStatusReport},
-};
-
-use crate::{
-    ipc::{IpcRequest, IpcResponse, call_daemon_ipc, execute_bench, execute_ping, start_ipc_server},
     service::{ServicePlatform, render_service_config},
 };
 
@@ -35,6 +33,23 @@ use crate::{
 struct Cli {
     #[command(subcommand)]
     command: Commands,
+}
+
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum CliServicePlatform {
+    Macos,
+    Linux,
+    Windows,
+}
+
+impl From<CliServicePlatform> for ServicePlatform {
+    fn from(value: CliServicePlatform) -> Self {
+        match value {
+            CliServicePlatform::Macos => Self::Macos,
+            CliServicePlatform::Linux => Self::Linux,
+            CliServicePlatform::Windows => Self::Windows,
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -82,10 +97,27 @@ enum Commands {
         json: bool,
     },
 
+    /// Run cross-network connectivity self-diagnosis (NIC, Fake-IP DNS, NAT4 matrix, peer reachability)
+    Doctor {
+        peer: Option<String>,
+        #[arg(long)]
+        token: Option<String>,
+        #[arg(long)]
+        ipc_file: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Export redacted diagnostic snapshot JSON for remote troubleshooting
+    Snapshot {
+        #[arg(long)]
+        ipc_file: Option<PathBuf>,
+    },
+
     /// Output unattended boot daemon template for macOS LaunchDaemon, Linux systemd, or Windows
     Service {
         #[arg(long, value_enum)]
-        platform: Option<ServicePlatform>,
+        platform: Option<CliServicePlatform>,
         #[arg(short = 'c', long)]
         config: Option<PathBuf>,
         #[arg(long)]
@@ -126,6 +158,10 @@ struct UpArgs {
     /// Disable Pkarr HTTPS fallback resolver
     #[arg(long)]
     no_pkarr_https: bool,
+
+    /// Disable background peer auto-connect & NAT keep-warm loop
+    #[arg(long)]
+    no_auto_connect: bool,
 
     /// Bind strictly to 127.0.0.1 loopback (offline local testing)
     #[arg(long)]
@@ -193,9 +229,9 @@ async fn main() -> Result<()> {
         }
         Commands::Up(args) => run_up(*args).await?,
         Commands::Status { ipc_file, json } => {
-            let ipc_path = ipc_file.unwrap_or_else(default_ipc_addr_file);
+            let ipc_path = resolve_ipc_path(ipc_file).await?;
             match call_daemon_ipc(&ipc_path, IpcRequest::Status).await? {
-                IpcResponse::Status { report } => {
+                IpcResponse::Status { report, .. } => {
                     if json {
                         println!("{}", serde_json::to_string_pretty(&report)?);
                     } else {
@@ -212,8 +248,7 @@ async fn main() -> Result<()> {
             token,
             ipc_file,
         } => {
-            let ipc_path = ipc_file.unwrap_or_else(default_ipc_addr_file);
-            let (peer_id, path_kind, samples) = if ipc_path.exists()
+            let (peer_id, path_kind, samples) = if let Ok(ipc_path) = resolve_ipc_path(ipc_file).await
                 && let Ok(resp) =
                     call_daemon_ipc(&ipc_path, IpcRequest::Ping { peer: peer.clone(), count }).await
             {
@@ -227,7 +262,6 @@ async fn main() -> Result<()> {
                     _ => bail!("Unexpected IPC response"),
                 }
             } else {
-                // One-shot ephemeral mode when no background daemon is running
                 let rt = build_ephemeral_runtime(token).await?;
                 let res = execute_ping(&rt, &peer, count).await;
                 rt.shutdown().await;
@@ -253,8 +287,7 @@ async fn main() -> Result<()> {
             ipc_file,
             json,
         } => {
-            let ipc_path = ipc_file.unwrap_or_else(default_ipc_addr_file);
-            let report = if ipc_path.exists()
+            let report = if let Ok(ipc_path) = resolve_ipc_path(ipc_file).await
                 && let Ok(resp) = call_daemon_ipc(
                     &ipc_path,
                     IpcRequest::Bench {
@@ -283,17 +316,64 @@ async fn main() -> Result<()> {
                 print_bench_report(&report);
             }
         }
+        Commands::Doctor {
+            peer,
+            token,
+            ipc_file,
+            json,
+        } => {
+            let report = if let Ok(ipc_path) = resolve_ipc_path(ipc_file).await
+                && let Ok(resp) =
+                    call_daemon_ipc(&ipc_path, IpcRequest::Doctor { peer: peer.clone() }).await
+            {
+                match resp {
+                    IpcResponse::Doctor { report } => *report,
+                    IpcResponse::Error { message } => bail!("Doctor error: {message}"),
+                    _ => bail!("Unexpected IPC response"),
+                }
+            } else {
+                let rt = build_ephemeral_runtime(token).await?;
+                let rep = run_network_doctor(&rt, peer.as_deref()).await;
+                rt.shutdown().await;
+                rep
+            };
+
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print_doctor_report(&report);
+            }
+        }
+        Commands::Snapshot { ipc_file } => {
+            let bundle = if let Ok(ipc_path) = resolve_ipc_path(ipc_file).await
+                && let Ok(IpcResponse::Snapshot { bundle }) =
+                    call_daemon_ipc(&ipc_path, IpcRequest::ExportSnapshot).await
+            {
+                bundle
+            } else {
+                let rt = build_ephemeral_runtime(None).await?;
+                let doc = run_network_doctor(&rt, None).await;
+                let b = export_diagnostic_snapshot(&rt, "cli_ephemeral", Some(&doc)).await;
+                rt.shutdown().await;
+                b
+            };
+            println!("{}", serde_json::to_string_pretty(&bundle)?);
+        }
         Commands::Service {
             platform,
             config,
             binary,
         } => {
-            let plat = platform.unwrap_or_else(ServicePlatform::detect_current);
+            let plat = platform
+                .map(Into::into)
+                .unwrap_or_else(ServicePlatform::detect_current);
             let bin = match binary {
                 Some(b) => b,
-                None => std::env::current_exe().unwrap_or_else(|_| PathBuf::from("/usr/local/bin/xlink")),
+                None => {
+                    std::env::current_exe().unwrap_or_else(|_| PathBuf::from("/usr/local/bin/xlink"))
+                }
             };
-            let cfg = config.unwrap_or_else(|| default_state_dir().join("xlink.toml"));
+            let cfg = config.unwrap_or_else(default_config_file);
             print!("{}", render_service_config(plat, &bin, &cfg));
         }
     }
@@ -301,9 +381,27 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+async fn resolve_ipc_path(override_path: Option<PathBuf>) -> Result<PathBuf> {
+    if let Some(p) = override_path {
+        return Ok(p);
+    }
+    let candidates = candidate_ipc_addr_files();
+    if let Some((found, _, _, _)) = discover_running_daemon(&candidates).await {
+        return Ok(found);
+    }
+    Ok(default_ipc_addr_file())
+}
+
 async fn run_up(args: UpArgs) -> Result<()> {
-    let mut cfg = if let Some(path) = &args.config {
+    let config_path = args.config.clone();
+    let mut cfg = if let Some(path) = &config_path {
         XlinkConfig::load(path)?
+    } else if default_config_file().exists()
+        && args.peers.is_empty()
+        && args.forwards.is_empty()
+        && args.reverses.is_empty()
+    {
+        XlinkConfig::load(&default_config_file())?
     } else {
         XlinkConfig::default()
     };
@@ -328,6 +426,9 @@ async fn run_up(args: UpArgs) -> Result<()> {
     }
     if args.no_pkarr_https {
         cfg.node.enable_pkarr_https = false;
+    }
+    if args.no_auto_connect {
+        cfg.node.auto_connect = false;
     }
     if args.loopback_only {
         cfg.node.loopback_only = true;
@@ -385,21 +486,24 @@ async fn run_up(args: UpArgs) -> Result<()> {
 
     let ipc_path = args.ipc_file.unwrap_or_else(default_ipc_addr_file);
     let runtime = Arc::new(XlinkRuntime::start(cfg.clone()).await?);
-    let (_ipc_addr, ipc_task) =
-        start_ipc_server(runtime.clone(), cfg.node.ipc_listen, ipc_path.clone()).await?;
-
     let initial_status = runtime.status().await;
+    let (controller, mut shutdown_rx) = DaemonController::new(runtime, config_path);
+    let (_ipc_addr, ipc_task) =
+        start_ipc_server(controller.clone(), cfg.node.ipc_listen, ipc_path.clone()).await?;
+
     print_status_report(&initial_status);
 
-    tokio::signal::ctrl_c()
-        .await
-        .context("Failed waiting for Ctrl+C signal")?;
+    tokio::select! {
+        res = tokio::signal::ctrl_c() => {
+            res.context("Failed waiting for Ctrl+C signal")?;
+        }
+        _ = shutdown_rx.changed() => {}
+    }
+
     println!("\nShutting down xlink daemon...");
     ipc_task.abort();
     let _ = fs::remove_file(&ipc_path);
-    if let Ok(rt) = Arc::try_unwrap(runtime) {
-        rt.shutdown().await;
-    }
+    controller.runtime().await.abort_all().await;
     Ok(())
 }
 
@@ -422,6 +526,7 @@ fn resolve_cli_mapping_peer(spec: &str, cfg: &XlinkConfig) -> Result<(String, St
 async fn build_ephemeral_runtime(token: Option<String>) -> Result<XlinkRuntime> {
     let mut cfg = XlinkConfig::default();
     cfg.node.bind_port = 0;
+    cfg.node.auto_connect = false;
     cfg.node.key_file = Some(default_state_dir().join("ephemeral-cli.key"));
     cfg.security.token = token;
     XlinkRuntime::start(cfg).await
@@ -507,4 +612,44 @@ fn print_bench_report(rep: &BenchmarkReport) {
         rep.udp_out_of_order
     );
     println!("==========================================================");
+}
+
+fn print_doctor_report(rep: &NetworkDoctorReport) {
+    println!("================ xlink Network Doctor ({}) ================", rep.os_platform);
+    for chk in &rep.checks {
+        let tag = match chk.status.as_str() {
+            "ok" => "[OK]  ",
+            "warn" => "[WARN]",
+            _ => "[ERR] ",
+        };
+        println!("{tag} {}: {}", chk.title, chk.detail);
+        if let Some(ref hint) = chk.action_hint {
+            println!("       -> 建议: {hint}");
+        }
+    }
+    if !rep.peer_probes.is_empty() {
+        println!("----------------------------------------------------------------");
+        for p in &rep.peer_probes {
+            if p.reachable {
+                println!(
+                    "[OK]   节点 {} ({}) 连通: 路径={}, 地址={}, RTT={:.2} ms, MTU={:?}",
+                    p.alias,
+                    &p.peer_id[..p.peer_id.len().min(12)],
+                    p.path_kind,
+                    p.selected_addr.as_deref().unwrap_or("-"),
+                    p.rtt_ms.unwrap_or(0.0),
+                    p.datagram_mtu
+                );
+            } else {
+                println!(
+                    "[ERR]  节点 {} ({}) 未通 ({}): {}",
+                    p.alias,
+                    &p.peer_id[..p.peer_id.len().min(12)],
+                    p.path_kind,
+                    p.error.as_deref().unwrap_or("未知原因")
+                );
+            }
+        }
+    }
+    println!("================================================================");
 }
