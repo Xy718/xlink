@@ -1,0 +1,510 @@
+mod ipc;
+mod service;
+
+use std::{
+    fs,
+    net::SocketAddr,
+    path::PathBuf,
+    str::FromStr,
+    sync::Arc,
+};
+
+use anyhow::{Context, Result, anyhow, bail};
+use clap::{Parser, Subcommand};
+use ipnet::IpNet;
+use xlink_core::{
+    XlinkRuntime,
+    config::{
+        RelayStrategy, Socks5Section, XlinkConfig, default_ipc_addr_file, default_state_dir,
+        load_or_create_secret_key,
+    },
+    pool::{BenchmarkReport, NodeStatusReport},
+};
+
+use crate::{
+    ipc::{IpcRequest, IpcResponse, call_daemon_ipc, execute_bench, execute_ping, start_ipc_server},
+    service::{ServicePlatform, render_service_config},
+};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "xlink",
+    version,
+    about = "Cross-platform zero-server P2P QUIC overlay network with VPN/proxy isolation"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Generate or display the persistent Ed25519 node identity key
+    Keygen {
+        #[arg(long)]
+        key_file: Option<PathBuf>,
+    },
+
+    /// Start the symmetric xlink peer daemon
+    Up(Box<UpArgs>),
+
+    /// Query live physical interface, NAT profile, and P2P path telemetry from the running daemon
+    Status {
+        #[arg(long)]
+        ipc_file: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Measure application-layer round-trip latency to a peer alias, NodeId, or ticket
+    Ping {
+        peer: String,
+        #[arg(short = 'n', long, default_value_t = 4)]
+        count: u32,
+        #[arg(long)]
+        token: Option<String>,
+        #[arg(long)]
+        ipc_file: Option<PathBuf>,
+    },
+
+    /// Run built-in BBRv3 stream bandwidth + real-time 1316B UDP media loss/jitter benchmark
+    Bench {
+        peer: String,
+        #[arg(short = 'd', long, default_value_t = 4)]
+        duration: u64,
+        #[arg(long, default_value_t = 80)]
+        udp_mbps: u64,
+        #[arg(long)]
+        token: Option<String>,
+        #[arg(long)]
+        ipc_file: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Output unattended boot daemon template for macOS LaunchDaemon, Linux systemd, or Windows
+    Service {
+        #[arg(long, value_enum)]
+        platform: Option<ServicePlatform>,
+        #[arg(short = 'c', long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        binary: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, clap::Args)]
+struct UpArgs {
+    /// Optional TOML configuration file
+    #[arg(short = 'c', long)]
+    config: Option<PathBuf>,
+
+    /// Human-readable node name
+    #[arg(long)]
+    name: Option<String>,
+
+    /// Path to persistent Ed25519 secret key
+    #[arg(long)]
+    key_file: Option<PathBuf>,
+
+    /// Local UDP port to bind (0 for automatic)
+    #[arg(short = 'p', long)]
+    bind_port: Option<u16>,
+
+    /// Explicit physical network interface name (e.g. en0, eth0)
+    #[arg(long)]
+    bind_interface: Option<String>,
+
+    /// Disable automatic VPN/Proxy virtual NIC bypass
+    #[arg(long)]
+    no_bypass_vpn: bool,
+
+    /// Disable Mainline DHT discovery
+    #[arg(long)]
+    no_dht: bool,
+
+    /// Disable Pkarr HTTPS fallback resolver
+    #[arg(long)]
+    no_pkarr_https: bool,
+
+    /// Bind strictly to 127.0.0.1 loopback (offline local testing)
+    #[arg(long)]
+    loopback_only: bool,
+
+    /// Relay fallback policy: disabled (default 0-server), custom, or public
+    #[arg(long)]
+    relay_mode: Option<String>,
+
+    /// Custom self-hosted relay URL when relay-mode is custom
+    #[arg(long)]
+    relay_url: Option<String>,
+
+    /// Shared BLAKE3 authentication token
+    #[arg(long, env = "XLINK_TOKEN")]
+    token: Option<String>,
+
+    /// Allow inbound peer EndpointId (repeatable)
+    #[arg(long = "allow-peer")]
+    allow_peers: Vec<String>,
+
+    /// Allow inbound routing to LAN CIDR subnet, e.g. 192.168.1.0/24 (repeatable)
+    #[arg(long = "allow-subnet")]
+    allow_subnets: Vec<IpNet>,
+
+    /// Start local hybrid SOCKS5 (TCP+UDP) & HTTP Connect gateway (e.g. 127.0.0.1:1080)
+    #[arg(long)]
+    socks5: Option<SocketAddr>,
+
+    /// Register remote peer as `<alias>=<NodeId_or_xlk1_ticket>` (repeatable)
+    #[arg(long = "peer")]
+    peers: Vec<String>,
+
+    /// Local forward mapping (`[alias@]<tcp|udp>:<lport>:<rhost>:<rport>`) (repeatable)
+    #[arg(short = 'L', long = "forward")]
+    forwards: Vec<String>,
+
+    /// Remote reverse mapping (`[alias@]<tcp>:<rport>:<lhost>:<lport>`) (repeatable)
+    #[arg(short = 'R', long = "reverse")]
+    reverses: Vec<String>,
+
+    /// Path to write local IPC control endpoint JSON
+    #[arg(long)]
+    ipc_file: Option<PathBuf>,
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .with_target(false)
+        .init();
+
+    let cli = Cli::parse();
+
+    match cli.command {
+        Commands::Keygen { key_file } => {
+            let path = key_file.unwrap_or_else(|| default_state_dir().join("node.key"));
+            let sk = load_or_create_secret_key(&path)?;
+            println!("Key File : {}", path.display());
+            println!("NodeId   : {}", sk.public());
+        }
+        Commands::Up(args) => run_up(*args).await?,
+        Commands::Status { ipc_file, json } => {
+            let ipc_path = ipc_file.unwrap_or_else(default_ipc_addr_file);
+            match call_daemon_ipc(&ipc_path, IpcRequest::Status).await? {
+                IpcResponse::Status { report } => {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&report)?);
+                    } else {
+                        print_status_report(&report);
+                    }
+                }
+                IpcResponse::Error { message } => bail!("Daemon error: {message}"),
+                _ => bail!("Unexpected IPC response"),
+            }
+        }
+        Commands::Ping {
+            peer,
+            count,
+            token,
+            ipc_file,
+        } => {
+            let ipc_path = ipc_file.unwrap_or_else(default_ipc_addr_file);
+            let (peer_id, path_kind, samples) = if ipc_path.exists()
+                && let Ok(resp) =
+                    call_daemon_ipc(&ipc_path, IpcRequest::Ping { peer: peer.clone(), count }).await
+            {
+                match resp {
+                    IpcResponse::Ping {
+                        peer_id,
+                        path_kind,
+                        samples_ms,
+                    } => (peer_id, path_kind, samples_ms),
+                    IpcResponse::Error { message } => bail!("Ping error: {message}"),
+                    _ => bail!("Unexpected IPC response"),
+                }
+            } else {
+                // One-shot ephemeral mode when no background daemon is running
+                let rt = build_ephemeral_runtime(token).await?;
+                let res = execute_ping(&rt, &peer, count).await;
+                rt.shutdown().await;
+                res?
+            };
+
+            println!("PING {peer_id} via [{path_kind}]");
+            for (i, ms) in samples.iter().enumerate() {
+                println!("  seq={}  time={:.2} ms", i + 1, ms);
+            }
+            if !samples.is_empty() {
+                let min = samples.iter().copied().fold(f64::INFINITY, f64::min);
+                let max = samples.iter().copied().fold(0.0, f64::max);
+                let avg = samples.iter().sum::<f64>() / (samples.len() as f64);
+                println!("--- min/avg/max = {:.2} / {:.2} / {:.2} ms ---", min, avg, max);
+            }
+        }
+        Commands::Bench {
+            peer,
+            duration,
+            udp_mbps,
+            token,
+            ipc_file,
+            json,
+        } => {
+            let ipc_path = ipc_file.unwrap_or_else(default_ipc_addr_file);
+            let report = if ipc_path.exists()
+                && let Ok(resp) = call_daemon_ipc(
+                    &ipc_path,
+                    IpcRequest::Bench {
+                        peer: peer.clone(),
+                        duration_secs: duration,
+                        udp_mbps,
+                    },
+                )
+                .await
+            {
+                match resp {
+                    IpcResponse::Bench { report } => *report,
+                    IpcResponse::Error { message } => bail!("Bench error: {message}"),
+                    _ => bail!("Unexpected IPC response"),
+                }
+            } else {
+                let rt = build_ephemeral_runtime(token).await?;
+                let res = execute_bench(&rt, &peer, duration, udp_mbps).await;
+                rt.shutdown().await;
+                res?
+            };
+
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print_bench_report(&report);
+            }
+        }
+        Commands::Service {
+            platform,
+            config,
+            binary,
+        } => {
+            let plat = platform.unwrap_or_else(ServicePlatform::detect_current);
+            let bin = match binary {
+                Some(b) => b,
+                None => std::env::current_exe().unwrap_or_else(|_| PathBuf::from("/usr/local/bin/xlink")),
+            };
+            let cfg = config.unwrap_or_else(|| default_state_dir().join("xlink.toml"));
+            print!("{}", render_service_config(plat, &bin, &cfg));
+        }
+    }
+
+    Ok(())
+}
+
+async fn run_up(args: UpArgs) -> Result<()> {
+    let mut cfg = if let Some(path) = &args.config {
+        XlinkConfig::load(path)?
+    } else {
+        XlinkConfig::default()
+    };
+
+    if let Some(name) = args.name {
+        cfg.node.name = Some(name);
+    }
+    if let Some(kf) = args.key_file {
+        cfg.node.key_file = Some(kf);
+    }
+    if let Some(port) = args.bind_port {
+        cfg.node.bind_port = port;
+    }
+    if let Some(iface) = args.bind_interface {
+        cfg.node.bind_interface = Some(iface);
+    }
+    if args.no_bypass_vpn {
+        cfg.node.bypass_vpn = false;
+    }
+    if args.no_dht {
+        cfg.node.enable_dht = false;
+    }
+    if args.no_pkarr_https {
+        cfg.node.enable_pkarr_https = false;
+    }
+    if args.loopback_only {
+        cfg.node.loopback_only = true;
+    }
+    if let Some(rm) = args.relay_mode {
+        cfg.node.relay_mode = RelayStrategy::from_str(&rm)?;
+    }
+    if let Some(ru) = args.relay_url {
+        cfg.node.relay_url = Some(ru);
+    }
+    if let Some(tok) = args.token {
+        cfg.security.token = Some(tok);
+    }
+    cfg.security.allow_peers.extend(args.allow_peers);
+    cfg.security
+        .allow_subnets
+        .extend(args.allow_subnets.into_iter().map(|n| n.to_string()));
+
+    if let Some(s5_addr) = args.socks5 {
+        cfg.socks5 = Some(Socks5Section {
+            listen: s5_addr,
+            default_peer: cfg.socks5.and_then(|s| s.default_peer),
+        });
+    }
+
+    for peer_kv in &args.peers {
+        let (alias, val) = peer_kv.split_once('=').ok_or_else(|| {
+            anyhow!("Invalid --peer '{peer_kv}'. Expected format: <alias>=<NodeId_or_Ticket>")
+        })?;
+        let entry = cfg.peers.entry(alias.trim().to_string()).or_default();
+        if val.trim().starts_with("xlk1:") {
+            entry.ticket = Some(val.trim().to_string());
+        } else {
+            entry.id = Some(val.trim().to_string());
+        }
+    }
+
+    for fwd in args.forwards {
+        let (alias, rule_str) = resolve_cli_mapping_peer(&fwd, &cfg)?;
+        cfg.peers
+            .get_mut(&alias)
+            .expect("peer verified")
+            .forwards
+            .push(rule_str);
+    }
+
+    for rev in args.reverses {
+        let (alias, rule_str) = resolve_cli_mapping_peer(&rev, &cfg)?;
+        cfg.peers
+            .get_mut(&alias)
+            .expect("peer verified")
+            .reverse_forwards
+            .push(rule_str);
+    }
+
+    let ipc_path = args.ipc_file.unwrap_or_else(default_ipc_addr_file);
+    let runtime = Arc::new(XlinkRuntime::start(cfg.clone()).await?);
+    let (_ipc_addr, ipc_task) =
+        start_ipc_server(runtime.clone(), cfg.node.ipc_listen, ipc_path.clone()).await?;
+
+    let initial_status = runtime.status().await;
+    print_status_report(&initial_status);
+
+    tokio::signal::ctrl_c()
+        .await
+        .context("Failed waiting for Ctrl+C signal")?;
+    println!("\nShutting down xlink daemon...");
+    ipc_task.abort();
+    let _ = fs::remove_file(&ipc_path);
+    if let Ok(rt) = Arc::try_unwrap(runtime) {
+        rt.shutdown().await;
+    }
+    Ok(())
+}
+
+fn resolve_cli_mapping_peer(spec: &str, cfg: &XlinkConfig) -> Result<(String, String)> {
+    if let Some((alias, rest)) = spec.split_once('@') {
+        if !cfg.peers.contains_key(alias) {
+            bail!("Forward rule references unknown peer alias '{alias}'");
+        }
+        return Ok((alias.to_string(), rest.to_string()));
+    }
+    if cfg.peers.len() == 1 {
+        let only_alias = cfg.peers.keys().next().unwrap().clone();
+        return Ok((only_alias, spec.to_string()));
+    }
+    bail!(
+        "Mapping '{spec}' must prefix a peer alias (`<alias>@{spec}`) when 0 or multiple peers are configured"
+    )
+}
+
+async fn build_ephemeral_runtime(token: Option<String>) -> Result<XlinkRuntime> {
+    let mut cfg = XlinkConfig::default();
+    cfg.node.bind_port = 0;
+    cfg.node.key_file = Some(default_state_dir().join("ephemeral-cli.key"));
+    cfg.security.token = token;
+    XlinkRuntime::start(cfg).await
+}
+
+fn print_status_report(rep: &NodeStatusReport) {
+    println!("================================================================");
+    println!("xlink Node       : {}", rep.node_name);
+    println!("NodeId (PubKey)  : {}", rep.node_id);
+    println!("Quick Ticket     : {}", rep.ticket);
+    println!(
+        "Physical NIC     : {} (IPv4: {:?}, Global IPv6: {:?})",
+        rep.physical_nic
+            .interface_name
+            .as_deref()
+            .unwrap_or("default/loopback"),
+        rep.physical_nic.ipv4,
+        rep.physical_nic.ipv6
+    );
+    if !rep.physical_nic.skipped_virtual_interfaces.is_empty() {
+        println!(
+            "Bypassed VPN/TUN : {}",
+            rep.physical_nic.skipped_virtual_interfaces.join(", ")
+        );
+    }
+    println!(
+        "NAT Profile      : {} (External IPv4: {:?})",
+        rep.nat_profile.nat_kind, rep.nat_profile.external_v4
+    );
+    if let Some(s5) = rep.socks5_listen {
+        println!("SOCKS5 / HTTP    : {s5} (supports <peer-alias>.xlink virtual domains)");
+    }
+    for f in &rep.active_forwards {
+        println!("Port Mapping     : {f}");
+    }
+    if !rep.peers.is_empty() {
+        println!("----------------------------------------------------------------");
+        println!("Peers:");
+        for p in &rep.peers {
+            let short_id = if p.peer_id.len() > 12 {
+                &p.peer_id[..12]
+            } else {
+                &p.peer_id
+            };
+            println!(
+                "  [{}] ({})  state={}  addr={}  rtt={}  mtu={}  tx={:.2} Mbps  rx={:.2} Mbps",
+                p.alias,
+                short_id,
+                p.path_kind,
+                p.selected_addr.as_deref().unwrap_or("-"),
+                p.rtt_ms
+                    .map(|v| format!("{v:.2}ms"))
+                    .unwrap_or_else(|| "-".to_string()),
+                p.max_datagram_mtu
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "-".to_string()),
+                p.tx_mbps,
+                p.rx_mbps
+            );
+        }
+    }
+    println!("================================================================");
+}
+
+fn print_bench_report(rep: &BenchmarkReport) {
+    println!("================ xlink P2P Link Benchmark ================");
+    println!("Peer ID                  : {}", rep.peer_id);
+    println!("Active Transport Path    : {}", rep.path_kind);
+    println!("Application Ping RTT     : {:.2} ms", rep.rtt_ms);
+    println!(
+        "BBRv3 Reliable Stream    : {:.2} Mbps ({:.2} MiB in {} ms)",
+        rep.stream_throughput_mbps,
+        (rep.stream_bytes as f64) / (1024.0 * 1024.0),
+        rep.stream_duration_ms
+    );
+    println!(
+        "1316B Real-Time UDP Flow : {:.2} Mbps ({}/{} pkts, loss {:.2}%, jitter {:.3} ms, out-of-order {})",
+        rep.udp_achieved_mbps,
+        rep.udp_packets_received,
+        rep.udp_packets_sent,
+        rep.udp_loss_percent,
+        rep.udp_jitter_ms,
+        rep.udp_out_of_order
+    );
+    println!("==========================================================");
+}

@@ -1,0 +1,41 @@
+# xlink 对等节点标准配置文件示例
+# 用法: xlink up -c xlink.toml
+
+[node]
+name = "my-workstation"
+bind_port = 19820
+# 自动跳过 utun / wintun / Clash / Surge / Sing-box 等虚拟网卡直绑物理网卡
+bypass_vpn = true
+# 开启 BitTorrent Mainline DHT 零服务器去中心化寻址
+enable_dht = true
+# 开启 Pkarr HTTPS 443 离线签名解析兜底 (防企业防火墙过滤 BT UDP)
+enable_pkarr_https = true
+# 中继模式: "disabled" (默认纯零服务器) | "custom" (自建兜底中继) | "public"
+relay_mode = "disabled"
+# relay_url = "https://relay.example.com"
+
+[security]
+# 共享访问密钥 (BLAKE3 挑战绑定, 留空则不校验密钥)
+token = "replace-with-your-strong-secret"
+# 允许入站连接的对端公钥白名单 (留空则允许所有持正确 token 的节点访问)
+allow_peers = []
+# 允许通过本机作为跳板访问的内网子网白名单 (默认仅允许访问本机 127.0.0.1 / ::1)
+allow_subnets = []
+
+[socks5]
+# 本地混合透明网关: 同时兼容 SOCKS5 (TCP + UDP Associate)、HTTP CONNECT 以及 <别名>.xlink 域名路由
+listen = "127.0.0.1:1080"
+
+[peers.office-mac]
+id = "在此填入公司MacMini运行 xlink keygen 生成的52位公钥NodeId"
+# 可选直连坐标或 Ticket 加速首包建连
+direct_addrs = []
+# 命中以下网段或内网域名后缀的 SOCKS5 流量自动路由至 office-mac
+routes = ["192.168.1.0/24", "*.corp.local"]
+# 本地正向端口映射 (-L): <tcp|udp|udp-stream>:<本地端口>:<远端目标IP>:<远端端口>
+forwards = [
+    "tcp:2222:127.0.0.1:22",
+    "udp:9000:127.0.0.1:9000",
+]
+# 远端反向端口映射 (-R): 让 office-mac 监听远端端口并回拨至本地目标端口
+reverse_forwards = []

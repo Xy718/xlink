@@ -1,0 +1,45 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/xlink-core",
+    "crates/xlink-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+anyhow = "1.0"
+blake3 = "1.8"
+bytes = "1.11"
+clap = { version = "4.5", features = ["derive", "env"] }
+data-encoding = "2.6"
+if-addrs = "0.16"
+ipnet = "2.11"
+iroh = "1.7.0"
+iroh-base = "1.7.0"
+iroh-mainline-address-lookup = "0.6.1"
+noq-proto = "1.7.0"
+rand = "0.10"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+socket2 = { version = "0.6", features = ["all"] }
+tokio = { version = "1.44", features = ["full"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+url = "2.5"
+libc = "0.2"
+windows-sys = { version = "0.59", features = [
+    "Win32_Networking_WinSock",
+    "Win32_NetworkManagement_IpHelper",
+] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

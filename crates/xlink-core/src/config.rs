@@ -1,0 +1,703 @@
+use std::{
+    collections::BTreeMap,
+    fmt, fs,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    path::{Path, PathBuf},
+    str::FromStr,
+};
+
+use anyhow::{Context, Result, anyhow, bail};
+use ipnet::IpNet;
+use iroh::{EndpointAddr, EndpointId, RelayUrl, SecretKey, TransportAddr};
+use serde::{Deserialize, Serialize};
+
+/// QUIC ALPN protocol identifier negotiated between xlink peers.
+pub const XLINK_ALPN: &[u8] = b"xlink/v1";
+
+/// Virtual domain suffix intercepted by the local SOCKS5/HTTP gateway.
+pub const VIRTUAL_DOMAIN_SUFFIX: &str = ".xlink";
+
+/// Default UDP port for xlink peer endpoints.
+pub const DEFAULT_BIND_PORT: u16 = 19820;
+
+/// Transport mode used inside the QUIC tunnel for a port mapping rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ForwardProto {
+    /// Multiplexed QUIC bi-directional stream.
+    Tcp,
+    /// QUIC RFC 9221 unreliable datagrams with zero head-of-line blocking and micro-fragmentation.
+    UdpDatagram,
+    /// Length-framed UDP packets carried over a reliable QUIC bi-directional stream.
+    UdpStream,
+}
+
+impl fmt::Display for ForwardProto {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Tcp => write!(f, "tcp"),
+            Self::UdpDatagram => write!(f, "udp"),
+            Self::UdpStream => write!(f, "udp-stream"),
+        }
+    }
+}
+
+impl FromStr for ForwardProto {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "tcp" => Ok(Self::Tcp),
+            "udp" | "srt" | "rtp" | "udp-datagram" => Ok(Self::UdpDatagram),
+            "udp-stream" | "udp-reliable" => Ok(Self::UdpStream),
+            other => bail!(
+                "Unsupported forward protocol '{other}'. Expected: tcp, udp, srt, or udp-stream"
+            ),
+        }
+    }
+}
+
+/// Relay fallback mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum RelayStrategy {
+    /// Pure 0-server P2P mode: Mainline DHT + Pkarr + direct IPv6/STUN/LAN hole punching only.
+    #[default]
+    Disabled,
+    /// Uses a user-provided self-hosted relay server strictly as fallback when direct P2P fails.
+    Custom,
+    /// Uses public Iroh relay servers to assist hole punching and fallback relaying.
+    Public,
+}
+
+impl FromStr for RelayStrategy {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "disabled" | "none" | "off" => Ok(Self::Disabled),
+            "custom" => Ok(Self::Custom),
+            "public" | "default" => Ok(Self::Public),
+            other => bail!("Invalid relay_mode '{other}'. Expected: disabled, custom, or public"),
+        }
+    }
+}
+
+/// A parsed port mapping specification used for both `-L` (forward) and `-R` (reverse).
+///
+/// Supported string formats:
+/// - `tcp:2222:22` -> `127.0.0.1:2222` -> `127.0.0.1:22`
+/// - `udp:9000:192.168.1.50:9000` -> `127.0.0.1:9000` -> `192.168.1.50:9000`
+/// - `tcp:0.0.0.0:8080:127.0.0.1:8080` -> `0.0.0.0:8080` -> `127.0.0.1:8080`
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PortMappingRule {
+    pub proto: ForwardProto,
+    pub listen_addr: SocketAddr,
+    pub target_host: String,
+    pub target_port: u16,
+}
+
+impl fmt::Display for PortMappingRule {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{}://{} -> {}:{}",
+            self.proto, self.listen_addr, self.target_host, self.target_port
+        )
+    }
+}
+
+impl FromStr for PortMappingRule {
+    type Err = anyhow::Error;
+
+    fn from_str(spec: &str) -> Result<Self> {
+        let trimmed = spec.trim();
+        let (proto_str, rest) = trimmed.split_once(':').ok_or_else(|| {
+            anyhow!("Invalid mapping '{trimmed}'. Format: <tcp|udp>:<listen_port>:<target_host>:<target_port>")
+        })?;
+        let proto = ForwardProto::from_str(proto_str)?;
+        let tokens = split_host_port_tokens(rest);
+
+        match tokens.as_slice() {
+            [listen_port_s, target_port_s] => {
+                let listen_port: u16 = listen_port_s
+                    .parse()
+                    .with_context(|| format!("Invalid listen port '{listen_port_s}'"))?;
+                let target_port: u16 = target_port_s
+                    .parse()
+                    .with_context(|| format!("Invalid target port '{target_port_s}'"))?;
+                Ok(Self {
+                    proto,
+                    listen_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), listen_port),
+                    target_host: "127.0.0.1".to_string(),
+                    target_port,
+                })
+            }
+            [listen_port_s, target_host, target_port_s] => {
+                let listen_port: u16 = listen_port_s
+                    .parse()
+                    .with_context(|| format!("Invalid listen port '{listen_port_s}'"))?;
+                let target_port: u16 = target_port_s
+                    .parse()
+                    .with_context(|| format!("Invalid target port '{target_port_s}'"))?;
+                Ok(Self {
+                    proto,
+                    listen_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), listen_port),
+                    target_host: strip_brackets(target_host),
+                    target_port,
+                })
+            }
+            [listen_ip_s, listen_port_s, target_host, target_port_s] => {
+                let listen_ip: IpAddr = strip_brackets(listen_ip_s)
+                    .parse()
+                    .with_context(|| format!("Invalid listen IP '{listen_ip_s}'"))?;
+                let listen_port: u16 = listen_port_s
+                    .parse()
+                    .with_context(|| format!("Invalid listen port '{listen_port_s}'"))?;
+                let target_port: u16 = target_port_s
+                    .parse()
+                    .with_context(|| format!("Invalid target port '{target_port_s}'"))?;
+                Ok(Self {
+                    proto,
+                    listen_addr: SocketAddr::new(listen_ip, listen_port),
+                    target_host: strip_brackets(target_host),
+                    target_port,
+                })
+            }
+            _ => bail!(
+                "Invalid port mapping '{trimmed}'. Expected:\n  \
+                 1) <tcp|udp>:<listen_port>:<target_port>\n  \
+                 2) <tcp|udp>:<listen_port>:<target_host>:<target_port>\n  \
+                 3) <tcp|udp>:<listen_ip>:<listen_port>:<target_host>:<target_port>"
+            ),
+        }
+    }
+}
+
+fn split_host_port_tokens(input: &str) -> Vec<&str> {
+    let mut tokens = Vec::new();
+    let mut start = 0usize;
+    let mut in_brackets = false;
+    for (idx, ch) in input.char_indices() {
+        match ch {
+            '[' => in_brackets = true,
+            ']' => in_brackets = false,
+            ':' if !in_brackets => {
+                tokens.push(&input[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    tokens.push(&input[start..]);
+    tokens
+}
+
+fn strip_brackets(host: &str) -> String {
+    host.strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host)
+        .to_string()
+}
+
+/// Top-level TOML configuration for an `xlink` peer node.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct XlinkConfig {
+    #[serde(default)]
+    pub node: NodeSection,
+    #[serde(default)]
+    pub security: SecuritySection,
+    pub socks5: Option<Socks5Section>,
+    #[serde(default)]
+    pub peers: BTreeMap<String, PeerConfig>,
+}
+
+impl XlinkConfig {
+    pub fn load(path: &Path) -> Result<Self> {
+        let raw = fs::read_to_string(path)
+            .with_context(|| format!("Failed to read config file {}", path.display()))?;
+        toml::from_str(&raw)
+            .with_context(|| format!("Failed to parse TOML config {}", path.display()))
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NodeSection {
+    pub name: Option<String>,
+    pub key_file: Option<PathBuf>,
+    #[serde(default = "default_bind_port")]
+    pub bind_port: u16,
+    pub bind_interface: Option<String>,
+    #[serde(default = "default_true")]
+    pub bypass_vpn: bool,
+    #[serde(default = "default_true")]
+    pub enable_dht: bool,
+    #[serde(default = "default_true")]
+    pub enable_pkarr_https: bool,
+    #[serde(default)]
+    pub relay_mode: RelayStrategy,
+    pub relay_url: Option<String>,
+    pub ipc_listen: Option<SocketAddr>,
+    #[serde(default)]
+    pub loopback_only: bool,
+}
+
+impl Default for NodeSection {
+    fn default() -> Self {
+        Self {
+            name: None,
+            key_file: None,
+            bind_port: DEFAULT_BIND_PORT,
+            bind_interface: None,
+            bypass_vpn: true,
+            enable_dht: true,
+            enable_pkarr_https: true,
+            relay_mode: RelayStrategy::Disabled,
+            relay_url: None,
+            ipc_listen: None,
+            loopback_only: false,
+        }
+    }
+}
+
+fn default_bind_port() -> u16 {
+    DEFAULT_BIND_PORT
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SecuritySection {
+    pub token: Option<String>,
+    #[serde(default)]
+    pub allow_peers: Vec<String>,
+    #[serde(default)]
+    pub allow_subnets: Vec<String>,
+    #[serde(default = "default_true")]
+    pub allow_remote_bind: bool,
+}
+
+impl Default for SecuritySection {
+    fn default() -> Self {
+        Self {
+            token: None,
+            allow_peers: Vec::new(),
+            allow_subnets: Vec::new(),
+            allow_remote_bind: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Socks5Section {
+    pub listen: SocketAddr,
+    pub default_peer: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PeerConfig {
+    pub id: Option<String>,
+    pub ticket: Option<String>,
+    #[serde(default)]
+    pub direct_addrs: Vec<SocketAddr>,
+    pub relay_url: Option<String>,
+    #[serde(default)]
+    pub routes: Vec<String>,
+    #[serde(default)]
+    pub forwards: Vec<String>,
+    #[serde(default)]
+    pub reverse_forwards: Vec<String>,
+}
+
+impl PeerConfig {
+    /// Resolves this peer configuration into an Iroh `EndpointAddr`.
+    pub fn to_endpoint_addr(&self) -> Result<EndpointAddr> {
+        if let Some(ticket_str) = &self.ticket {
+            let mut addr = XlinkTicket::decode(ticket_str)?.to_endpoint_addr()?;
+            for &extra in &self.direct_addrs {
+                addr = addr.with_ip_addr(extra);
+            }
+            if let Some(r) = &self.relay_url {
+                let url: RelayUrl = r.parse().with_context(|| format!("Invalid relay_url '{r}'"))?;
+                addr = addr.with_relay_url(url);
+            }
+            return Ok(addr);
+        }
+
+        let id_str = self
+            .id
+            .as_deref()
+            .ok_or_else(|| anyhow!("Peer must specify either `id` or `ticket`"))?;
+        // Also allow pasting an `xlk1:...` ticket straight into `id`
+        if id_str.starts_with("xlk1:") {
+            return XlinkTicket::decode(id_str)?.to_endpoint_addr();
+        }
+        let endpoint_id: EndpointId = id_str
+            .parse()
+            .with_context(|| format!("Invalid peer EndpointId '{id_str}'"))?;
+        let mut addr = EndpointAddr::new(endpoint_id);
+        for &ip in &self.direct_addrs {
+            addr = addr.with_ip_addr(ip);
+        }
+        if let Some(r) = &self.relay_url {
+            let url: RelayUrl = r.parse().with_context(|| format!("Invalid relay_url '{r}'"))?;
+            addr = addr.with_relay_url(url);
+        }
+        Ok(addr)
+    }
+}
+
+/// Compact offline bootstrap ticket (`xlk1:<base64url>`) encoding `EndpointId`, direct IPs, and optional relay.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct XlinkTicket {
+    pub id: EndpointId,
+    #[serde(default)]
+    pub addrs: Vec<SocketAddr>,
+    pub relay: Option<String>,
+}
+
+impl XlinkTicket {
+    pub fn from_endpoint_addr(addr: &EndpointAddr) -> Self {
+        let mut addrs = Vec::new();
+        let mut relay = None;
+        for t in &addr.addrs {
+            match t {
+                TransportAddr::Ip(sa) => addrs.push(*sa),
+                TransportAddr::Relay(url) if relay.is_none() => {
+                    relay = Some(url.to_string());
+                }
+                _ => {}
+            }
+        }
+        Self {
+            id: addr.id,
+            addrs,
+            relay,
+        }
+    }
+
+    pub fn encode(&self) -> Result<String> {
+        let json = serde_json::to_vec(self)?;
+        Ok(format!(
+            "xlk1:{}",
+            data_encoding::BASE64URL_NOPAD.encode(&json)
+        ))
+    }
+
+    pub fn decode(raw: &str) -> Result<Self> {
+        let body = raw
+            .trim()
+            .strip_prefix("xlk1:")
+            .ok_or_else(|| anyhow!("Invalid xlink ticket prefix (expected 'xlk1:')"))?;
+        let bytes = data_encoding::BASE64URL_NOPAD
+            .decode(body.as_bytes())
+            .context("Failed to base64url-decode xlink ticket")?;
+        serde_json::from_slice(&bytes).context("Failed to parse xlink ticket JSON payload")
+    }
+
+    pub fn to_endpoint_addr(&self) -> Result<EndpointAddr> {
+        let mut addr = EndpointAddr::new(self.id);
+        for &sa in &self.addrs {
+            addr = addr.with_ip_addr(sa);
+        }
+        if let Some(r) = &self.relay {
+            let url: RelayUrl = r.parse()?;
+            addr = addr.with_relay_url(url);
+        }
+        Ok(addr)
+    }
+}
+
+/// Inbound zero-trust access control policy enforced by every peer node.
+#[derive(Debug, Clone)]
+pub struct AclPolicy {
+    pub token: Option<String>,
+    pub allowed_peers: Vec<EndpointId>,
+    pub allowed_subnets: Vec<IpNet>,
+    pub allow_remote_bind: bool,
+}
+
+impl AclPolicy {
+    pub fn from_security_section(sec: &SecuritySection) -> Result<Self> {
+        let mut allowed_peers = Vec::new();
+        for p in &sec.allow_peers {
+            let id: EndpointId = p
+                .parse()
+                .with_context(|| format!("Invalid EndpointId in allow_peers: '{p}'"))?;
+            allowed_peers.push(id);
+        }
+        let mut allowed_subnets = Vec::new();
+        for s in &sec.allow_subnets {
+            let net: IpNet = s
+                .parse()
+                .with_context(|| format!("Invalid CIDR in allow_subnets: '{s}'"))?;
+            allowed_subnets.push(net);
+        }
+        Ok(Self {
+            token: sec.token.clone().filter(|t| !t.is_empty()),
+            allowed_peers,
+            allowed_subnets,
+            allow_remote_bind: sec.allow_remote_bind,
+        })
+    }
+
+    pub fn is_peer_allowed(&self, peer_id: &EndpointId) -> bool {
+        self.allowed_peers.is_empty() || self.allowed_peers.contains(peer_id)
+    }
+
+    pub fn is_ip_allowed(&self, ip: IpAddr) -> bool {
+        if ip.is_loopback() {
+            return true;
+        }
+        self.allowed_subnets.iter().any(|net| net.contains(&ip))
+    }
+
+    /// Resolves `host:port` on the destination node and ensures at least one resolved IP
+    /// is permitted by `is_ip_allowed` (preventing DNS rebinding attacks against private LANs).
+    pub async fn resolve_authorized_target(&self, host: &str, port: u16) -> Result<SocketAddr> {
+        if host.eq_ignore_ascii_case("localhost") {
+            return Ok(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port));
+        }
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            if !self.is_ip_allowed(ip) {
+                bail!("Target IP {ip} denied by node allow_subnets policy");
+            }
+            return Ok(SocketAddr::new(ip, port));
+        }
+
+        let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+            .await
+            .with_context(|| format!("Failed to resolve target host '{host}:{port}'"))?
+            .collect();
+        if addrs.is_empty() {
+            bail!("Host '{host}' resolved to zero addresses");
+        }
+        for sa in addrs {
+            if self.is_ip_allowed(sa.ip()) {
+                return Ok(sa);
+            }
+        }
+        bail!(
+            "Resolved addresses for '{host}' are outside node's allowed subnets (configure allow_subnets to permit LAN routing)"
+        )
+    }
+}
+
+/// Outbound router used by the local SOCKS5 / HTTP Connect gateway to map `<alias>.xlink`,
+/// CIDR subnets (`192.168.1.0/24`), and internal domain suffixes (`*.corp.local`) to a peer.
+#[derive(Debug, Clone, Default)]
+pub struct PeerRouter {
+    aliases: BTreeMap<String, EndpointId>,
+    cidr_routes: Vec<(IpNet, EndpointId)>,
+    domain_suffixes: Vec<(String, EndpointId)>,
+    default_peer: Option<EndpointId>,
+}
+
+impl PeerRouter {
+    pub fn build(
+        peers: &BTreeMap<String, EndpointAddr>,
+        peer_configs: &BTreeMap<String, PeerConfig>,
+        default_peer_alias: Option<&str>,
+    ) -> Result<Self> {
+        let mut aliases = BTreeMap::new();
+        let mut cidr_routes = Vec::new();
+        let mut domain_suffixes = Vec::new();
+
+        for (alias, addr) in peers {
+            let lower_alias = alias.to_ascii_lowercase();
+            aliases.insert(lower_alias, addr.id);
+
+            if let Some(cfg) = peer_configs.get(alias) {
+                for route in &cfg.routes {
+                    let r = route.trim();
+                    if let Ok(net) = r.parse::<IpNet>() {
+                        cidr_routes.push((net, addr.id));
+                    } else {
+                        let suffix = r.trim_start_matches("*.").to_ascii_lowercase();
+                        if !suffix.is_empty() {
+                            domain_suffixes.push((suffix, addr.id));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Longest CIDR prefix first
+        cidr_routes.sort_by(|a, b| b.0.prefix_len().cmp(&a.0.prefix_len()));
+        // Longest domain suffix first
+        domain_suffixes.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+
+        let default_peer = if let Some(def_alias) = default_peer_alias {
+            let id = aliases
+                .get(&def_alias.to_ascii_lowercase())
+                .copied()
+                .ok_or_else(|| anyhow!("Unknown socks5.default_peer alias '{def_alias}'"))?;
+            Some(id)
+        } else if aliases.len() == 1 {
+            // Convenient single-peer default when only one peer (e.g. office-mac) is configured
+            aliases.values().next().copied()
+        } else {
+            None
+        };
+
+        Ok(Self {
+            aliases,
+            cidr_routes,
+            domain_suffixes,
+            default_peer,
+        })
+    }
+
+    /// Resolves a requested `(host, port)` into `(target_peer_id, rewritten_remote_host, port)`.
+    pub fn resolve_route(&self, host: &str, port: u16) -> Result<(EndpointId, String, u16)> {
+        let clean_host = strip_brackets(host);
+        let lower = clean_host.to_ascii_lowercase();
+
+        // 1. `<alias>.xlink` virtual domain -> peer's 127.0.0.1
+        if let Some(alias) = lower.strip_suffix(VIRTUAL_DOMAIN_SUFFIX)
+            && let Some(&peer_id) = self.aliases.get(alias)
+        {
+            return Ok((peer_id, "127.0.0.1".to_string(), port));
+        }
+
+        // 2. Direct bare `<alias>` hostname -> peer's 127.0.0.1
+        if let Some(&peer_id) = self.aliases.get(&lower) {
+            return Ok((peer_id, "127.0.0.1".to_string(), port));
+        }
+
+        // 3. IP CIDR route match
+        if let Ok(ip) = clean_host.parse::<IpAddr>() {
+            for (net, peer_id) in &self.cidr_routes {
+                if net.contains(&ip) {
+                    return Ok((*peer_id, clean_host, port));
+                }
+            }
+        }
+
+        // 4. Internal domain suffix match (`*.corp.local`)
+        for (suffix, peer_id) in &self.domain_suffixes {
+            if lower == *suffix || lower.ends_with(&format!(".{suffix}")) {
+                return Ok((*peer_id, clean_host, port));
+            }
+        }
+
+        // 5. Default peer fallback
+        if let Some(peer_id) = self.default_peer {
+            return Ok((peer_id, clean_host, port));
+        }
+
+        bail!(
+            "No route found for '{clean_host}:{port}'. Use '<peer-alias>.xlink' or configure peer `routes` / `default_peer`"
+        )
+    }
+}
+
+/// Default state directory (`~/.xlink` or `%USERPROFILE%\.xlink`).
+pub fn default_state_dir() -> PathBuf {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    home.join(".xlink")
+}
+
+/// Default local IPC control address file inside `~/.xlink/ipc.addr`.
+pub fn default_ipc_addr_file() -> PathBuf {
+    default_state_dir().join("ipc.addr")
+}
+
+/// Loads or creates a persistent 32-byte Ed25519 `SecretKey`.
+pub fn load_or_create_secret_key(path: &Path) -> Result<SecretKey> {
+    if path.exists() {
+        let content = fs::read_to_string(path)
+            .with_context(|| format!("Failed to read secret key {}", path.display()))?;
+        let bytes = data_encoding::HEXLOWER_PERMISSIVE
+            .decode(content.trim().as_bytes())
+            .with_context(|| format!("Invalid hex secret key in {}", path.display()))?;
+        let arr: [u8; 32] = bytes
+            .try_into()
+            .map_err(|_| anyhow!("Secret key in {} must be 32 bytes", path.display()))?;
+        return Ok(SecretKey::from_bytes(&arr));
+    }
+
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("Failed to create directory {}", parent.display()))?;
+    }
+
+    let secret = SecretKey::generate();
+    let encoded = data_encoding::HEXLOWER.encode(&secret.to_bytes());
+    fs::write(path, format!("{encoded}\n"))
+        .with_context(|| format!("Failed to save secret key to {}", path.display()))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+
+    Ok(secret)
+}
+
+/// Computes a deterministic 32-byte BLAKE3 authentication MAC binding token, client ID, server ID, and command target.
+pub fn compute_auth_proof(
+    token: Option<&str>,
+    client_pubkey: &[u8; 32],
+    server_pubkey: &[u8; 32],
+    context: &str,
+) -> [u8; 32] {
+    let key_material = blake3::hash(token.unwrap_or("").as_bytes());
+    let mut hasher = blake3::Hasher::new_keyed(key_material.as_bytes());
+    hasher.update(b"xlink-auth-v1:");
+    hasher.update(client_pubkey);
+    hasher.update(server_pubkey);
+    hasher.update(context.as_bytes());
+    *hasher.finalize().as_bytes()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ticket_roundtrip_and_virtual_domain_routing() {
+        let sk = SecretKey::generate();
+        let addr = EndpointAddr::new(sk.public())
+            .with_ip_addr("192.168.1.20:19820".parse().unwrap());
+        let ticket = XlinkTicket::from_endpoint_addr(&addr);
+        let encoded = ticket.encode().unwrap();
+        assert!(encoded.starts_with("xlk1:"));
+        let decoded = XlinkTicket::decode(&encoded).unwrap();
+        assert_eq!(decoded.id, sk.public());
+        assert_eq!(decoded.addrs.len(), 1);
+
+        let mut peers = BTreeMap::new();
+        peers.insert("office-mac".to_string(), addr);
+        let mut cfgs = BTreeMap::new();
+        cfgs.insert(
+            "office-mac".to_string(),
+            PeerConfig {
+                routes: vec!["192.168.10.0/24".to_string(), "*.corp.local".to_string()],
+                ..Default::default()
+            },
+        );
+
+        let router = PeerRouter::build(&peers, &cfgs, None).unwrap();
+        let (pid, host, port) = router.resolve_route("office-mac.xlink", 22).unwrap();
+        assert_eq!(pid, sk.public());
+        assert_eq!(host, "127.0.0.1");
+        assert_eq!(port, 22);
+
+        let (pid2, host2, _) = router.resolve_route("192.168.10.55", 5432).unwrap();
+        assert_eq!(pid2, sk.public());
+        assert_eq!(host2, "192.168.10.55");
+
+        let (pid3, host3, _) = router.resolve_route("git.corp.local", 443).unwrap();
+        assert_eq!(pid3, sk.public());
+        assert_eq!(host3, "git.corp.local");
+    }
+}

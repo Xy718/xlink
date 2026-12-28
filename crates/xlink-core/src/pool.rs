@@ -1,0 +1,1351 @@
+use std::{
+    collections::{BTreeMap, HashMap},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicU16, AtomicU32, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result, anyhow, bail};
+use bytes::Bytes;
+use iroh::{
+    Endpoint, EndpointAddr, EndpointId, TransportAddr,
+    endpoint::{Connection, RecvStream, SendStream},
+};
+use serde::{Deserialize, Serialize};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream, UdpSocket},
+    sync::{Mutex, mpsc},
+};
+use tracing::{debug, info, warn};
+
+use crate::{
+    config::{AclPolicy, XLINK_ALPN, XlinkTicket, compute_auth_proof},
+    endpoint::BoundXlinkEndpoint,
+    net_bypass::{HIGH_BANDWIDTH_UDP_BUF_BYTES, PhysicalInterfaceProfile, bind_udp_on_physical_nic},
+    protocol::{
+        DatagramBenchStats, OpenRequest, OpenResponse, ResponseStatus, StreamCommand,
+        StreamPriority, UdpReassembler, encode_udp_datagram_frames,
+    },
+    stun::NatProfile,
+};
+
+const COPY_BUF_SIZE: usize = 256 * 1024;
+const UDP_CHANNEL_CAPACITY: usize = 4096;
+
+/// Live status report serialized over local IPC for `xlink status`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NodeStatusReport {
+    pub node_name: String,
+    pub node_id: String,
+    pub ticket: String,
+    pub bound_addrs: Vec<SocketAddr>,
+    pub physical_nic: PhysicalInterfaceProfile,
+    pub nat_profile: NatProfile,
+    pub socks5_listen: Option<SocketAddr>,
+    pub active_forwards: Vec<String>,
+    pub peers: Vec<PeerLinkTelemetry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PeerLinkTelemetry {
+    pub alias: String,
+    pub peer_id: String,
+    pub connected: bool,
+    pub path_kind: String,
+    pub selected_addr: Option<String>,
+    pub rtt_ms: Option<f64>,
+    pub max_datagram_mtu: Option<usize>,
+    pub tx_bytes: u64,
+    pub rx_bytes: u64,
+    pub tx_mbps: f64,
+    pub rx_mbps: f64,
+}
+
+/// Result of `xlink bench <peer>`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BenchmarkReport {
+    pub peer_id: String,
+    pub path_kind: String,
+    pub rtt_ms: f64,
+    pub stream_bytes: u64,
+    pub stream_duration_ms: u64,
+    pub stream_throughput_mbps: f64,
+    pub udp_packets_sent: u64,
+    pub udp_packets_received: u64,
+    pub udp_loss_percent: f64,
+    pub udp_out_of_order: u64,
+    pub udp_achieved_mbps: f64,
+    pub udp_jitter_ms: f64,
+}
+
+/// RAII handle that automatically unregisters a UDP datagram session on drop.
+pub struct UdpSessionHandle {
+    pub session_id: u16,
+    pub rx: mpsc::Receiver<Bytes>,
+    mux: Arc<ConnectionMux>,
+    _control_send: SendStream,
+    _control_recv: RecvStream,
+    seq: AtomicU32,
+}
+
+impl UdpSessionHandle {
+    pub fn send_packet(&self, payload: &[u8]) -> Result<()> {
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+        self.mux.send_udp_packet(self.session_id, seq, payload)
+    }
+}
+
+impl Drop for UdpSessionHandle {
+    fn drop(&mut self) {
+        self.mux.unregister_datagram_session(self.session_id);
+    }
+}
+
+/// Symmetric multiplexer wrapping an active P2P QUIC `Connection`.
+///
+/// Every connection (outbound or inbound) runs:
+/// 1. A single high-speed RFC 9221 datagram reader + 256-slot `UdpReassembler` dispatching by `session_id`.
+/// 2. A single bi-directional stream acceptor handling `TcpConnect`, `UdpDatagramSession`,
+///    `UdpReliableStream`, `ReverseTcpBind`, `ReverseTcpAccept`, `Ping`, and `Bench*`.
+pub struct ConnectionMux {
+    local_id: EndpointId,
+    conn: Connection,
+    acl: Arc<AclPolicy>,
+    datagram_sessions: Arc<RwLock<HashMap<u16, mpsc::Sender<Bytes>>>>,
+    reverse_acceptors: Arc<RwLock<HashMap<u16, mpsc::Sender<(SendStream, RecvStream)>>>>,
+    next_session_id: AtomicU16,
+    rate_snapshot: Mutex<(Instant, u64, u64)>,
+}
+
+impl ConnectionMux {
+    pub fn spawn(local_id: EndpointId, conn: Connection, acl: Arc<AclPolicy>) -> Arc<Self> {
+        let stats = conn.stats();
+        let mux = Arc::new(Self {
+            local_id,
+            conn,
+            acl,
+            datagram_sessions: Arc::new(RwLock::new(HashMap::new())),
+            reverse_acceptors: Arc::new(RwLock::new(HashMap::new())),
+            next_session_id: AtomicU16::new(1),
+            rate_snapshot: Mutex::new((Instant::now(), stats.udp_tx.bytes, stats.udp_rx.bytes)),
+        });
+
+        Self::spawn_datagram_demux_loop(mux.clone());
+        Self::spawn_stream_accept_loop(mux.clone());
+        mux
+    }
+
+    pub fn conn(&self) -> &Connection {
+        &self.conn
+    }
+
+    pub fn is_alive(&self) -> bool {
+        self.conn.close_reason().is_none()
+    }
+
+    pub fn allocate_session_id(&self) -> u16 {
+        let guard = self.datagram_sessions.read().expect("rwlock poisoned");
+        for _ in 0..u16::MAX {
+            let candidate = self.next_session_id.fetch_add(1, Ordering::Relaxed);
+            if candidate != 0 && !guard.contains_key(&candidate) {
+                return candidate;
+            }
+        }
+        1
+    }
+
+    pub fn register_datagram_session(&self, session_id: u16) -> mpsc::Receiver<Bytes> {
+        let (tx, rx) = mpsc::channel(UDP_CHANNEL_CAPACITY);
+        self.datagram_sessions
+            .write()
+            .expect("rwlock poisoned")
+            .insert(session_id, tx);
+        rx
+    }
+
+    pub fn unregister_datagram_session(&self, session_id: u16) {
+        self.datagram_sessions
+            .write()
+            .expect("rwlock poisoned")
+            .remove(&session_id);
+    }
+
+    pub fn send_udp_packet(&self, session_id: u16, seq: u32, payload: &[u8]) -> Result<()> {
+        let max_dgram = self.conn.max_datagram_size().unwrap_or(1150);
+        let frames = encode_udp_datagram_frames(session_id, seq, payload, max_dgram)?;
+        for frame in frames {
+            self.conn
+                .send_datagram(frame)
+                .map_err(|e| anyhow!("QUIC send_datagram failed: {e}"))?;
+        }
+        Ok(())
+    }
+
+    /// Opens an authenticated TCP tunnel stream to `target_host:target_port` on the remote peer.
+    pub async fn open_tcp_stream(
+        &self,
+        target_host: &str,
+        target_port: u16,
+        token: Option<&str>,
+        priority: StreamPriority,
+    ) -> Result<(SendStream, RecvStream)> {
+        let (mut send, mut recv) = self
+            .conn
+            .open_bi()
+            .await
+            .context("Failed to open QUIC bi-stream")?;
+        let _ = send.set_priority(priority as i32);
+
+        let req = self.build_auth_request(
+            StreamCommand::TcpConnect,
+            0,
+            target_host,
+            target_port,
+            token,
+        );
+        req.write_to(&mut send).await?;
+        let resp = OpenResponse::read_from(&mut recv).await?;
+        if resp.status != ResponseStatus::Ok {
+            bail!(
+                "Remote rejected TCP connect to {target_host}:{target_port} ({:?}): {}",
+                resp.status,
+                resp.message
+            );
+        }
+        Ok((send, recv))
+    }
+
+    /// Opens an authenticated zero-HoL-blocking UDP datagram session to `target_host:target_port`.
+    pub async fn open_udp_datagram_session(
+        self: &Arc<Self>,
+        target_host: &str,
+        target_port: u16,
+        token: Option<&str>,
+    ) -> Result<UdpSessionHandle> {
+        let session_id = self.allocate_session_id();
+        let rx = self.register_datagram_session(session_id);
+
+        let (mut send, mut recv) = match self.conn.open_bi().await {
+            Ok(s) => s,
+            Err(e) => {
+                self.unregister_datagram_session(session_id);
+                return Err(anyhow!("Failed to open UDP control stream: {e}"));
+            }
+        };
+        let _ = send.set_priority(StreamPriority::Interactive as i32);
+
+        let req = self.build_auth_request(
+            StreamCommand::UdpDatagramSession,
+            session_id,
+            target_host,
+            target_port,
+            token,
+        );
+        if let Err(e) = req.write_to(&mut send).await {
+            self.unregister_datagram_session(session_id);
+            return Err(e);
+        }
+        let resp = match OpenResponse::read_from(&mut recv).await {
+            Ok(r) => r,
+            Err(e) => {
+                self.unregister_datagram_session(session_id);
+                return Err(e);
+            }
+        };
+        if resp.status != ResponseStatus::Ok {
+            self.unregister_datagram_session(session_id);
+            bail!(
+                "Remote rejected UDP session to {target_host}:{target_port} ({:?}): {}",
+                resp.status,
+                resp.message
+            );
+        }
+
+        Ok(UdpSessionHandle {
+            session_id,
+            rx,
+            mux: self.clone(),
+            _control_send: send,
+            _control_recv: recv,
+            seq: AtomicU32::new(0),
+        })
+    }
+
+    /// Opens a length-prefixed reliable UDP session over a QUIC bi-stream.
+    pub async fn open_udp_reliable_stream(
+        &self,
+        target_host: &str,
+        target_port: u16,
+        token: Option<&str>,
+    ) -> Result<(SendStream, RecvStream)> {
+        let (mut send, mut recv) = self
+            .conn
+            .open_bi()
+            .await
+            .context("Failed to open reliable UDP stream")?;
+        let req = self.build_auth_request(
+            StreamCommand::UdpReliableStream,
+            0,
+            target_host,
+            target_port,
+            token,
+        );
+        req.write_to(&mut send).await?;
+        let resp = OpenResponse::read_from(&mut recv).await?;
+        if resp.status != ResponseStatus::Ok {
+            bail!(
+                "Remote rejected reliable UDP stream ({:?}): {}",
+                resp.status,
+                resp.message
+            );
+        }
+        Ok((send, recv))
+    }
+
+    /// Requests the remote peer to bind `remote_bind_host:remote_bind_port` (`-R`) and deliver
+    /// incoming TCP streams back through `mpsc::Receiver<(SendStream, RecvStream)>`.
+    pub async fn open_reverse_tcp_bind(
+        self: &Arc<Self>,
+        remote_bind_host: &str,
+        remote_bind_port: u16,
+        token: Option<&str>,
+    ) -> Result<(u16, SendStream, RecvStream, mpsc::Receiver<(SendStream, RecvStream)>)> {
+        let bind_id = self.allocate_session_id();
+        let (tx, rx) = mpsc::channel(256);
+        self.reverse_acceptors
+            .write()
+            .expect("rwlock poisoned")
+            .insert(bind_id, tx);
+
+        let (mut send, mut recv) = self.conn.open_bi().await?;
+        let _ = send.set_priority(StreamPriority::Interactive as i32);
+        let req = self.build_auth_request(
+            StreamCommand::ReverseTcpBind,
+            bind_id,
+            remote_bind_host,
+            remote_bind_port,
+            token,
+        );
+        req.write_to(&mut send).await?;
+        let resp = OpenResponse::read_from(&mut recv).await?;
+        if resp.status != ResponseStatus::Ok {
+            self.reverse_acceptors
+                .write()
+                .expect("rwlock poisoned")
+                .remove(&bind_id);
+            bail!(
+                "Remote rejected reverse bind on {remote_bind_host}:{remote_bind_port}: {}",
+                resp.message
+            );
+        }
+        Ok((bind_id, send, recv, rx))
+    }
+
+    /// Measures application-layer round-trip ping latency over a high-priority QUIC stream.
+    pub async fn ping(&self, token: Option<&str>) -> Result<Duration> {
+        let start = Instant::now();
+        let (mut send, mut recv) = self.conn.open_bi().await?;
+        let _ = send.set_priority(StreamPriority::Interactive as i32);
+
+        let req = self.build_auth_request(StreamCommand::Ping, 0, "ping", 0, token);
+        req.write_to(&mut send).await?;
+        let resp = OpenResponse::read_from(&mut recv).await?;
+        if resp.status != ResponseStatus::Ok {
+            bail!("Ping rejected: {}", resp.message);
+        }
+        let nonce: u64 = 0x584C_494E_4B5F_504E;
+        send.write_u64(nonce).await?;
+        send.finish()?;
+        let echoed = recv.read_u64().await?;
+        if echoed != nonce {
+            bail!("Ping echo payload mismatch");
+        }
+        Ok(start.elapsed())
+    }
+
+    /// Runs an end-to-end throughput + real-time 1316-byte UDP media jitter/loss benchmark.
+    pub async fn run_benchmark(
+        self: &Arc<Self>,
+        token: Option<&str>,
+        duration: Duration,
+        target_udp_mbps: u64,
+    ) -> Result<BenchmarkReport> {
+        let rtt = self.ping(token).await?;
+        let (path_kind, _, _, _) = self.inspect_path_summary();
+
+        // Phase 1: BBRv3 Reliable Stream Throughput
+        let (mut s_send, mut s_recv) = self.conn.open_bi().await?;
+        let _ = s_send.set_priority(StreamPriority::Bulk as i32);
+        let req = self.build_auth_request(StreamCommand::BenchStream, 0, "bench", 0, token);
+        req.write_to(&mut s_send).await?;
+        let resp = OpenResponse::read_from(&mut s_recv).await?;
+        if resp.status != ResponseStatus::Ok {
+            bail!("BenchStream rejected: {}", resp.message);
+        }
+
+        let chunk = vec![0xA5u8; 64 * 1024];
+        let stream_start = Instant::now();
+        let stream_half = (duration / 2).max(Duration::from_millis(250));
+        let mut sent_stream_bytes = 0u64;
+        while stream_start.elapsed() < stream_half {
+            s_send.write_all(&chunk).await?;
+            sent_stream_bytes += chunk.len() as u64;
+        }
+        s_send.finish()?;
+        let confirmed_bytes = s_recv.read_u64().await?;
+        let stream_elapsed = stream_start.elapsed();
+        let stream_mbps = if stream_elapsed.as_secs_f64() > 0.0 {
+            (confirmed_bytes as f64 * 8.0) / (stream_elapsed.as_secs_f64() * 1_000_000.0)
+        } else {
+            0.0
+        };
+        let _ = sent_stream_bytes;
+
+        // Phase 2: 1316-byte Real-Time UDP Datagram Pacing, Loss & RFC 3550 Jitter
+        let bench_sid = self.allocate_session_id();
+        let (mut d_send, mut d_recv) = self.conn.open_bi().await?;
+        let _ = d_send.set_priority(StreamPriority::Interactive as i32);
+        let req =
+            self.build_auth_request(StreamCommand::BenchDatagram, bench_sid, "bench-udp", 0, token);
+        req.write_to(&mut d_send).await?;
+        let resp = OpenResponse::read_from(&mut d_recv).await?;
+        if resp.status != ResponseStatus::Ok {
+            bail!("BenchDatagram rejected: {}", resp.message);
+        }
+
+        const MEDIA_PKT_LEN: usize = 1316;
+        let udp_half = (duration / 2).max(Duration::from_millis(250));
+        let target_bps = (target_udp_mbps.max(1) as f64) * 1_000_000.0;
+        let bytes_per_sec = target_bps / 8.0;
+        let udp_start = Instant::now();
+        let mut pkt_buf = [0u8; MEDIA_PKT_LEN];
+        let mut udp_sent_pkts = 0u64;
+
+        while udp_start.elapsed() < udp_half {
+            let seq = udp_sent_pkts as u32;
+            let send_us = udp_start.elapsed().as_micros() as u64;
+            pkt_buf[0..4].copy_from_slice(&seq.to_be_bytes());
+            pkt_buf[4..12].copy_from_slice(&send_us.to_be_bytes());
+
+            let _ = self.send_udp_packet(bench_sid, seq, &pkt_buf);
+            udp_sent_pkts += 1;
+
+            // Pace smoothly every 16 packets so bursts stay realistic without oversleeping OS timers
+            if udp_sent_pkts % 16 == 0 {
+                let expected_secs = (udp_sent_pkts as f64 * MEDIA_PKT_LEN as f64) / bytes_per_sec;
+                let actual_secs = udp_start.elapsed().as_secs_f64();
+                if expected_secs > actual_secs + 0.001 {
+                    tokio::time::sleep(Duration::from_secs_f64(expected_secs - actual_secs)).await;
+                } else {
+                    tokio::task::yield_now().await;
+                }
+            }
+        }
+        let udp_send_elapsed = udp_start.elapsed();
+        // Allow in-flight datagrams to arrive before signaling completion
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        d_send.write_u8(1).await?;
+        d_send.finish()?;
+
+        let report_bytes = d_recv.read_to_end(8192).await?;
+        let d_stats: DatagramBenchStats = serde_json::from_slice(&report_bytes)
+            .context("Failed to decode remote DatagramBenchStats")?;
+
+        let loss_pct = if udp_sent_pkts > 0 {
+            let lost = udp_sent_pkts.saturating_sub(d_stats.packets_received);
+            (lost as f64 / udp_sent_pkts as f64) * 100.0
+        } else {
+            0.0
+        };
+        let achieved_udp_mbps = if udp_send_elapsed.as_secs_f64() > 0.0 {
+            (d_stats.bytes_received as f64 * 8.0)
+                / (udp_send_elapsed.as_secs_f64() * 1_000_000.0)
+        } else {
+            0.0
+        };
+
+        Ok(BenchmarkReport {
+            peer_id: self.conn.remote_id().to_string(),
+            path_kind,
+            rtt_ms: rtt.as_secs_f64() * 1000.0,
+            stream_bytes: confirmed_bytes,
+            stream_duration_ms: stream_elapsed.as_millis() as u64,
+            stream_throughput_mbps: stream_mbps,
+            udp_packets_sent: udp_sent_pkts,
+            udp_packets_received: d_stats.packets_received,
+            udp_loss_percent: loss_pct,
+            udp_out_of_order: d_stats.out_of_order_packets,
+            udp_achieved_mbps: achieved_udp_mbps,
+            udp_jitter_ms: d_stats.jitter_ms,
+        })
+    }
+
+    pub async fn collect_telemetry(&self, alias: &str) -> PeerLinkTelemetry {
+        let (path_kind, selected_addr, rtt_ms, max_dgram) = self.inspect_path_summary();
+        let stats = self.conn.stats();
+        let tx_now = stats.udp_tx.bytes;
+        let rx_now = stats.udp_rx.bytes;
+
+        let mut guard = self.rate_snapshot.lock().await;
+        let dt = guard.0.elapsed().as_secs_f64();
+        let (tx_mbps, rx_mbps) = if dt >= 0.2 {
+            let tx_rate = (tx_now.saturating_sub(guard.1) as f64 * 8.0) / (dt * 1_000_000.0);
+            let rx_rate = (rx_now.saturating_sub(guard.2) as f64 * 8.0) / (dt * 1_000_000.0);
+            *guard = (Instant::now(), tx_now, rx_now);
+            (tx_rate, rx_rate)
+        } else {
+            (0.0, 0.0)
+        };
+
+        PeerLinkTelemetry {
+            alias: alias.to_string(),
+            peer_id: self.conn.remote_id().to_string(),
+            connected: self.is_alive(),
+            path_kind,
+            selected_addr,
+            rtt_ms,
+            max_datagram_mtu: max_dgram,
+            tx_bytes: tx_now,
+            rx_bytes: rx_now,
+            tx_mbps,
+            rx_mbps,
+        }
+    }
+
+    pub fn inspect_path_summary(&self) -> (String, Option<String>, Option<f64>, Option<usize>) {
+        let paths = self.conn.paths();
+        let selected = paths
+            .iter()
+            .find(|p| p.is_selected())
+            .or_else(|| paths.iter().next());
+
+        let (kind, addr_str, rtt_ms) = match selected {
+            Some(p) => {
+                let kind = match p.remote_addr() {
+                    TransportAddr::Ip(SocketAddr::V6(_)) => "DIRECT_IPV6".to_string(),
+                    TransportAddr::Ip(SocketAddr::V4(_)) => "DIRECT_IPV4".to_string(),
+                    TransportAddr::Relay(_) => "RELAY".to_string(),
+                    _ => "CUSTOM".to_string(),
+                };
+                let addr = Some(p.remote_addr().to_string());
+                let rtt = Some(p.rtt().as_secs_f64() * 1000.0);
+                (kind, addr, rtt)
+            }
+            None => ("NEGOTIATING".to_string(), None, None),
+        };
+        (kind, addr_str, rtt_ms, self.conn.max_datagram_size())
+    }
+
+    fn build_auth_request(
+        &self,
+        command: StreamCommand,
+        session_id: u16,
+        target_host: &str,
+        target_port: u16,
+        token: Option<&str>,
+    ) -> OpenRequest {
+        let ctx = OpenRequest::auth_context(command, target_host, target_port);
+        let proof = compute_auth_proof(
+            token,
+            self.local_id.as_bytes(),
+            self.conn.remote_id().as_bytes(),
+            &ctx,
+        );
+        OpenRequest {
+            command,
+            session_id,
+            target_port,
+            target_host: target_host.to_string(),
+            auth_proof: proof,
+        }
+    }
+
+    fn verify_incoming_request(&self, req: &OpenRequest) -> Result<(), OpenResponse> {
+        let remote_id = self.conn.remote_id();
+        if !self.acl.is_peer_allowed(&remote_id) {
+            return Err(OpenResponse::err(
+                ResponseStatus::AuthFailed,
+                "Peer EndpointId not in allow_peers whitelist",
+            ));
+        }
+
+        let ctx = OpenRequest::auth_context(req.command, &req.target_host, req.target_port);
+        let expected = compute_auth_proof(
+            self.acl.token.as_deref(),
+            remote_id.as_bytes(),
+            self.local_id.as_bytes(),
+            &ctx,
+        );
+        if req.auth_proof != expected {
+            return Err(OpenResponse::err(
+                ResponseStatus::AuthFailed,
+                "Invalid security token proof",
+            ));
+        }
+        Ok(())
+    }
+
+    fn spawn_datagram_demux_loop(mux: Arc<Self>) {
+        tokio::spawn(async move {
+            let mut reassembler = UdpReassembler::new();
+            while let Ok(dgram) = mux.conn.read_datagram().await {
+                if let Some((session_id, payload)) = reassembler.ingest(dgram) {
+                    let maybe_tx = mux
+                        .datagram_sessions
+                        .read()
+                        .expect("rwlock poisoned")
+                        .get(&session_id)
+                        .cloned();
+                    if let Some(tx) = maybe_tx {
+                        let _ = tx.try_send(payload);
+                    }
+                }
+            }
+        });
+    }
+
+    fn spawn_stream_accept_loop(mux: Arc<Self>) {
+        tokio::spawn(async move {
+            while let Ok((send, recv)) = mux.conn.accept_bi().await {
+                let peer_mux = mux.clone();
+                tokio::spawn(async move {
+                    if let Err(err) = peer_mux.handle_incoming_stream(send, recv).await {
+                        debug!("Stream handler finished with error: {err:#}");
+                    }
+                });
+            }
+        });
+    }
+
+    async fn handle_incoming_stream(
+        self: Arc<Self>,
+        mut send: SendStream,
+        mut recv: RecvStream,
+    ) -> Result<()> {
+        let req = OpenRequest::read_from(&mut recv).await?;
+
+        // `ReverseTcpAccept` is sent by the remote binder back to the initiator of `ReverseTcpBind`
+        if req.command == StreamCommand::ReverseTcpAccept {
+            let maybe_tx = self
+                .reverse_acceptors
+                .read()
+                .expect("rwlock poisoned")
+                .get(&req.session_id)
+                .cloned();
+            if let Some(tx) = maybe_tx {
+                OpenResponse::ok().write_to(&mut send).await?;
+                let _ = tx.send((send, recv)).await;
+            } else {
+                OpenResponse::err(ResponseStatus::ConnectFailed, "Unknown reverse bind ID")
+                    .write_to(&mut send)
+                    .await?;
+            }
+            return Ok(());
+        }
+
+        if let Err(err_resp) = self.verify_incoming_request(&req) {
+            warn!(
+                remote = %self.conn.remote_id().fmt_short(),
+                cmd = ?req.command,
+                "Rejected unauthorized stream request"
+            );
+            err_resp.write_to(&mut send).await?;
+            let _ = send.finish();
+            return Ok(());
+        }
+
+        match req.command {
+            StreamCommand::Ping => {
+                let _ = send.set_priority(StreamPriority::Interactive as i32);
+                OpenResponse::ok().write_to(&mut send).await?;
+                let ts = recv.read_u64().await?;
+                send.write_u64(ts).await?;
+                send.finish()?;
+            }
+            StreamCommand::BenchStream => {
+                let _ = send.set_priority(StreamPriority::Bulk as i32);
+                OpenResponse::ok().write_to(&mut send).await?;
+                let mut total = 0u64;
+                let mut sink_buf = vec![0u8; 64 * 1024];
+                loop {
+                    match recv.read(&mut sink_buf).await? {
+                        Some(0) | None => break,
+                        Some(n) => total += n as u64,
+                    }
+                }
+                send.write_u64(total).await?;
+                send.finish()?;
+            }
+            StreamCommand::BenchDatagram => {
+                let sid = req.session_id;
+                let mut dgram_rx = self.register_datagram_session(sid);
+                OpenResponse::ok().write_to(&mut send).await?;
+
+                let bench_start = Instant::now();
+                let mut stats = DatagramBenchStats::default();
+                let mut max_seq: Option<u32> = None;
+                let mut prev_transit_us: Option<i64> = None;
+                let mut jitter_us = 0.0f64;
+                let mut ctrl_byte = [0u8; 1];
+
+                loop {
+                    tokio::select! {
+                        biased;
+                        Some(pkt) = dgram_rx.recv() => {
+                            stats.packets_received += 1;
+                            stats.bytes_received += pkt.len() as u64;
+                            if pkt.len() >= 12 {
+                                let seq = u32::from_be_bytes([pkt[0], pkt[1], pkt[2], pkt[3]]);
+                                let sent_us = u64::from_be_bytes([
+                                    pkt[4], pkt[5], pkt[6], pkt[7],
+                                    pkt[8], pkt[9], pkt[10], pkt[11],
+                                ]);
+                                if let Some(prev_max) = max_seq {
+                                    if seq < prev_max {
+                                        stats.out_of_order_packets += 1;
+                                    } else {
+                                        max_seq = Some(seq);
+                                    }
+                                } else {
+                                    max_seq = Some(seq);
+                                }
+                                let recv_us = bench_start.elapsed().as_micros() as i64;
+                                let transit = recv_us - (sent_us as i64);
+                                if let Some(prev_t) = prev_transit_us {
+                                    let d = (transit - prev_t).unsigned_abs() as f64;
+                                    jitter_us += (d - jitter_us) / 16.0;
+                                }
+                                prev_transit_us = Some(transit);
+                            }
+                        }
+                        res = recv.read(&mut ctrl_byte) => {
+                            let _ = res;
+                            break;
+                        }
+                    }
+                }
+
+                // Drain any buffered datagrams already queued in the channel
+                while let Ok(pkt) = dgram_rx.try_recv() {
+                    stats.packets_received += 1;
+                    stats.bytes_received += pkt.len() as u64;
+                }
+                self.unregister_datagram_session(sid);
+                stats.jitter_ms = jitter_us / 1000.0;
+
+                let payload = serde_json::to_vec(&stats)?;
+                send.write_all(&payload).await?;
+                send.finish()?;
+            }
+            StreamCommand::TcpConnect => {
+                let target_sa = match self
+                    .acl
+                    .resolve_authorized_target(&req.target_host, req.target_port)
+                    .await
+                {
+                    Ok(sa) => sa,
+                    Err(e) => {
+                        OpenResponse::err(ResponseStatus::AclDenied, e.to_string())
+                            .write_to(&mut send)
+                            .await?;
+                        let _ = send.finish();
+                        return Ok(());
+                    }
+                };
+
+                let mut tcp = match TcpStream::connect(target_sa).await {
+                    Ok(s) => s,
+                    Err(e) => {
+                        OpenResponse::err(
+                            ResponseStatus::ConnectFailed,
+                            format!("TCP connect {target_sa} failed: {e}"),
+                        )
+                        .write_to(&mut send)
+                        .await?;
+                        let _ = send.finish();
+                        return Ok(());
+                    }
+                };
+                let _ = tcp.set_nodelay(true);
+                let _ = send.set_priority(StreamPriority::infer_for_port(req.target_port) as i32);
+                OpenResponse::ok().write_to(&mut send).await?;
+
+                let mut quic_rw = tokio::io::join(recv, send);
+                let _ = tokio::io::copy_bidirectional_with_sizes(
+                    &mut tcp,
+                    &mut quic_rw,
+                    COPY_BUF_SIZE,
+                    COPY_BUF_SIZE,
+                )
+                .await;
+            }
+            StreamCommand::UdpDatagramSession => {
+                let target_sa = match self
+                    .acl
+                    .resolve_authorized_target(&req.target_host, req.target_port)
+                    .await
+                {
+                    Ok(sa) => sa,
+                    Err(e) => {
+                        OpenResponse::err(ResponseStatus::AclDenied, e.to_string())
+                            .write_to(&mut send)
+                            .await?;
+                        let _ = send.finish();
+                        return Ok(());
+                    }
+                };
+
+                let local_bind = match target_sa {
+                    SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+                    SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+                };
+                let std_udp = match bind_udp_on_physical_nic(
+                    local_bind,
+                    None,
+                    false,
+                    HIGH_BANDWIDTH_UDP_BUF_BYTES,
+                ) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        OpenResponse::err(ResponseStatus::ConnectFailed, e.to_string())
+                            .write_to(&mut send)
+                            .await?;
+                        let _ = send.finish();
+                        return Ok(());
+                    }
+                };
+                let udp = UdpSocket::from_std(std_udp)?;
+                let sid = req.session_id;
+                let mut dgram_rx = self.register_datagram_session(sid);
+                OpenResponse::ok().write_to(&mut send).await?;
+
+                let mut udp_buf = vec![0u8; 65535];
+                let mut ctrl_eof = [0u8; 8];
+                let mut seq = 0u32;
+                let idle_timeout = Duration::from_secs(180);
+                let mut last_activity = Instant::now();
+                let mut ticker = tokio::time::interval(Duration::from_secs(30));
+
+                loop {
+                    tokio::select! {
+                        Some(pkt) = dgram_rx.recv() => {
+                            last_activity = Instant::now();
+                            let _ = udp.send_to(&pkt, target_sa).await;
+                        }
+                        Ok((n, _src)) = udp.recv_from(&mut udp_buf) => {
+                            last_activity = Instant::now();
+                            let _ = self.send_udp_packet(sid, seq, &udp_buf[..n]);
+                            seq = seq.wrapping_add(1);
+                        }
+                        res = recv.read(&mut ctrl_eof) => {
+                            match res {
+                                Ok(Some(0)) | Ok(None) | Err(_) => break,
+                                Ok(Some(_)) => last_activity = Instant::now(),
+                            }
+                        }
+                        _ = ticker.tick() => {
+                            if last_activity.elapsed() > idle_timeout {
+                                break;
+                            }
+                        }
+                    }
+                }
+                self.unregister_datagram_session(sid);
+            }
+            StreamCommand::UdpReliableStream => {
+                let target_sa = match self
+                    .acl
+                    .resolve_authorized_target(&req.target_host, req.target_port)
+                    .await
+                {
+                    Ok(sa) => sa,
+                    Err(e) => {
+                        OpenResponse::err(ResponseStatus::AclDenied, e.to_string())
+                            .write_to(&mut send)
+                            .await?;
+                        let _ = send.finish();
+                        return Ok(());
+                    }
+                };
+                let local_bind = match target_sa {
+                    SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+                    SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+                };
+                let std_udp =
+                    bind_udp_on_physical_nic(local_bind, None, false, HIGH_BANDWIDTH_UDP_BUF_BYTES)?;
+                let udp = Arc::new(UdpSocket::from_std(std_udp)?);
+                OpenResponse::ok().write_to(&mut send).await?;
+
+                pump_reliable_udp_stream(udp, Some(target_sa), send, recv).await;
+            }
+            StreamCommand::ReverseTcpBind => {
+                if !self.acl.allow_remote_bind {
+                    OpenResponse::err(ResponseStatus::AclDenied, "Remote bind disabled by policy")
+                        .write_to(&mut send)
+                        .await?;
+                    let _ = send.finish();
+                    return Ok(());
+                }
+                let bind_sa = match self
+                    .acl
+                    .resolve_authorized_target(&req.target_host, req.target_port)
+                    .await
+                {
+                    Ok(sa) => sa,
+                    Err(e) => {
+                        OpenResponse::err(ResponseStatus::AclDenied, e.to_string())
+                            .write_to(&mut send)
+                            .await?;
+                        let _ = send.finish();
+                        return Ok(());
+                    }
+                };
+                let listener = match TcpListener::bind(bind_sa).await {
+                    Ok(l) => l,
+                    Err(e) => {
+                        OpenResponse::err(
+                            ResponseStatus::ConnectFailed,
+                            format!("Failed to bind {bind_sa}: {e}"),
+                        )
+                        .write_to(&mut send)
+                        .await?;
+                        let _ = send.finish();
+                        return Ok(());
+                    }
+                };
+                OpenResponse::ok().write_to(&mut send).await?;
+                let bind_id = req.session_id;
+                let mut ctrl_buf = [0u8; 8];
+
+                loop {
+                    tokio::select! {
+                        Ok((mut inbound_tcp, _)) = listener.accept() => {
+                            let _ = inbound_tcp.set_nodelay(true);
+                            let mux_clone = self.clone();
+                            tokio::spawn(async move {
+                                if let Ok((mut r_send, mut r_recv)) = mux_clone.conn.open_bi().await {
+                                    let cb_req = OpenRequest {
+                                        command: StreamCommand::ReverseTcpAccept,
+                                        session_id: bind_id,
+                                        target_port: 0,
+                                        target_host: String::new(),
+                                        auth_proof: [0u8; 32],
+                                    };
+                                    if cb_req.write_to(&mut r_send).await.is_ok()
+                                        && let Ok(resp) = OpenResponse::read_from(&mut r_recv).await
+                                        && resp.status == ResponseStatus::Ok
+                                    {
+                                        let mut quic_rw = tokio::io::join(r_recv, r_send);
+                                        let _ = tokio::io::copy_bidirectional_with_sizes(
+                                            &mut inbound_tcp,
+                                            &mut quic_rw,
+                                            COPY_BUF_SIZE,
+                                            COPY_BUF_SIZE,
+                                        )
+                                        .await;
+                                    }
+                                }
+                            });
+                        }
+                        res = recv.read(&mut ctrl_buf) => {
+                            match res {
+                                Ok(Some(0)) | Ok(None) | Err(_) => break,
+                                Ok(Some(_)) => {}
+                            }
+                        }
+                    }
+                }
+            }
+            StreamCommand::ReverseTcpAccept => {}
+        }
+
+        Ok(())
+    }
+}
+
+/// Pumps length-prefixed (2-byte big-endian) UDP datagrams over a reliable QUIC bi-stream.
+pub async fn pump_reliable_udp_stream(
+    udp: Arc<UdpSocket>,
+    fixed_peer: Option<SocketAddr>,
+    mut send: SendStream,
+    mut recv: RecvStream,
+) {
+    let udp_tx = udp.clone();
+    let last_peer = Arc::new(RwLock::new(fixed_peer));
+    let last_peer_rx = last_peer.clone();
+
+    let to_udp = async move {
+        let mut len_buf = [0u8; 2];
+        let mut pkt_buf = vec![0u8; 65535];
+        while recv.read_exact(&mut len_buf).await.is_ok() {
+            let len = u16::from_be_bytes(len_buf) as usize;
+            if recv.read_exact(&mut pkt_buf[..len]).await.is_err() {
+                break;
+            }
+            let dest = *last_peer_rx.read().expect("rwlock poisoned");
+            if let Some(sa) = dest {
+                let _ = udp_tx.send_to(&pkt_buf[..len], sa).await;
+            }
+        }
+    };
+
+    let from_udp = async move {
+        let mut buf = vec![0u8; 65535];
+        while let Ok((n, src)) = udp.recv_from(&mut buf).await {
+            if fixed_peer.is_none() {
+                *last_peer.write().expect("rwlock poisoned") = Some(src);
+            }
+            if n > u16::MAX as usize {
+                continue;
+            }
+            if send.write_u16(n as u16).await.is_err()
+                || send.write_all(&buf[..n]).await.is_err()
+            {
+                break;
+            }
+        }
+        let _ = send.finish();
+    };
+
+    tokio::select! {
+        _ = to_udp => {},
+        _ = from_udp => {},
+    }
+}
+
+/// Per-peer Singleflight connection slot preventing concurrent handshake storms.
+struct PeerSlot {
+    alias: String,
+    addr: RwLock<EndpointAddr>,
+    mux_lock: Mutex<Option<Arc<ConnectionMux>>>,
+}
+
+/// Central peer connection pool and inbound connection acceptor for an `xlink` node.
+pub struct PeerPool {
+    node_name: String,
+    endpoint: Endpoint,
+    physical_nic: RwLock<PhysicalInterfaceProfile>,
+    nat_profile: NatProfile,
+    ticket: XlinkTicket,
+    acl: Arc<AclPolicy>,
+    outbound_token: Option<String>,
+    slots: RwLock<HashMap<EndpointId, Arc<PeerSlot>>>,
+    alias_to_id: RwLock<BTreeMap<String, EndpointId>>,
+    inbound_muxes: Arc<RwLock<HashMap<EndpointId, Arc<ConnectionMux>>>>,
+}
+
+impl PeerPool {
+    pub fn new(
+        node_name: String,
+        bound: BoundXlinkEndpoint,
+        acl: AclPolicy,
+        outbound_token: Option<String>,
+        configured_peers: BTreeMap<String, EndpointAddr>,
+    ) -> Arc<Self> {
+        let mut slots = HashMap::new();
+        let mut alias_to_id = BTreeMap::new();
+
+        for (alias, addr) in configured_peers {
+            alias_to_id.insert(alias.to_ascii_lowercase(), addr.id);
+            slots.insert(
+                addr.id,
+                Arc::new(PeerSlot {
+                    alias,
+                    addr: RwLock::new(addr),
+                    mux_lock: Mutex::new(None),
+                }),
+            );
+        }
+
+        let pool = Arc::new(Self {
+            node_name,
+            endpoint: bound.endpoint,
+            physical_nic: RwLock::new(bound.physical_nic),
+            nat_profile: bound.nat_profile,
+            ticket: bound.ticket,
+            acl: Arc::new(acl),
+            outbound_token,
+            slots: RwLock::new(slots),
+            alias_to_id: RwLock::new(alias_to_id),
+            inbound_muxes: Arc::new(RwLock::new(HashMap::new())),
+        });
+
+        Self::spawn_inbound_acceptor(pool.clone());
+        pool
+    }
+
+    pub fn endpoint(&self) -> &Endpoint {
+        &self.endpoint
+    }
+
+    pub fn node_id(&self) -> EndpointId {
+        self.endpoint.id()
+    }
+
+    pub fn ticket(&self) -> &XlinkTicket {
+        &self.ticket
+    }
+
+    pub fn outbound_token(&self) -> Option<&str> {
+        self.outbound_token.as_deref()
+    }
+
+    pub fn update_physical_nic_snapshot(&self, next: PhysicalInterfaceProfile) {
+        for bound in self.endpoint.bound_sockets() {
+            let _ = bound;
+        }
+        *self.physical_nic.write().expect("rwlock poisoned") = next;
+    }
+
+    /// Resolves a peer alias (`office-mac`), raw `EndpointId`, or `xlk1:...` ticket into an `EndpointId`,
+    /// dynamically registering ad-hoc peers when needed.
+    pub fn resolve_or_register_peer(&self, target: &str) -> Result<EndpointId> {
+        let trimmed = target.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        let stripped = lower.strip_suffix(".xlink").unwrap_or(&lower);
+
+        if let Some(&id) = self
+            .alias_to_id
+            .read()
+            .expect("rwlock poisoned")
+            .get(stripped)
+        {
+            return Ok(id);
+        }
+
+        if trimmed.starts_with("xlk1:") {
+            let addr = XlinkTicket::decode(trimmed)?.to_endpoint_addr()?;
+            let id = addr.id;
+            self.register_peer(id.fmt_short().to_string(), addr);
+            return Ok(id);
+        }
+
+        let id: EndpointId = trimmed
+            .parse()
+            .with_context(|| format!("Unknown peer alias or invalid EndpointId '{trimmed}'"))?;
+        self.register_peer(id.fmt_short().to_string(), EndpointAddr::new(id));
+        Ok(id)
+    }
+
+    pub fn register_peer(&self, alias: String, addr: EndpointAddr) {
+        let id = addr.id;
+        self.alias_to_id
+            .write()
+            .expect("rwlock poisoned")
+            .entry(alias.to_ascii_lowercase())
+            .or_insert(id);
+
+        let mut slots = self.slots.write().expect("rwlock poisoned");
+        if let Some(existing) = slots.get(&id) {
+            let mut cur = existing.addr.write().expect("rwlock poisoned");
+            for a in addr.addrs {
+                cur.addrs.insert(a);
+            }
+        } else {
+            slots.insert(
+                id,
+                Arc::new(PeerSlot {
+                    alias,
+                    addr: RwLock::new(addr),
+                    mux_lock: Mutex::new(None),
+                }),
+            );
+        }
+    }
+
+    /// Singleflight connection acquisition: returns an alive `ConnectionMux` or establishes a new
+    /// P2P QUIC connection while coalescing concurrent callers for the same peer.
+    pub async fn get_or_connect(&self, peer_id: EndpointId) -> Result<Arc<ConnectionMux>> {
+        // Check if an active inbound connection from this peer already exists and is healthy
+        if let Some(in_mux) = self
+            .inbound_muxes
+            .read()
+            .expect("rwlock poisoned")
+            .get(&peer_id)
+            .cloned()
+            && in_mux.is_alive()
+        {
+            return Ok(in_mux);
+        }
+
+        let slot = {
+            let slots = self.slots.read().expect("rwlock poisoned");
+            slots.get(&peer_id).cloned()
+        }
+        .unwrap_or_else(|| {
+            let addr = EndpointAddr::new(peer_id);
+            self.register_peer(peer_id.fmt_short().to_string(), addr);
+            self.slots
+                .read()
+                .expect("rwlock poisoned")
+                .get(&peer_id)
+                .cloned()
+                .expect("just registered peer slot")
+        });
+
+        let mut guard = slot.mux_lock.lock().await;
+        if let Some(existing) = guard.as_ref()
+            && existing.is_alive()
+        {
+            return Ok(existing.clone());
+        }
+
+        let target_addr = slot.addr.read().expect("rwlock poisoned").clone();
+        info!(
+            alias = %slot.alias,
+            peer_id = %peer_id.fmt_short(),
+            known_addrs = target_addr.addrs.len(),
+            "Dialing P2P QUIC connection to peer"
+        );
+
+        let conn = self
+            .endpoint
+            .connect(target_addr, XLINK_ALPN)
+            .await
+            .with_context(|| format!("Failed to establish QUIC connection to {}", slot.alias))?;
+
+        let mux = ConnectionMux::spawn(self.endpoint.id(), conn, self.acl.clone());
+        let (path_kind, sel_addr, rtt, mtu) = mux.inspect_path_summary();
+        info!(
+            alias = %slot.alias,
+            path = %path_kind,
+            addr = ?sel_addr,
+            rtt_ms = ?rtt,
+            datagram_mtu = ?mtu,
+            "P2P QUIC connection established"
+        );
+
+        *guard = Some(mux.clone());
+        Ok(mux)
+    }
+
+    pub async fn collect_status(
+        &self,
+        socks5_listen: Option<SocketAddr>,
+        active_forwards: Vec<String>,
+    ) -> NodeStatusReport {
+        let slots: Vec<Arc<PeerSlot>> = self
+            .slots
+            .read()
+            .expect("rwlock poisoned")
+            .values()
+            .cloned()
+            .collect();
+
+        let mut peers = Vec::new();
+        let mut seen_ids = Vec::new();
+
+        for slot in slots {
+            let addr = slot.addr.read().expect("rwlock poisoned").clone();
+            seen_ids.push(addr.id);
+            let maybe_mux = slot.mux_lock.lock().await.clone().or_else(|| {
+                self.inbound_muxes
+                    .read()
+                    .expect("rwlock poisoned")
+                    .get(&addr.id)
+                    .cloned()
+            });
+
+            if let Some(mux) = maybe_mux
+                && mux.is_alive()
+            {
+                peers.push(mux.collect_telemetry(&slot.alias).await);
+            } else {
+                peers.push(PeerLinkTelemetry {
+                    alias: slot.alias.clone(),
+                    peer_id: addr.id.to_string(),
+                    connected: false,
+                    path_kind: "IDLE".to_string(),
+                    selected_addr: None,
+                    rtt_ms: None,
+                    max_datagram_mtu: None,
+                    tx_bytes: 0,
+                    rx_bytes: 0,
+                    tx_mbps: 0.0,
+                    rx_mbps: 0.0,
+                });
+            }
+        }
+
+        // Include any active inbound peers not pre-listed in slots
+        let inbound_snapshot: Vec<(EndpointId, Arc<ConnectionMux>)> = self
+            .inbound_muxes
+            .read()
+            .expect("rwlock poisoned")
+            .iter()
+            .map(|(k, v)| (*k, v.clone()))
+            .collect();
+        for (id, mux) in inbound_snapshot {
+            if !seen_ids.contains(&id) && mux.is_alive() {
+                peers.push(mux.collect_telemetry(&format!("inbound-{}", id.fmt_short())).await);
+            }
+        }
+
+        NodeStatusReport {
+            node_name: self.node_name.clone(),
+            node_id: self.endpoint.id().to_string(),
+            ticket: self.ticket.encode().unwrap_or_default(),
+            bound_addrs: self.endpoint.bound_sockets(),
+            physical_nic: self.physical_nic.read().expect("rwlock poisoned").clone(),
+            nat_profile: self.nat_profile.clone(),
+            socks5_listen,
+            active_forwards,
+            peers,
+        }
+    }
+
+    pub async fn shutdown(&self) {
+        self.endpoint.close().await;
+    }
+
+    fn spawn_inbound_acceptor(pool: Arc<Self>) {
+        tokio::spawn(async move {
+            while let Some(incoming) = pool.endpoint.accept().await {
+                let accepting = match incoming.accept() {
+                    Ok(a) => a,
+                    Err(e) => {
+                        debug!("Dropped incoming handshake attempt: {e:#}");
+                        continue;
+                    }
+                };
+                let pool_clone = pool.clone();
+                tokio::spawn(async move {
+                    match accepting.await {
+                        Ok(conn) => {
+                            let remote_id = conn.remote_id();
+                            if !pool_clone.acl.is_peer_allowed(&remote_id) {
+                                warn!(
+                                    remote = %remote_id,
+                                    "Closing connection from non-whitelisted peer"
+                                );
+                                conn.close(403u32.into(), b"peer not allowed");
+                                return;
+                            }
+                            info!(
+                                remote = %remote_id.fmt_short(),
+                                "Accepted incoming P2P QUIC connection"
+                            );
+                            let mux = ConnectionMux::spawn(
+                                pool_clone.endpoint.id(),
+                                conn,
+                                pool_clone.acl.clone(),
+                            );
+                            pool_clone
+                                .inbound_muxes
+                                .write()
+                                .expect("rwlock poisoned")
+                                .insert(remote_id, mux);
+                        }
+                        Err(e) => {
+                            debug!("Incoming QUIC handshake failed: {e:#}");
+                        }
+                    }
+                });
+            }
+        });
+    }
+}

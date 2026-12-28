@@ -1,0 +1,113 @@
+use std::path::Path;
+
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+pub enum ServicePlatform {
+    Macos,
+    Linux,
+    Windows,
+}
+
+impl ServicePlatform {
+    pub fn detect_current() -> Self {
+        if cfg!(target_os = "macos") {
+            Self::Macos
+        } else if cfg!(windows) {
+            Self::Windows
+        } else {
+            Self::Linux
+        }
+    }
+}
+
+/// Generates unattended boot-time daemon definitions for macOS (`LaunchDaemon`), Linux (`systemd`),
+/// and Windows (`Scheduled Task`).
+pub fn render_service_config(
+    platform: ServicePlatform,
+    binary_path: &Path,
+    config_path: &Path,
+) -> String {
+    let bin = binary_path.display();
+    let cfg = config_path.display();
+
+    match platform {
+        ServicePlatform::Macos => format!(
+            r#"<!-- Save to: /Library/LaunchDaemons/com.xlink.daemon.plist -->
+<!-- Unattended Mac mini setup commands (runs before desktop login & prevents sleep): -->
+<!--   sudo pmset -a sleep 0 disksleep 0 autorestart 1 -->
+<!--   sudo chown root:wheel /Library/LaunchDaemons/com.xlink.daemon.plist -->
+<!--   sudo launchctl bootstrap system /Library/LaunchDaemons/com.xlink.daemon.plist -->
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.xlink.daemon</string>
+    <key>ProcessType</key>
+    <string>Interactive</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>{}</string>
+        <string>up</string>
+        <string>--config</string>
+        <string>{}</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>ThrottleInterval</key>
+    <integer>3</integer>
+    <key>SoftResourceLimits</key>
+    <dict>
+        <key>NumberOfFiles</key>
+        <integer>65536</integer>
+    </dict>
+    <key>StandardOutPath</key>
+    <string>/var/log/xlink.log</string>
+    <key>StandardErrorPath</key>
+    <string>/var/log/xlink.err.log</string>
+</dict>
+</plist>
+"#,
+            xml_escape(&bin.to_string()),
+            xml_escape(&cfg.to_string())
+        ),
+        ServicePlatform::Linux => format!(
+            r#"# Save to: /etc/systemd/system/xlink.service
+# Enable: sudo systemctl daemon-reload && sudo systemctl enable --now xlink
+[Unit]
+Description=xlink Peer-to-Peer High-Performance Overlay Daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart={bin} up --config {cfg}
+Restart=always
+RestartSec=3
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target
+"#
+        ),
+        ServicePlatform::Windows => format!(
+            r#"# Run in PowerShell to register xlink as an unattended boot-time background task:
+$Action = New-ScheduledTaskAction -Execute "{bin}" -Argument "up --config `"{cfg}`""
+$Trigger = New-ScheduledTaskTrigger -AtStartup
+$Settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit ([TimeSpan]::Zero)
+Register-ScheduledTask -TaskName "XlinkDaemon" -Action $Action -Trigger $Trigger -Settings $Settings -Force
+Start-ScheduledTask -TaskName "XlinkDaemon"
+"#
+        ),
+    }
+}
+
+fn xml_escape(input: &str) -> String {
+    input
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
