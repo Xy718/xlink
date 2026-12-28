@@ -7,7 +7,8 @@ use std::{
 use anyhow::{Context, Result};
 use iroh::{
     Endpoint, RelayMap, RelayMode, RelayUrl, SecretKey,
-    address_lookup::{AddrFilter, PkarrPublisher, PkarrResolver},
+    address_lookup::{AddrFilter, DnsAddressLookup, PkarrPublisher, PkarrResolver},
+    dns::DnsResolver,
     endpoint::{BindOpts, MtuDiscoveryConfig, QuicTransportConfig, VarInt, presets},
 };
 use iroh_mainline_address_lookup::DhtAddressLookup;
@@ -73,6 +74,13 @@ pub async fn bind_xlink_endpoint(
                 .set_is_default_route(true),
         )?;
     } else if node_cfg.bypass_vpn {
+        // Use clean public DNS (223.5.5.5) instead of OS /etc/resolv.conf so Clash/Surge/TUN
+        // Fake-IP (198.18.0.0/15 or 198.51.100.x) never poisons Pkarr or Relay hostname resolution.
+        builder = builder.dns_resolver(DnsResolver::with_nameserver(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(223, 5, 5, 5)),
+            53,
+        )));
+
         physical_nic = select_physical_interface(node_cfg.bind_interface.as_deref())?;
         if !physical_nic.skipped_virtual_interfaces.is_empty() {
             info!(
@@ -180,8 +188,9 @@ pub async fn bind_xlink_endpoint(
 
         if node_cfg.enable_pkarr_https {
             builder = builder
-                .address_lookup(PkarrPublisher::n0_dns())
-                .address_lookup(PkarrResolver::n0_dns());
+                .address_lookup(PkarrPublisher::n0_dns().addr_filter(AddrFilter::unfiltered()))
+                .address_lookup(PkarrResolver::n0_dns())
+                .address_lookup(DnsAddressLookup::n0_dns());
         }
     }
 

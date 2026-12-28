@@ -225,6 +225,9 @@ impl XlinkConfig {
             Self::load(path)
         } else {
             let mut cfg = Self::default();
+            // Default desktop profile uses public relay signaling so Symmetric NAT4 corporate
+            // networks receive hole-punch signals while still upgrading data traffic to DIRECT P2P.
+            cfg.node.relay_mode = RelayStrategy::Public;
             cfg.socks5 = Some(Socks5Section {
                 listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1080),
                 default_peer: None,

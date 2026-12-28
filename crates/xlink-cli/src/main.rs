@@ -213,7 +213,7 @@ async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,n0_mainline=off,mainline=off")),
         )
         .with_target(false)
         .init();
@@ -527,6 +527,7 @@ async fn build_ephemeral_runtime(token: Option<String>) -> Result<XlinkRuntime> 
     let mut cfg = XlinkConfig::default();
     cfg.node.bind_port = 0;
     cfg.node.auto_connect = false;
+    cfg.node.relay_mode = RelayStrategy::Public;
     cfg.node.key_file = Some(default_state_dir().join("ephemeral-cli.key"));
     cfg.security.token = token;
     XlinkRuntime::start(cfg).await
