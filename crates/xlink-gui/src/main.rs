@@ -12,11 +12,11 @@ use tauri::{
 };
 
 use crate::state::{
-    GuiAppState, gui_apply_config, gui_attach_daemon, gui_bootstrap, gui_export_snapshot,
-    gui_generate_token, gui_inspect_peer_input, gui_open_external_url, gui_poll_status,
-    gui_quit_app, gui_render_service, gui_run_bench, gui_run_doctor, gui_run_ping,
-    gui_start_embedded, gui_stop_engine, gui_update_apply, gui_update_check,
-    gui_update_gh_login, gui_update_gh_login_cancel, gui_update_status, gui_validate_mapping,
+    GuiAppState, gui_apply_config, gui_attach_daemon, gui_bootstrap, gui_elevate_native_daemon,
+    gui_export_snapshot, gui_generate_token, gui_inspect_peer_input, gui_open_external_url,
+    gui_poll_status, gui_quit_app, gui_render_service, gui_run_bench, gui_run_doctor, gui_run_ping,
+    gui_start_embedded, gui_stop_engine, gui_update_apply, gui_update_check, gui_update_gh_login,
+    gui_update_gh_login_cancel, gui_update_status, gui_validate_mapping,
 };
 
 fn main() {
@@ -71,6 +71,7 @@ fn main() {
             gui_update_gh_login,
             gui_update_gh_login_cancel,
             gui_open_external_url,
+            gui_elevate_native_daemon,
             gui_quit_app,
         ])
         .run(tauri::generate_context!())

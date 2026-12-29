@@ -199,7 +199,7 @@ pub async fn run_network_doctor(
         }
     }
 
-    // 4. Local Ingress Gateway Status
+    // 4. Local Ingress Gateway & Pure-IPv6 ULA Native Domain Status
     let ingress_detail = match (runtime.socks5_addr, runtime.bound_forwards.len()) {
         (Some(s5), n) => format!("透明网关已监听 {s5} (支持*.xlink路由)，活跃端口映射{n}条"),
         (None, n) => format!("未开启SOCKS5网关，活跃端口映射{n}条"),
@@ -211,6 +211,41 @@ pub async fn run_network_doctor(
         detail: ingress_detail,
         action_hint: None,
     });
+
+    if runtime.virtual_dns_status.enabled {
+        let vd = &runtime.virtual_dns_status;
+        if vd.active {
+            checks.push(DoctorCheckItem {
+                id: "virtual_dns_ula".to_string(),
+                title: "*.xlink纯IPv6原生域名直通".to_string(),
+                status: "ok".to_string(),
+                detail: format!(
+                    "虚拟接口 {} 已就绪 (RFC 4193子网: {}, 本地DNS: {}, 零IPv4路由占用，已映射{}个节点域名)",
+                    vd.interface_name.as_deref().unwrap_or("tun"),
+                    vd.ula_subnet.as_deref().unwrap_or("-"),
+                    vd.dns_listen.as_deref().unwrap_or("-"),
+                    vd.peer_mappings.len()
+                ),
+                action_hint: None,
+            });
+        } else {
+            checks.push(DoctorCheckItem {
+                id: "virtual_dns_ula".to_string(),
+                title: "*.xlink纯IPv6原生域名直通".to_string(),
+                status: "warn".to_string(),
+                detail: vd
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "虚拟网卡尚未激活".to_string()),
+                action_hint: Some(if vd.privilege_required {
+                    "请在设置页点击“授权启用系统级守护服务”或以管理员权限启动xlink up以创建纯IPv6虚拟网卡"
+                        .to_string()
+                } else {
+                    "检查系统虚拟网卡驱动(如Windows端需放置wintun.dll)后重试".to_string()
+                }),
+            });
+        }
+    }
 
     // 5. Active Peer Connectivity Probes
     let targets: Vec<(String, String)> = if let Some(p) = target_peer.filter(|s| !s.trim().is_empty())

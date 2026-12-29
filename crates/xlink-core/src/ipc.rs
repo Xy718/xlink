@@ -339,6 +339,7 @@ pub async fn start_ipc_server(
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(&ipc_file_path, fs::Permissions::from_mode(0o600));
     }
+    crate::config::preserve_parent_owner_if_root(&ipc_file_path);
 
     let handle = tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {

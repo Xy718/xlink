@@ -10,7 +10,13 @@ pub mod service;
 pub mod stun;
 pub mod updater;
 
-use std::{collections::BTreeMap, net::SocketAddr, str::FromStr, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    net::SocketAddr,
+    str::FromStr,
+    sync::{Arc, Mutex as StdMutex},
+    time::Duration,
+};
 
 use anyhow::Result;
 use tokio::{sync::Notify, task::JoinHandle};
@@ -24,18 +30,28 @@ use crate::{
     ingress::{
         forward::{spawn_forward_listener, spawn_reverse_tcp_forward},
         socks5::spawn_hybrid_socks5_gateway,
+        tun_device::{is_privilege_error, open_platform_ipv6_tun},
+        ula_dns::{SystemDnsRegistrationGuard, UlaPlan, spawn_ula_dns_server},
+        ula_tun::spawn_ula_tun_engine,
     },
     net_bypass::spawn_roaming_watcher,
-    pool::{NodeStatusReport, PeerPool},
+    pool::{NodeStatusReport, PeerPool, VirtualDnsStatus},
 };
+
+struct VirtualDnsResources {
+    _reg_guard: Option<SystemDnsRegistrationGuard>,
+    tasks: Vec<JoinHandle<()>>,
+}
 
 /// High-level running instance of an `xlink` peer node (embeddable in CLI, tests, or Tauri GUI).
 pub struct XlinkRuntime {
     pub pool: Arc<PeerPool>,
     pub socks5_addr: Option<SocketAddr>,
+    pub virtual_dns_status: VirtualDnsStatus,
     pub bound_forwards: Vec<(String, SocketAddr)>,
     config: XlinkConfig,
     roam_rebind_notify: Arc<Notify>,
+    virtual_dns_res: StdMutex<Option<VirtualDnsResources>>,
     tasks: Vec<JoinHandle<()>>,
 }
 
@@ -72,7 +88,7 @@ impl XlinkRuntime {
         )?);
 
         let pool = PeerPool::new(
-            node_name,
+            node_name.clone(),
             bound,
             acl,
             cfg.security.token.clone().filter(|s| !s.is_empty()),
@@ -156,6 +172,10 @@ impl XlinkRuntime {
             tasks.push(handle);
         }
 
+        // Start pure-IPv6 ULA (`fd00::/8`) + `.xlink` Split-DNS native access if enabled
+        let (virtual_dns_status, virtual_dns_res) =
+            setup_virtual_dns_subsystem(&cfg, &node_name, &resolved_peers, &pool).await;
+
         // Start static forward (-L) and reverse forward (-R) port mappings
         let mut bound_forwards = Vec::new();
         for (alias, pcfg) in &cfg.peers {
@@ -185,9 +205,11 @@ impl XlinkRuntime {
         Ok(Self {
             pool,
             socks5_addr,
+            virtual_dns_status,
             bound_forwards,
             config: cfg,
             roam_rebind_notify,
+            virtual_dns_res: StdMutex::new(virtual_dns_res),
             tasks,
         })
     }
@@ -208,10 +230,19 @@ impl XlinkRuntime {
 
     pub async fn status(&self) -> NodeStatusReport {
         let forwards = self.bound_forwards.iter().map(|(d, _)| d.clone()).collect();
-        self.pool.collect_status(self.socks5_addr, forwards).await
+        self.pool
+            .collect_status(self.socks5_addr, self.virtual_dns_status.clone(), forwards)
+            .await
     }
 
     pub async fn abort_all(&self) {
+        //热重载重建前优先卸载旧虚拟网卡、释放19853 DNS端口并清理系统resolver/hosts受控块
+        if let Some(res) = self.virtual_dns_res.lock().expect("mutex poisoned").take() {
+            for t in &res.tasks {
+                t.abort();
+            }
+            drop(res);
+        }
         for t in &self.tasks {
             t.abort();
         }
@@ -220,5 +251,148 @@ impl XlinkRuntime {
 
     pub async fn shutdown(self) {
         self.abort_all().await;
+    }
+}
+
+async fn setup_virtual_dns_subsystem(
+    cfg: &XlinkConfig,
+    node_name: &str,
+    resolved_peers: &BTreeMap<String, iroh::EndpointAddr>,
+    pool: &Arc<PeerPool>,
+) -> (VirtualDnsStatus, Option<VirtualDnsResources>) {
+    if !cfg.virtual_dns.enabled {
+        if !cfg.node.loopback_only {
+            SystemDnsRegistrationGuard::cleanup_stale_best_effort();
+        }
+        return (VirtualDnsStatus::default(), None);
+    }
+
+    let plan = match UlaPlan::build(
+        pool.endpoint().id(),
+        node_name,
+        cfg.virtual_dns.ula_prefix.as_deref(),
+        resolved_peers,
+    ) {
+        Ok(p) => Arc::new(p),
+        Err(e) => {
+            let msg = format!("{e:#}");
+            pool.record_event("error", "ula_dns", format!("初始化IPv6 ULA地址规划失败: {msg}"));
+            return (
+                VirtualDnsStatus {
+                    enabled: true,
+                    error: Some(msg),
+                    ..Default::default()
+                },
+                None,
+            );
+        }
+    };
+
+    let mappings = plan.peer_mappings_report();
+    let (actual_dns_addr, mut vd_tasks) =
+        match spawn_ula_dns_server(cfg.virtual_dns.dns_listen, plan.clone()).await {
+            Ok(res) => res,
+            Err(e) => {
+                let msg = format!("{e:#}");
+                pool.record_event("error", "ula_dns", format!("启动本地.xlink DNS失败: {msg}"));
+                return (
+                    VirtualDnsStatus {
+                        enabled: true,
+                        local_ula: Some(plan.local_ula.to_string()),
+                        ula_subnet: Some(plan.subnet_cidr.clone()),
+                        peer_mappings: mappings,
+                        error: Some(msg),
+                        ..Default::default()
+                    },
+                    None,
+                );
+            }
+        };
+
+    match open_platform_ipv6_tun(&plan) {
+        Ok(tun_chan) => {
+            let ifname = tun_chan.interface_name.clone();
+            let (reg_guard, resolver_ok, hosts_ok) = if cfg.node.loopback_only {
+                (
+                    SystemDnsRegistrationGuard::install(actual_dns_addr, &plan, false, false).0,
+                    false,
+                    false,
+                )
+            } else {
+                SystemDnsRegistrationGuard::install(
+                    actual_dns_addr,
+                    &plan,
+                    cfg.virtual_dns.sync_hosts,
+                    cfg.virtual_dns.install_system_resolver,
+                )
+            };
+
+            let tun_task = spawn_ula_tun_engine(tun_chan, plan.clone(), pool.clone());
+            vd_tasks.push(tun_task);
+
+            pool.record_event(
+                "info",
+                "ula_dns",
+                format!(
+                    "已启用*.xlink纯IPv6原生直通: 接口={} 子网={} DNS={} (零IPv4网段占用)",
+                    ifname, plan.subnet_cidr, actual_dns_addr
+                ),
+            );
+
+            (
+                VirtualDnsStatus {
+                    enabled: true,
+                    active: true,
+                    privilege_required: false,
+                    interface_name: Some(ifname),
+                    local_ula: Some(plan.local_ula.to_string()),
+                    ula_subnet: Some(plan.subnet_cidr.clone()),
+                    dns_listen: Some(actual_dns_addr.to_string()),
+                    system_resolver_installed: resolver_ok,
+                    hosts_synced: hosts_ok,
+                    peer_mappings: mappings,
+                    error: None,
+                },
+                Some(VirtualDnsResources {
+                    _reg_guard: Some(reg_guard),
+                    tasks: vd_tasks,
+                }),
+            )
+        }
+        Err(err) => {
+            let priv_needed = is_privilege_error(&err);
+            let msg = format!("{err:#}");
+            pool.record_event(
+                "warn",
+                "ula_dns",
+                if priv_needed {
+                    format!(
+                        "*.xlink原生域名直通待管理员授权({msg})，本地DNS已就绪于 {actual_dns_addr}，当前仍可走网关访问"
+                    )
+                } else {
+                    format!("*.xlink虚拟网卡启动失败: {msg}")
+                },
+            );
+
+            (
+                VirtualDnsStatus {
+                    enabled: true,
+                    active: false,
+                    privilege_required: priv_needed,
+                    interface_name: None,
+                    local_ula: Some(plan.local_ula.to_string()),
+                    ula_subnet: Some(plan.subnet_cidr.clone()),
+                    dns_listen: Some(actual_dns_addr.to_string()),
+                    system_resolver_installed: false,
+                    hosts_synced: false,
+                    peer_mappings: mappings,
+                    error: Some(msg),
+                },
+                Some(VirtualDnsResources {
+                    _reg_guard: None,
+                    tasks: vd_tasks,
+                }),
+            )
+        }
     }
 }

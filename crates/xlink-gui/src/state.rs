@@ -688,6 +688,161 @@ impl GuiAppState {
             _ => Ok(self.standalone_updater.cancel_gh_login().await),
         }
     }
+
+    ///用户点击“一键授权启用原生域名直通”时，安装并拉起系统级特权守护服务(支持创建纯IPv6虚拟网卡)并由GUI无缝接管
+    pub async fn elevate_native_daemon(&self) -> Result<GuiBootstrapPayload, String> {
+        let (config_path, mut next_cfg) = {
+            let guard = self.engine.lock().await;
+            match &*guard {
+                EngineMode::Attached {
+                    config_path,
+                    cached_config,
+                    ..
+                } => (config_path.clone(), cached_config.clone()),
+                EngineMode::Embedded {
+                    controller,
+                    config_path,
+                    ..
+                } => (config_path.clone(), controller.effective_config().await),
+                EngineMode::Stopped {
+                    config_path,
+                    config,
+                    ..
+                } => (config_path.clone(), config.clone()),
+                EngineMode::Uninitialized => {
+                    let p = default_config_file();
+                    let c = XlinkConfig::load_or_default(&p).map_err(|e| format!("{e:#}"))?;
+                    (p, c)
+                }
+            }
+        };
+
+        next_cfg.virtual_dns.enabled = true;
+        next_cfg
+            .save(&config_path)
+            .map_err(|e| format!("保存配置文件失败: {e:#}"))?;
+
+        //先停止当前非特权引擎，释放19820/1080/19853端口供特权守护进程绑定
+        let _ = self.stop_engine(true).await;
+        let cli_bin = discover_cli_binary_path();
+
+        install_and_start_privileged_service(&cli_bin, &config_path)?;
+
+        //等待特权守护进程完成初始化并写出ipc.addr后自动接管
+        let mut guard = self.engine.lock().await;
+        for _ in 0..25 {
+            tokio::time::sleep(std::time::Duration::from_millis(240)).await;
+            if let Some(attached) = try_attach_external_daemon().await {
+                *guard = attached;
+                return build_bootstrap_payload(&mut guard, &self.standalone_updater).await;
+            }
+        }
+
+        //若用户取消授权或特权服务尚未就绪，自动恢复内嵌引擎保证原有隧道不断连
+        *guard = boot_embedded_mode(config_path, next_cfg).await;
+        build_bootstrap_payload(&mut guard, &self.standalone_updater).await
+    }
+}
+
+fn install_and_start_privileged_service(
+    cli_bin: & std::path::Path,
+    config_path: & std::path::Path,
+) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let plist_xml =
+            xlink_core::service::render_clean_macos_launch_daemon_plist(cli_bin, config_path);
+        let tmp_plist = std::env::temp_dir().join("com.xlink.daemon.stage.plist");
+        fs::write(&tmp_plist, plist_xml).map_err(|e| format!("写入临时plist失败: {e}"))?;
+
+        let uid = unsafe { libc::getuid() };
+        let user_agent = std::env::var("HOME")
+            .ok()
+            .map(|h| format!("{h}/Library/LaunchAgents/com.xlink.daemon.plist"))
+            .unwrap_or_default();
+
+        //若已配置同名用户态LaunchAgent，先卸载用户态Agent避免双进程抢端口
+        if !user_agent.is_empty() && std::path::Path::new(&user_agent).exists() {
+            let _ = std::process::Command::new("/bin/launchctl")
+                .args(["bootout", &format!("gui/{uid}"), &user_agent])
+                .status();
+        }
+
+        let shell_cmd = format!(
+            "cp '{}' /Library/LaunchDaemons/com.xlink.daemon.plist && \
+             chown root:wheel /Library/LaunchDaemons/com.xlink.daemon.plist && \
+             chmod 644 /Library/LaunchDaemons/com.xlink.daemon.plist && \
+             launchctl bootout system /Library/LaunchDaemons/com.xlink.daemon.plist >/dev/null 2>&1 || true; \
+             launchctl bootstrap system /Library/LaunchDaemons/com.xlink.daemon.plist && \
+             launchctl kickstart -k system/com.xlink.daemon",
+            tmp_plist.display().to_string().replace('\'', "'\\''")
+        );
+        let escaped_osa = shell_cmd.replace('\\', "\\\\").replace('"', "\\\"");
+        let out = std::process::Command::new("/usr/bin/osascript")
+            .args([
+                "-e",
+                &format!("do shell script \"{escaped_osa}\" with administrator privileges"),
+            ])
+            .output()
+            .map_err(|e| format!("调用macOS授权弹窗失败: {e}"))?;
+        let _ = fs::remove_file(&tmp_plist);
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if stderr.contains("-128") || stderr.to_lowercase().contains("canceled") {
+                return Err("已取消管理员授权".to_string());
+            }
+            return Err(format!("启动系统守护服务失败: {}", stderr.trim()));
+        }
+        Ok(())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let unit = render_service_config(ServicePlatform::Linux, cli_bin, config_path);
+        let tmp_unit = std::env::temp_dir().join("xlink.stage.service");
+        fs::write(&tmp_unit, unit).map_err(|e| format!("写入临时systemd配置失败: {e}"))?;
+        let script = format!(
+            "cp '{}' /etc/systemd/system/xlink.service && chmod 644 /etc/systemd/system/xlink.service && systemctl daemon-reload && systemctl enable --now xlink.service && systemctl restart xlink.service",
+            tmp_unit.display()
+        );
+        let status = std::process::Command::new("pkexec")
+            .args(["sh", "-c", &script])
+            .status()
+            .map_err(|e| format!("拉起pkexec提权失败: {e}"))?;
+        let _ = fs::remove_file(&tmp_unit);
+        if !status.success() {
+            return Err("未完成管理员授权或systemd服务启动失败".to_string());
+        }
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::{
+            Shell::ShellExecuteW, WindowsAndMessaging::SW_HIDE,
+        };
+        let to_wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
+        let verb = to_wide("runas");
+        let file = to_wide("cmd.exe");
+        let cmd_arg = format!(
+            "/C schtasks /Create /F /RL HIGHEST /SC ONLOGON /TN \"XlinkDaemon\" /TR \"\\\"{}\\\" up --config \\\"{}\\\"\" && schtasks /Run /TN \"XlinkDaemon\"",
+            cli_bin.display(),
+            config_path.display()
+        );
+        let params = to_wide(&cmd_arg);
+        let ret = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                verb.as_ptr(),
+                file.as_ptr(),
+                params.as_ptr(),
+                std::ptr::null(),
+                SW_HIDE,
+            )
+        };
+        if (ret as isize) <= 32 {
+            return Err("未完成Windows管理员(UAC)授权".to_string());
+        }
+        Ok(())
+    }
 }
 
 fn validate_full_config(cfg: &XlinkConfig) -> Result<(), String> {
@@ -1102,6 +1257,13 @@ pub fn gui_open_external_url(url: String) -> Result<(), String> {
             .map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+#[tauri::command]
+pub async fn gui_elevate_native_daemon(
+    state: tauri::State<'_, Arc<GuiAppState>>,
+) -> Result<GuiBootstrapPayload, String> {
+    state.elevate_native_daemon().await
 }
 
 #[tauri::command]

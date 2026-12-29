@@ -229,6 +229,10 @@ struct UpArgs {
     #[arg(long)]
     socks5: Option<SocketAddr>,
 
+    /// Enable native `<alias>.xlink` OS-wide domain access via pure-IPv6 ULA virtual NIC (zero IPv4 route conflict)
+    #[arg(long)]
+    native_dns: bool,
+
     /// Register remote peer as `<alias>=<NodeId_or_xlk1_ticket>` (repeatable)
     #[arg(long = "peer")]
     peers: Vec<String>,
@@ -495,6 +499,9 @@ async fn run_up(args: UpArgs) -> Result<()> {
             default_peer: cfg.socks5.and_then(|s| s.default_peer),
         });
     }
+    if args.native_dns {
+        cfg.virtual_dns.enabled = true;
+    }
 
     for peer_kv in &args.peers {
         let (alias, val) = peer_kv.split_once('=').ok_or_else(|| {
@@ -526,7 +533,13 @@ async fn run_up(args: UpArgs) -> Result<()> {
             .push(rule_str);
     }
 
-    let ipc_path = args.ipc_file.unwrap_or_else(default_ipc_addr_file);
+    let ipc_path = args.ipc_file.unwrap_or_else(|| {
+        config_path
+            .as_ref()
+            .and_then(|cp| cp.parent().filter(|p| !p.as_os_str().is_empty()))
+            .map(|dir| dir.join("ipc.addr"))
+            .unwrap_or_else(default_ipc_addr_file)
+    });
     let runtime = Arc::new(XlinkRuntime::start(cfg.clone()).await?);
     let initial_status = runtime.status().await;
     let (controller, mut shutdown_rx) = DaemonController::new(runtime, config_path);
@@ -601,6 +614,27 @@ fn print_status_report(rep: &NodeStatusReport) {
     );
     if let Some(s5) = rep.socks5_listen {
         println!("SOCKS5 / HTTP    : {s5} (supports <peer-alias>.xlink virtual domains)");
+    }
+    if rep.virtual_dns.enabled {
+        if rep.virtual_dns.active {
+            println!(
+                "Native *.xlink   : ACTIVE on {} (ULA: {}, DNS: {}, zero IPv4 routes)",
+                rep.virtual_dns.interface_name.as_deref().unwrap_or("tun"),
+                rep.virtual_dns.ula_subnet.as_deref().unwrap_or("-"),
+                rep.virtual_dns.dns_listen.as_deref().unwrap_or("-"),
+            );
+            for m in &rep.virtual_dns.peer_mappings {
+                println!("  Domain Map     : {} -> {}", m.domain, m.ula_ipv6);
+            }
+        } else {
+            println!(
+                "Native *.xlink   : PENDING ({})",
+                rep.virtual_dns
+                    .error
+                    .as_deref()
+                    .unwrap_or("waiting for elevated virtual NIC")
+            );
+        }
     }
     for f in &rep.active_forwards {
         println!("Port Mapping     : {f}");

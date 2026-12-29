@@ -13,7 +13,10 @@
 5. **Tauri 2.0双模式桌面端**：
    - **自动接管模式**：启动桌面端时自动探测本机是否已运行开机系统服务(如macOS `LaunchDaemon`或Windows开机计划任务)；若已运行则通过本地鉴权IPC无缝接管，支持在界面直接热重载配置、测速与自检，关闭窗口退驻系统托盘，退出面板时不影响后台服务持续在线。
    - **内嵌引擎模式**：未安装系统服务时，双击桌面端即在进程内直接启动`xlink-core`引擎并同步暴露本地IPC控制端口，终端执行`xlink status`同样可实时联查。
-6. **内置私有库在线热更新与历史版本切换**：
+6. **零IPv4冲突的`*.xlink`系统原生域名直通（纯IPv6 ULA虚拟网卡）**：
+   - 可按需在设置页一键开启`*.xlink`系统原生域名直通（或启动时传入`xlink up --native-dns`）：全系统任意软件无需设置代理或端口映射，直接访问`office-mac.xlink`、`http://office-mac.xlink:8080`、`ssh xy718@office-mac.xlink`、`ping6 office-mac.xlink`即可直达远端节点上的IPv4/IPv6服务。
+   - **与云厂商OpenVPN及TUN代理物理隔离**：虚拟网卡仅挂载基于节点公钥派生的RFC 4193 40位随机私有IPv6前缀（`fd00::/8`），**不分配任何IPv4地址、不添加任何IPv4路由、不抢53端口**（macOS采用`/etc/resolver/xlink`指向`127.0.0.1:19853`，三端同步受控`hosts`标记块并在关闭或退出时自动无痕清理），与`10.0.0.0/8`、`172.16.0.0/12`云VPC OpenVPN及`198.18.0.0/15` Fake-IP代理完全互不干扰。
+7. **内置私有库在线热更新与历史版本切换**：
    - 桌面端与守护进程内置自动更新器(启动后后台静默检查，每2小时定期巡检)，自动复用本机纯净直连DNS以免疫Fake-IP劫持，并在跨源重定向至`objects.githubusercontent.com`签名下载链接时自动剥离鉴权头。
    - 原生适配GitHub私有库与公开库：支持自动读取本机`gh` CLI登录态、面板内一键拉起GitHub设备码浏览器授权，或在未安装`gh`的Windows/Linux节点填入只读Personal Access Token。
    - 下载完成后强制校验`SHA256SUMS.txt`(或Release Asset SHA-256摘要)，支持跨版本增量Release Notes预览、指定历史版本回退、macOS `.app`整包原子替换及Windows `.exe`防杀软锁死原子切换，替换后自动重启后台服务与桌面端。

@@ -25,6 +25,7 @@ use tracing::{debug, info, warn};
 use crate::{
     config::{AclPolicy, XLINK_ALPN, XlinkTicket, compute_auth_proof},
     endpoint::BoundXlinkEndpoint,
+    ingress::ula_dns::PeerDomainMapping,
     net_bypass::{HIGH_BANDWIDTH_UDP_BUF_BYTES, PhysicalInterfaceProfile, bind_udp_on_physical_nic},
     protocol::{
         DatagramBenchStats, OpenRequest, OpenResponse, ResponseStatus, StreamCommand,
@@ -100,6 +101,23 @@ impl DiagEventLog {
     }
 }
 
+///运行态纯IPv6 ULA虚拟网卡与.xlink原生域名解析状态快照
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct VirtualDnsStatus {
+    pub enabled: bool,
+    pub active: bool,
+    pub privilege_required: bool,
+    pub interface_name: Option<String>,
+    pub local_ula: Option<String>,
+    pub ula_subnet: Option<String>,
+    pub dns_listen: Option<String>,
+    pub system_resolver_installed: bool,
+    pub hosts_synced: bool,
+    #[serde(default)]
+    pub peer_mappings: Vec<PeerDomainMapping>,
+    pub error: Option<String>,
+}
+
 /// Live status report serialized over local IPC for `xlink status` and Desktop GUI.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeStatusReport {
@@ -112,6 +130,8 @@ pub struct NodeStatusReport {
     pub physical_nic: PhysicalInterfaceProfile,
     pub nat_profile: NatProfile,
     pub socks5_listen: Option<SocketAddr>,
+    #[serde(default)]
+    pub virtual_dns: VirtualDnsStatus,
     pub active_forwards: Vec<String>,
     pub peers: Vec<PeerLinkTelemetry>,
     #[serde(default)]
@@ -1472,6 +1492,7 @@ impl PeerPool {
     pub async fn collect_status(
         &self,
         socks5_listen: Option<SocketAddr>,
+        virtual_dns: VirtualDnsStatus,
         active_forwards: Vec<String>,
     ) -> NodeStatusReport {
         let slots: Vec<Arc<PeerSlot>> = self
@@ -1540,6 +1561,7 @@ impl PeerPool {
             physical_nic: self.physical_nic.read().expect("rwlock poisoned").clone(),
             nat_profile: self.nat_profile.clone(),
             socks5_listen,
+            virtual_dns,
             active_forwards,
             peers,
             recent_events: self.events.snapshot(),

@@ -2160,7 +2160,9 @@ fn spawn_macos_restart_sequence(
 
     let script = format!(
         "sleep 0.5; \
-         if /bin/launchctl print gui/{uid}/com.xlink.daemon >/dev/null 2>&1; then \
+         if [ \"{uid}\" = \"0\" ] && /bin/launchctl print system/com.xlink.daemon >/dev/null 2>&1; then \
+           /bin/launchctl kickstart -k system/com.xlink.daemon >/dev/null 2>&1 || true; \
+         elif /bin/launchctl print gui/{uid}/com.xlink.daemon >/dev/null 2>&1; then \
            /bin/launchctl kickstart -k gui/{uid}/com.xlink.daemon >/dev/null 2>&1 || true; \
          fi; \
          {reopen_clause}"

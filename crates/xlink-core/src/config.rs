@@ -23,6 +23,9 @@ pub const DEFAULT_UPDATE_REPO: &str = "Xy718/xlink";
 /// Default UDP port for xlink peer endpoints.
 pub const DEFAULT_BIND_PORT: u16 = 19820;
 
+/// Default local loopback port for `.xlink` Split-DNS server (never touches port 53).
+pub const DEFAULT_VIRTUAL_DNS_PORT: u16 = 19853;
+
 /// Transport mode used inside the QUIC tunnel for a port mapping rule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -212,6 +215,8 @@ pub struct XlinkConfig {
     pub security: SecuritySection,
     #[serde(default)]
     pub update: UpdateSection,
+    #[serde(default)]
+    pub virtual_dns: VirtualDnsSection,
     pub socks5: Option<Socks5Section>,
     #[serde(default)]
     pub peers: BTreeMap<String, PeerConfig>,
@@ -250,7 +255,9 @@ impl XlinkConfig {
         }
         let body = toml::to_string_pretty(self).context("Failed to serialize XlinkConfig to TOML")?;
         fs::write(path, body)
-            .with_context(|| format!("Failed to write config file {}", path.display()))
+            .with_context(|| format!("Failed to write config file {}", path.display()))?;
+        preserve_parent_owner_if_root(path);
+        Ok(())
     }
 
     /// Returns a sanitized copy with sensitive credentials masked for diagnostic sharing.
@@ -367,6 +374,67 @@ impl Default for UpdateSection {
 
 fn default_update_repo() -> String {
     DEFAULT_UPDATE_REPO.to_string()
+}
+
+/// Pure IPv6 ULA (`fd00::/8`) + `.xlink` native OS-wide domain resolution settings.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VirtualDnsSection {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_virtual_dns_listen")]
+    pub dns_listen: SocketAddr,
+    pub ula_prefix: Option<String>,
+    #[serde(default = "default_true")]
+    pub sync_hosts: bool,
+    #[serde(default = "default_true")]
+    pub install_system_resolver: bool,
+}
+
+impl Default for VirtualDnsSection {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            dns_listen: default_virtual_dns_listen(),
+            ula_prefix: None,
+            sync_hosts: true,
+            install_system_resolver: true,
+        }
+    }
+}
+
+fn default_virtual_dns_listen() -> SocketAddr {
+    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), DEFAULT_VIRTUAL_DNS_PORT)
+}
+
+///当root守护进程更新普通用户目录下的配置文件或IPC文件时，自动继承父目录属主以便桌面端免sudo读取
+pub fn preserve_parent_owner_if_root(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::{ffi::CString, os::unix::ffi::OsStrExt, os::unix::fs::MetadataExt};
+        if unsafe { libc::geteuid() } != 0 {
+            return;
+        }
+        let Some(parent) = path.parent() else {
+            return;
+        };
+        let Ok(meta) = fs::metadata(parent) else {
+            return;
+        };
+        let uid = meta.uid();
+        let gid = meta.gid();
+        if uid == 0 {
+            return;
+        }
+        if let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) {
+            unsafe {
+                let _ = libc::chown(c_path.as_ptr(), uid, gid);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -97,6 +97,11 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist/portable | Out-Null
+          Invoke-WebRequest -Uri "https://www.wintun.net/builds/wintun-0.14.1.zip" -OutFile "dist/wintun.zip"
+          Expand-Archive -Path "dist/wintun.zip" -DestinationPath "dist/wintun-extract" -Force
+          Copy-Item "dist/wintun-extract/wintun/bin/amd64/wintun.dll" "dist/portable/wintun.dll"
+          Remove-Item -Recurse -Force "dist/wintun.zip", "dist/wintun-extract"
+
           Copy-Item "target/${{ matrix.target }}/release/xlink.exe" "dist/portable/xlink.exe"
           Copy-Item "target/${{ matrix.target }}/release/xlink-gui.exe" "dist/portable/xlink-gui.exe"
           Copy-Item "xlink.example.toml" "dist/portable/xlink.example.toml"

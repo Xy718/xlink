@@ -26,6 +26,16 @@ allow_subnets = []
 # 本地混合透明网关: 同时兼容 SOCKS5 (TCP + UDP Associate)、HTTP CONNECT 以及 <别名>.xlink 域名路由
 listen = "127.0.0.1:1080"
 
+[virtual_dns]
+# 可选开启 *.xlink 系统原生域名直通: 创建纯 IPv6 ULA (fd00::/8) 虚拟网卡并注册 .xlink 后缀解析
+# 完全不分配任何 IPv4 网段 (零 10.x / 172.16.x / 192.168.x / 100.64.x 占用, 与云 VPC OpenVPN 和 Fake-IP 代理彻底隔离)
+enabled = false
+# 本地 .xlink 后缀 DNS 监听地址 (不占用 53 端口)
+dns_listen = "127.0.0.1:19853"
+# 自动同步受控 hosts 标记块与 macOS /etc/resolver/xlink (退出或关闭开关时自动无痕移除)
+sync_hosts = true
+install_system_resolver = true
+
 [update]
 # 自动更新源 GitHub 仓库 (支持私有库与公开库)
 repo = "Xy718/xlink"

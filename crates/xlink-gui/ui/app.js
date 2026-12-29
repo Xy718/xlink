@@ -13,7 +13,7 @@
 
   //全局前端状态快照
   const appState = {
-    version: "0.1.2",
+    version: "0.1.3",
     mode: "stopped",
     daemonPid: null,
     configPath: "",
@@ -50,6 +50,13 @@
         repo: "Xy718/xlink",
         github_token: null,
         auto_check: true,
+      },
+      virtual_dns: {
+        enabled: false,
+        dns_listen: "127.0.0.1:19853",
+        ula_prefix: null,
+        sync_hosts: true,
+        install_system_resolver: true,
       },
       peers: {},
     },
@@ -406,6 +413,7 @@
     renderVersionIndicators();
     renderTopbarAndBanner();
     renderOverview();
+    renderVirtualDnsStatusBar();
     renderEventLogTable();
     if (modeChanged) {
       renderPeersAndMappings();
@@ -501,6 +509,29 @@
     const s5Addr = st?.socks5_listen || cfg.socks5?.listen || "已关闭";
     $("ov-socks5-addr").textContent = s5Addr;
 
+    const vd = st?.virtual_dns;
+    const vdnsBadge = $("ov-vdns-badge");
+    if (vdnsBadge) {
+      if (vd?.active) {
+        vdnsBadge.className = "tag tag-ok";
+        vdnsBadge.textContent = `原生直通 (${vd.interface_name || "IPv6"})`;
+        vdnsBadge.title = `纯IPv6 ULA子网 ${vd.ula_subnet || ""}，任意软件可直接访问 <别名>.xlink:端口`;
+      } else if (vd?.enabled && vd?.privilege_required) {
+        vdnsBadge.className = "tag tag-warn";
+        vdnsBadge.textContent = "待授权直通";
+        vdnsBadge.title = "请在服务与设置页点击授权启用直通，当前仍可通过网关访问";
+      } else {
+        vdnsBadge.className = "tag";
+        vdnsBadge.textContent = "*.xlink 网关";
+        vdnsBadge.title = "通过上方本地SOCKS5/HTTP网关访问 <别名>.xlink，或在设置中开启系统原生直通";
+      }
+    }
+
+    const ulaByAlias = new Map();
+    if (vd?.peer_mappings) {
+      vd.peer_mappings.forEach((m) => ulaByAlias.set(m.alias, m.ula_ipv6));
+    }
+
     const totalMappings = countTotalConfigMappings(cfg);
     $("btn-goto-mappings").textContent = `${totalMappings}条映射`;
 
@@ -522,6 +553,10 @@
     tbody.innerHTML = peersList
       .map((p) => {
         const domain = `${p.alias}.xlink`;
+        const ulaIp = ulaByAlias.get(p.alias.toLowerCase());
+        const domainTitle = ulaIp
+          ? `点击复制虚拟域名 (原生IPv6 ULA: ${ulaIp})`
+          : "点击复制虚拟域名";
         const addrInfo = formatTransportAddr(p.selected_addr);
         const addrHtml = addrInfo.isEmpty
           ? `<span class="addr-code addr-muted">-</span>`
@@ -546,7 +581,7 @@
               </div>
             </td>
             <td>
-              <button type="button" class="domain-chip" data-copy-domain="${escapeHtml(domain)}" title="点击复制虚拟域名">${escapeHtml(domain)}</button>
+              <button type="button" class="domain-chip" data-copy-domain="${escapeHtml(domain)}" title="${escapeHtml(domainTitle)}">${escapeHtml(domain)}</button>
             </td>
             <td>${formatPathBadge(p.path_kind, p.connected)}</td>
             <td>${addrHtml}</td>
@@ -757,6 +792,7 @@
     $("set-bind-port").value = cfg.node?.bind_port ?? 19820;
     $("set-bypass-vpn").checked = cfg.node?.bypass_vpn !== false;
     $("set-auto-connect").checked = cfg.node?.auto_connect !== false;
+    $("set-virtual-dns").checked = Boolean(cfg.virtual_dns?.enabled);
     $("set-auto-update").checked = cfg.update?.auto_check !== false;
     $("set-enable-dht").checked = cfg.node?.enable_dht !== false;
     $("set-enable-pkarr").checked = cfg.node?.enable_pkarr_https !== false;
@@ -801,6 +837,61 @@
 
     setRelaySegmentUI(cfg.node?.relay_mode || "disabled");
     renderVersionIndicators();
+    renderVirtualDnsStatusBar();
+  }
+
+  function renderVirtualDnsStatusBar() {
+    const bar = $("vdns-status-bar");
+    if (!bar) return;
+    const toggleChecked = Boolean($("set-virtual-dns")?.checked);
+    const cfgEnabled = Boolean(appState.config?.virtual_dns?.enabled);
+    const vd = appState.status?.virtual_dns;
+
+    if (!toggleChecked && !cfgEnabled && !vd?.enabled) {
+      bar.classList.add("hidden");
+      return;
+    }
+    bar.classList.remove("hidden");
+
+    const tag = $("vdns-state-tag");
+    const ifaceCode = $("vdns-iface-code");
+    const detailLine = $("vdns-detail-line");
+    const elevateBtn = $("btn-elevate-vdns");
+
+    if (vd?.active) {
+      tag.className = "tag tag-ok";
+      tag.textContent = "已生效(零IPv4占用)";
+      if (vd.interface_name) {
+        ifaceCode.textContent = vd.interface_name;
+        ifaceCode.classList.remove("hidden");
+      } else {
+        ifaceCode.classList.add("hidden");
+      }
+      detailLine.className = "field-feedback is-ok";
+      detailLine.textContent = `RFC 4193子网 ${vd.ula_subnet || "-"}，本地DNS ${vd.dns_listen || "-"}，全系统可直接访问 <别名>.xlink:任意端口`;
+      elevateBtn.classList.add("hidden");
+    } else if (vd?.enabled && vd?.privilege_required) {
+      tag.className = "tag tag-warn";
+      tag.textContent = "待管理员授权";
+      ifaceCode.classList.add("hidden");
+      detailLine.className = "field-feedback";
+      detailLine.textContent = `已预分配纯IPv6子网 ${vd.ula_subnet || "fd00::/64"}，授权启动系统守护服务后即可创建虚拟网卡`;
+      elevateBtn.classList.remove("hidden");
+    } else if (vd?.enabled && vd?.error) {
+      tag.className = "tag tag-err";
+      tag.textContent = "未就绪";
+      ifaceCode.classList.add("hidden");
+      detailLine.className = "field-feedback is-err";
+      detailLine.textContent = vd.error;
+      elevateBtn.classList.add("hidden");
+    } else {
+      tag.className = "tag";
+      tag.textContent = "保存后生效";
+      ifaceCode.classList.add("hidden");
+      detailLine.className = "field-feedback";
+      detailLine.textContent = "点击右下角保存并热重载；若当前非管理员进程，可直接点击右侧一键授权启用";
+      elevateBtn.classList.remove("hidden");
+    }
   }
 
   function normalizeVer(raw) {
@@ -1955,6 +2046,30 @@
       $("btn-toggle-token-vis").textContent = "隐藏";
     });
 
+    $("set-virtual-dns").addEventListener("change", () => {
+      renderVirtualDnsStatusBar();
+    });
+
+    $("btn-elevate-vdns").addEventListener("click", async () => {
+      const btn = $("btn-elevate-vdns");
+      btn.disabled = true;
+      btn.textContent = "等待系统授权...";
+      try {
+        const payload = await invokeCmd("gui_elevate_native_daemon");
+        applyBootstrapPayload(payload);
+        if (payload.status?.virtual_dns?.active) {
+          showToast("已启用*.xlink纯IPv6原生域名直通");
+        } else {
+          showToast("系统服务已重启，请检查原生域名直通状态");
+        }
+      } catch (err) {
+        showToast(String(err));
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "授权启用直通";
+      }
+    });
+
     $("detected-subnet-chips").addEventListener("click", (e) => {
       const chipBtn = e.target.closest("[data-allow-subnet-chip]");
       if (!chipBtn) return;
@@ -2003,6 +2118,15 @@
         auto_check: true,
       };
       nextCfg.update.auto_check = $("set-auto-update").checked;
+
+      nextCfg.virtual_dns = nextCfg.virtual_dns || {
+        enabled: false,
+        dns_listen: "127.0.0.1:19853",
+        ula_prefix: null,
+        sync_hosts: true,
+        install_system_resolver: true,
+      };
+      nextCfg.virtual_dns.enabled = $("set-virtual-dns").checked;
 
       const btn = $("btn-save-settings");
       btn.disabled = true;

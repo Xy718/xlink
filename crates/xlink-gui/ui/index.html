@@ -13,7 +13,7 @@
       <div class="brand-group">
         <div class="brand-mark" aria-hidden="true">X</div>
         <span class="brand-title">Xlink</span>
-        <button type="button" id="btn-open-update" class="version-badge" title="查看版本与检查更新">v0.1.2</button>
+        <button type="button" id="btn-open-update" class="version-badge" title="查看版本与检查更新">v0.1.3</button>
         <span id="mode-badge" class="status-pill pill-neutral">初始化中</span>
       </div>
 
@@ -91,7 +91,7 @@
             </div>
             <div id="ov-socks5-addr" class="metric-primary">-</div>
             <div class="kv-list">
-              <div class="kv-row"><span>虚拟域名</span><code>*.xlink</code></div>
+              <div class="kv-row"><span>虚拟域名</span><span id="ov-vdns-badge" class="tag">*.xlink 网关</span></div>
               <div class="kv-row"><span>端口映射</span><button type="button" id="btn-goto-mappings" class="btn btn-ghost btn-xs">0条规则</button></div>
             </div>
           </article>
@@ -375,15 +375,31 @@
                     <span>后台自动连接已配置节点并保活NAT映射表</span>
                   </label>
                   <label class="toggle-row">
+                    <input id="set-virtual-dns" type="checkbox" />
+                    <span>启用*.xlink系统原生域名直通(纯IPv6 ULA虚拟网卡，零IPv4路由占用)</span>
+                  </label>
+                  <label class="toggle-row">
                     <input id="set-auto-update" type="checkbox" checked />
                     <span>启动后自动后台检查GitHub Release版本更新</span>
                   </label>
                 </div>
 
+                <div id="vdns-status-bar" class="version-setting-bar hidden">
+                  <div class="vdns-meta-col">
+                    <div class="version-setting-meta">
+                      <span class="card-label">原生域名直通</span>
+                      <span id="vdns-state-tag" class="tag">未启用</span>
+                      <code id="vdns-iface-code" class="addr-code hidden"></code>
+                    </div>
+                    <div id="vdns-detail-line" class="field-feedback"></div>
+                  </div>
+                  <button type="button" id="btn-elevate-vdns" class="btn btn-primary btn-sm hidden">授权启用直通</button>
+                </div>
+
                 <div class="version-setting-bar">
                   <div class="version-setting-meta">
                     <span class="card-label">当前程序版本</span>
-                    <code id="set-current-version">v0.1.2</code>
+                    <code id="set-current-version">v0.1.3</code>
                     <span id="set-update-hint" class="tag hidden">发现新版本</span>
                   </div>
                   <button type="button" id="btn-settings-open-update" class="btn btn-secondary btn-sm">检查更新</button>
@@ -510,9 +526,9 @@
           <div class="update-summary-meta">
             <div class="update-ver-line">
               <span class="card-label">当前版本</span>
-              <code id="upd-cur-ver" class="ver-pill">v0.1.2</code>
+              <code id="upd-cur-ver" class="ver-pill">v0.1.3</code>
               <span id="upd-arrow" class="ver-arrow hidden">→</span>
-              <code id="upd-target-ver" class="ver-pill ver-pill-new hidden">v0.1.2</code>
+              <code id="upd-target-ver" class="ver-pill ver-pill-new hidden">v0.1.3</code>
               <span id="upd-behind-tag" class="tag tag-ok hidden"></span>
             </div>
             <div id="upd-summary-sub" class="field-feedback">正在读取版本信息...</div>

@@ -1112,7 +1112,15 @@ textarea:focus {
 .version-setting-meta {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
+}
+
+.vdns-meta-col {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
 }
 
 .mono-chip,
