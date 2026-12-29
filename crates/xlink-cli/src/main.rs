@@ -212,8 +212,11 @@ struct UpArgs {
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,n0_mainline=off,mainline=off")),
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+                tracing_subscriber::EnvFilter::new(
+                    "info,n0_mainline=off,mainline=off,iroh::net_report=error",
+                )
+            }),
         )
         .with_target(false)
         .init();
@@ -503,7 +506,7 @@ async fn run_up(args: UpArgs) -> Result<()> {
     println!("\nShutting down xlink daemon...");
     ipc_task.abort();
     let _ = fs::remove_file(&ipc_path);
-    controller.runtime().await.abort_all().await;
+    controller.shutdown_all().await;
     Ok(())
 }
 

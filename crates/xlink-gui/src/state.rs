@@ -130,7 +130,7 @@ impl GuiAppState {
             ipc_task.abort();
             let _ = fs::remove_file(&ipc_path);
             let cfg = controller.runtime().await.config().clone();
-            controller.runtime().await.abort_all().await;
+            controller.shutdown_all().await;
             *guard = EngineMode::Stopped {
                 config_path,
                 config: cfg,
@@ -253,7 +253,7 @@ impl GuiAppState {
                 ipc_task.abort();
                 let _ = fs::remove_file(&ipc_path);
                 let cfg = controller.runtime().await.config().clone();
-                controller.runtime().await.abort_all().await;
+                controller.shutdown_all().await;
                 EngineMode::Stopped {
                     config_path,
                     config: cfg,
@@ -585,7 +585,7 @@ async fn boot_embedded_mode(config_path: PathBuf, cfg: XlinkConfig) -> EngineMod
                     config_path,
                 },
                 Err(e) => {
-                    controller.runtime().await.abort_all().await;
+                    controller.shutdown_all().await;
                     EngineMode::Stopped {
                         config_path,
                         config: cfg,

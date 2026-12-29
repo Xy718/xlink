@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::Arc,
     time::Duration,
@@ -6,9 +7,9 @@ use std::{
 
 use anyhow::{Context, Result};
 use iroh::{
-    Endpoint, RelayMap, RelayMode, RelayUrl, SecretKey,
+    Endpoint, RelayMap, RelayMode, RelayUrl, SecretKey, TransportAddr,
     address_lookup::{AddrFilter, DnsAddressLookup, PkarrPublisher, PkarrResolver},
-    dns::DnsResolver,
+    dns::{DnsResolver, NameserverConfig},
     endpoint::{BindOpts, MtuDiscoveryConfig, QuicTransportConfig, VarInt, presets},
 };
 use iroh_mainline_address_lookup::DhtAddressLookup;
@@ -17,9 +18,68 @@ use tracing::{info, warn};
 
 use crate::{
     config::{NodeSection, RelayStrategy, XLINK_ALPN, XlinkTicket},
-    net_bypass::{PhysicalInterfaceProfile, select_physical_interface},
+    net_bypass::{
+        PhysicalInterfaceProfile, is_fake_or_virtual_ipv4, is_usable_global_ipv6,
+        select_physical_interface,
+    },
     stun::{NatProfile, probe_nat_profile},
 };
+
+/// Balanced domestic + global public DNS servers used when bypassing host Fake-IP / TUN DNS.
+const DEFAULT_CLEAN_DNS_IPS: &[IpAddr] = &[
+    IpAddr::V4(Ipv4Addr::new(223, 5, 5, 5)),
+    IpAddr::V4(Ipv4Addr::new(119, 29, 29, 29)),
+    IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
+    IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
+];
+
+/// Builds a multi-provider UDP + TCP DNS resolver immune to `/etc/resolv.conf` Fake-IP hijacking.
+fn build_clean_dns_resolver(custom_servers: &[IpAddr]) -> DnsResolver {
+    let servers: &[IpAddr] = if custom_servers.is_empty() {
+        DEFAULT_CLEAN_DNS_IPS
+    } else {
+        custom_servers
+    };
+    let udp_primary = servers.iter().copied().map(NameserverConfig::udp);
+    let tcp_fallback = servers.iter().copied().map(NameserverConfig::tcp);
+
+    DnsResolver::builder()
+        .add_nameserver_configs(udp_primary)
+        .fallback_nameserver_configs(tcp_fallback)
+        .build()
+}
+
+/// Filters out loopback, link-local, and Fake-IP/VPN virtual addresses before publishing to DHT/Pkarr,
+/// while prioritizing Global IPv6 > Public/STUN IPv4 > Private LAN IPv4 > Relay URLs.
+pub fn build_clean_publish_addr_filter() -> AddrFilter {
+    AddrFilter::new(|addrs| {
+        let mut filtered: Vec<TransportAddr> = addrs
+            .iter()
+            .filter(|addr| match addr {
+                TransportAddr::Ip(SocketAddr::V4(v4)) => {
+                    let ip = *v4.ip();
+                    !ip.is_loopback()
+                        && !ip.is_unspecified()
+                        && !ip.is_link_local()
+                        && !is_fake_or_virtual_ipv4(ip)
+                }
+                TransportAddr::Ip(SocketAddr::V6(v6)) => is_usable_global_ipv6(*v6.ip()),
+                TransportAddr::Relay(_) => true,
+                _ => true,
+            })
+            .cloned()
+            .collect();
+
+        filtered.sort_by_key(|addr| match addr {
+            TransportAddr::Ip(SocketAddr::V6(_)) => 0u8,
+            TransportAddr::Ip(SocketAddr::V4(v4)) if !v4.ip().is_private() => 1u8,
+            TransportAddr::Ip(SocketAddr::V4(_)) => 2u8,
+            TransportAddr::Relay(_) => 3u8,
+            _ => 4u8,
+        });
+        Cow::Owned(filtered)
+    })
+}
 
 /// Active bound P2P QUIC node together with its physical interface and NAT diagnostics.
 pub struct BoundXlinkEndpoint {
@@ -74,12 +134,7 @@ pub async fn bind_xlink_endpoint(
                 .set_is_default_route(true),
         )?;
     } else if node_cfg.bypass_vpn {
-        // Use clean public DNS (223.5.5.5) instead of OS /etc/resolv.conf so Clash/Surge/TUN
-        // Fake-IP (198.18.0.0/15 or 198.51.100.x) never poisons Pkarr or Relay hostname resolution.
-        builder = builder.dns_resolver(DnsResolver::with_nameserver(SocketAddr::new(
-            IpAddr::V4(Ipv4Addr::new(223, 5, 5, 5)),
-            53,
-        )));
+        builder = builder.dns_resolver(build_clean_dns_resolver(&node_cfg.clean_dns_servers));
 
         physical_nic = select_physical_interface(node_cfg.bind_interface.as_deref())?;
         if !physical_nic.skipped_virtual_interfaces.is_empty() {
@@ -177,18 +232,19 @@ pub async fn bind_xlink_endpoint(
 
     // Multi-source zero-server address discovery (disabled in isolated loopback_only tests)
     if !node_cfg.loopback_only && (node_cfg.enable_dht || node_cfg.enable_pkarr_https) {
-        builder = builder.addr_filter(AddrFilter::unfiltered());
+        let publish_filter = build_clean_publish_addr_filter();
+        builder = builder.addr_filter(publish_filter.clone());
 
         if node_cfg.enable_dht {
             let dht_lookup = DhtAddressLookup::builder()
-                .addr_filter(AddrFilter::unfiltered())
+                .addr_filter(publish_filter.clone())
                 .republish_delay(Duration::from_secs(300));
             builder = builder.address_lookup(dht_lookup);
         }
 
         if node_cfg.enable_pkarr_https {
             builder = builder
-                .address_lookup(PkarrPublisher::n0_dns().addr_filter(AddrFilter::unfiltered()))
+                .address_lookup(PkarrPublisher::n0_dns().addr_filter(publish_filter))
                 .address_lookup(PkarrResolver::n0_dns())
                 .address_lookup(DnsAddressLookup::n0_dns());
         }
@@ -221,4 +277,31 @@ pub async fn bind_xlink_endpoint(
         nat_profile,
         ticket,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clean_publish_filter_strips_fake_ip_and_orders_direct_first() {
+        let filter = build_clean_publish_addr_filter();
+        let relay: RelayUrl = "https://aps1-1.relay.n0.iroh.link/".parse().unwrap();
+        let input = vec![
+            TransportAddr::Relay(relay.clone()),
+            TransportAddr::Ip("127.0.0.1:19820".parse().unwrap()),
+            TransportAddr::Ip("198.18.0.2:19820".parse().unwrap()),
+            TransportAddr::Ip("[fe80::1]:19820".parse().unwrap()),
+            TransportAddr::Ip("192.168.1.50:19820".parse().unwrap()),
+            TransportAddr::Ip("115.227.106.105:30049".parse().unwrap()),
+            TransportAddr::Ip("[240e:3b7:3210::1]:19820".parse().unwrap()),
+        ];
+
+        let out = filter.apply(&input);
+        assert_eq!(out.len(), 4);
+        assert_eq!(out[0], TransportAddr::Ip("[240e:3b7:3210::1]:19820".parse().unwrap()));
+        assert_eq!(out[1], TransportAddr::Ip("115.227.106.105:30049".parse().unwrap()));
+        assert_eq!(out[2], TransportAddr::Ip("192.168.1.50:19820".parse().unwrap()));
+        assert_eq!(out[3], TransportAddr::Relay(relay));
+    }
 }

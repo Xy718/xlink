@@ -80,6 +80,24 @@ impl DiagEventLog {
             .cloned()
             .collect()
     }
+
+    /// Carries forward prior events across hot-reloads or automatic roaming socket rebinds.
+    pub fn restore_prior(&self, prior: &[DiagEvent]) {
+        let mut guard = self.inner.write().expect("rwlock poisoned");
+        let fresh: Vec<DiagEvent> = guard.drain(..).collect();
+        for ev in prior {
+            if guard.len() >= EVENT_RING_CAPACITY {
+                guard.pop_front();
+            }
+            guard.push_back(ev.clone());
+        }
+        for ev in fresh {
+            if guard.len() >= EVENT_RING_CAPACITY {
+                guard.pop_front();
+            }
+            guard.push_back(ev);
+        }
+    }
 }
 
 /// Live status report serialized over local IPC for `xlink status` and Desktop GUI.
@@ -580,15 +598,24 @@ impl ConnectionMux {
 
         let (kind, addr_str, rtt_ms) = match selected {
             Some(p) => {
-                let kind = match p.remote_addr() {
-                    TransportAddr::Ip(SocketAddr::V6(_)) => "DIRECT_IPV6".to_string(),
-                    TransportAddr::Ip(SocketAddr::V4(_)) => "DIRECT_IPV4".to_string(),
-                    TransportAddr::Relay(_) => "RELAY".to_string(),
-                    _ => "CUSTOM".to_string(),
+                let (kind, clean_addr) = match p.remote_addr() {
+                    TransportAddr::Ip(sa @ SocketAddr::V6(_)) => {
+                        ("DIRECT_IPV6".to_string(), sa.to_string())
+                    }
+                    TransportAddr::Ip(sa @ SocketAddr::V4(_)) => {
+                        ("DIRECT_IPV4".to_string(), sa.to_string())
+                    }
+                    TransportAddr::Relay(url) => (
+                        "RELAY".to_string(),
+                        url.as_str()
+                            .trim_end_matches("./")
+                            .trim_end_matches('/')
+                            .to_string(),
+                    ),
+                    other => ("CUSTOM".to_string(), other.to_string()),
                 };
-                let addr = Some(p.remote_addr().to_string());
                 let rtt = Some(p.rtt().as_secs_f64() * 1000.0);
-                (kind, addr, rtt)
+                (kind, Some(clean_addr), rtt)
             }
             None => ("NEGOTIATING".to_string(), None, None),
         };
@@ -1209,6 +1236,10 @@ impl PeerPool {
 
     pub fn recent_events(&self) -> Vec<DiagEvent> {
         self.events.snapshot()
+    }
+
+    pub fn restore_events(&self, prior: &[DiagEvent]) {
+        self.events.restore_prior(prior);
     }
 
     pub fn physical_nic_snapshot(&self) -> PhysicalInterfaceProfile {

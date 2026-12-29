@@ -121,7 +121,36 @@ impl DaemonController {
             }),
             shutdown_tx,
         });
+        Self::spawn_roaming_supervisor(ctrl.clone(), shutdown_rx.clone());
         (ctrl, shutdown_rx)
+    }
+
+    fn spawn_roaming_supervisor(
+        controller: Arc<Self>,
+        mut shutdown_rx: watch::Receiver<bool>,
+    ) {
+        tokio::spawn(async move {
+            loop {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+                let notify = controller.runtime().await.roam_rebind_notify();
+                tokio::select! {
+                    _ = shutdown_rx.changed() => break,
+                    _ = notify.notified() => {
+                        // Debounce briefly so DHCP / IPv6 SLAAC settles before rebinding sockets
+                        tokio::time::sleep(Duration::from_millis(1200)).await;
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                        if let Err(err) = controller.rebind_for_network_roam().await {
+                            tracing::warn!("Automatic socket rebind after network roam failed: {err:#}");
+                            tokio::time::sleep(Duration::from_secs(5)).await;
+                        }
+                    }
+                }
+            }
+        });
     }
 
     pub async fn runtime(&self) -> Arc<XlinkRuntime> {
@@ -138,18 +167,52 @@ impl DaemonController {
             next_cfg.save(path)?;
         }
 
+        let prior_events = guard.runtime.pool.recent_events();
         // Shut down existing sockets first so fixed bind_port (e.g. 19820) and SOCKS5 port (1080)
         // can be cleanly rebound immediately without EADDRINUSE.
         guard.runtime.abort_all().await;
         tokio::time::sleep(Duration::from_millis(80)).await;
 
         let fresh = Arc::new(XlinkRuntime::start(next_cfg).await?);
+        fresh.pool.restore_events(&prior_events);
+        guard.runtime = fresh;
+        Ok(())
+    }
+
+    /// Rebinds the QUIC endpoint and STUN NAT mapping onto the newly active physical NIC IP.
+    pub async fn rebind_for_network_roam(&self) -> Result<()> {
+        let mut guard = self.inner.write().await;
+        let cfg = guard.runtime.config().clone();
+        let prior_events = guard.runtime.pool.recent_events();
+
+        tracing::info!("Rebinding xlink QUIC endpoint after physical NIC / IP roaming change");
+        guard.runtime.abort_all().await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let fresh = Arc::new(XlinkRuntime::start(cfg).await?);
+        fresh.pool.restore_events(&prior_events);
+        let nic = fresh.pool.physical_nic_snapshot();
+        fresh.pool.record_event(
+            "info",
+            "roam",
+            format!(
+                "网卡IP变更自愈完成: 已重绑至 {:?} (IPv4: {:?}, IPv6: {:?}) 并刷新公网寻址坐标",
+                nic.interface_name.as_deref().unwrap_or("default"),
+                nic.ipv4,
+                nic.ipv6
+            ),
+        );
         guard.runtime = fresh;
         Ok(())
     }
 
     pub fn request_shutdown(&self) {
         let _ = self.shutdown_tx.send(true);
+    }
+
+    pub async fn shutdown_all(&self) {
+        self.request_shutdown();
+        self.inner.read().await.runtime.abort_all().await;
     }
 }
 

@@ -94,6 +94,12 @@ pre {
 .sub-tab,
 .btn,
 .chip-btn,
+.domain-chip,
+.mini-chip,
+.brand-mark,
+.list-row-card,
+.check-row,
+.kpi-tile,
 .tag,
 .fold-panel,
 .code-box,
@@ -108,9 +114,18 @@ textarea {
   border-radius: var(--radius-card);
 }
 
+.brand-mark {
+  border-radius: 7px;
+}
+
 .chip-btn,
+.domain-chip,
 .tag {
   border-radius: var(--radius-chip);
+}
+
+.mini-chip {
+  border-radius: 5px;
 }
 
 @supports (corner-shape: squircle) {
@@ -122,6 +137,12 @@ textarea {
   .sub-tab,
   .btn,
   .chip-btn,
+  .domain-chip,
+  .mini-chip,
+  .brand-mark,
+  .list-row-card,
+  .check-row,
+  .kpi-tile,
   .tag,
   .fold-panel,
   .code-box,
@@ -188,6 +209,8 @@ textarea {
   padding: 0 10px;
   font-size: 11.5px;
   font-weight: 550;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .pill-ok {
@@ -226,6 +249,9 @@ textarea {
 
 .nav-tab,
 .sub-tab {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   border: none;
   background: transparent;
   color: var(--text-secondary);
@@ -233,6 +259,7 @@ textarea {
   padding: 0 13px;
   font-size: 12.5px;
   font-weight: 550;
+  white-space: nowrap;
   cursor: pointer;
   transition: background 0.14s ease, color 0.14s ease;
 }
@@ -420,28 +447,46 @@ textarea {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 10px;
   font-size: 12px;
   color: var(--text-secondary);
 }
 
-.kv-row code {
+.kv-row > span:first-child {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.kv-row code,
+.kv-row > span:last-child {
   color: var(--text-main);
-  max-width: 155px;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  text-align: right;
 }
 
 .tag {
   display: inline-flex;
   align-items: center;
-  height: 21px;
-  padding: 0 8px;
-  font-size: 11px;
+  gap: 5px;
+  height: 22px;
+  padding: 0 9px;
+  font-size: 11.5px;
   font-weight: 600;
   background: var(--bg-control);
   color: var(--text-secondary);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.status-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  flex-shrink: 0;
 }
 
 .tag-ok {
@@ -466,12 +511,14 @@ textarea {
 }
 
 .mini-chip {
+  display: inline-flex;
+  align-items: center;
   font-size: 11px;
   padding: 2px 7px;
   background: var(--bg-subtle);
   border: 1px solid var(--border);
-  border-radius: 5px;
   color: var(--text-secondary);
+  white-space: nowrap;
 }
 
 .section-bar {
@@ -531,10 +578,104 @@ textarea {
 }
 
 .data-table td {
-  padding: 10px;
+  padding: 11px 10px;
   border-bottom: 1px solid var(--border);
   font-size: 12.5px;
   vertical-align: middle;
+  white-space: nowrap;
+}
+
+.data-table td.cell-wrap {
+  white-space: normal;
+  word-break: break-word;
+}
+
+.peer-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.peer-alias {
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--text-main);
+}
+
+.peer-subid {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.domain-chip {
+  display: inline-flex;
+  align-items: center;
+  height: 26px;
+  padding: 0 10px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-main);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-strong);
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease, color 0.14s ease;
+}
+
+.domain-chip:hover {
+  color: var(--accent);
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.addr-code {
+  display: inline-block;
+  max-width: 230px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: middle;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text-main);
+}
+
+.addr-muted {
+  color: var(--text-muted);
+}
+
+.metric-inline,
+.rate-inline {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 3px;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.metric-num {
+  font-weight: 600;
+  color: var(--text-main);
+}
+
+.metric-unit {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.rate-dir {
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.rate-sep {
+  margin: 0 2px;
+  color: var(--text-muted);
 }
 
 .data-table tbody tr:last-child td {
@@ -709,12 +850,17 @@ textarea:focus {
 }
 
 .chip-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   height: 24px;
   padding: 0 8px;
   font-size: 11.5px;
   background: var(--bg-subtle);
   border: 1px solid var(--border-strong);
   color: var(--text-secondary);
+  white-space: nowrap;
+  flex-shrink: 0;
   cursor: pointer;
 }
 

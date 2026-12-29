@@ -267,6 +267,8 @@ pub struct NodeSection {
     pub bind_interface: Option<String>,
     #[serde(default = "default_true")]
     pub bypass_vpn: bool,
+    #[serde(default)]
+    pub clean_dns_servers: Vec<IpAddr>,
     #[serde(default = "default_true")]
     pub enable_dht: bool,
     #[serde(default = "default_true")]
@@ -289,6 +291,7 @@ impl Default for NodeSection {
             bind_port: DEFAULT_BIND_PORT,
             bind_interface: None,
             bypass_vpn: true,
+            clean_dns_servers: Vec::new(),
             enable_dht: true,
             enable_pkarr_https: true,
             auto_connect: true,

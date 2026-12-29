@@ -129,18 +129,32 @@
 
   function formatPathBadge(pathKind, connected) {
     if (!connected || pathKind === "IDLE") {
-      return `<span class="tag">待连接</span>`;
+      return `<span class="tag"><span class="status-dot"></span>待连接</span>`;
     }
     if (pathKind === "DIRECT_IPV6") {
-      return `<span class="tag tag-ok">直连IPv6</span>`;
+      return `<span class="tag tag-ok"><span class="status-dot"></span>直连IPv6</span>`;
     }
     if (pathKind === "DIRECT_IPV4") {
-      return `<span class="tag tag-ok">直连IPv4</span>`;
+      return `<span class="tag tag-ok"><span class="status-dot"></span>直连IPv4</span>`;
     }
     if (pathKind === "RELAY") {
-      return `<span class="tag tag-warn">中继转发</span>`;
+      return `<span class="tag tag-warn"><span class="status-dot"></span>中继转发</span>`;
     }
-    return `<span class="tag">${escapeHtml(pathKind)}</span>`;
+    return `<span class="tag"><span class="status-dot"></span>${escapeHtml(pathKind)}</span>`;
+  }
+
+  function formatTransportAddr(rawAddr) {
+    if (!rawAddr || rawAddr === "-") {
+      return { display: "-", full: "", isEmpty: true };
+    }
+    let clean = String(rawAddr)
+      .trim()
+      .replace(/^(ip|relay):/i, "")
+      .replace(/\.\/$/, "")
+      .replace(/\/$/, "");
+    const full = clean;
+    const display = clean.replace(/^https?:\/\//i, "");
+    return { display: display || "-", full, isEmpty: false };
   }
 
   //切换主导航视图
@@ -234,9 +248,11 @@
     $("ov-node-name").textContent = st?.node_name || cfg.node?.name || "未启动";
     $("ov-node-id").textContent = st ? shortId(st.node_id) : "-";
     $("ov-node-id").title = st?.node_id || "";
-    $("ov-bind-addrs").textContent = st?.bound_addrs?.length
-      ? st.bound_addrs.join(", ")
+    const boundList = st?.bound_addrs || [];
+    $("ov-bind-addrs").textContent = boundList.length
+      ? boundList[0]
       : `UDP ${cfg.node?.bind_port ?? 19820}`;
+    $("ov-bind-addrs").title = boundList.join(", ");
 
     const nic = st?.physical_nic;
     const inv = appState.networkInventory;
@@ -298,25 +314,37 @@
     tbody.innerHTML = peersList
       .map((p) => {
         const domain = `${p.alias}.xlink`;
-        const rttText = p.rtt_ms != null ? `${p.rtt_ms.toFixed(1)} ms` : "-";
-        const mtuText = p.max_datagram_mtu != null ? `${p.max_datagram_mtu} B` : "-";
-        const rateText = p.connected
-          ? `${p.tx_mbps.toFixed(2)} / ${p.rx_mbps.toFixed(2)} Mbps`
-          : "-";
+        const addrInfo = formatTransportAddr(p.selected_addr);
+        const addrHtml = addrInfo.isEmpty
+          ? `<span class="addr-code addr-muted">-</span>`
+          : `<code class="addr-code" title="${escapeHtml(addrInfo.full)}">${escapeHtml(addrInfo.display)}</code>`;
+        const rttHtml =
+          p.rtt_ms != null
+            ? `<span class="metric-inline"><span class="metric-num">${p.rtt_ms.toFixed(1)}</span><span class="metric-unit">ms</span></span>`
+            : `<span class="addr-muted">-</span>`;
+        const mtuHtml =
+          p.max_datagram_mtu != null
+            ? `<span class="metric-inline"><span class="metric-num">${p.max_datagram_mtu}</span><span class="metric-unit">B</span></span>`
+            : `<span class="addr-muted">-</span>`;
+        const rateHtml = p.connected
+          ? `<span class="rate-inline"><span class="rate-dir">↑</span><span class="metric-num">${p.tx_mbps.toFixed(2)}</span><span class="rate-sep">/</span><span class="rate-dir">↓</span><span class="metric-num">${p.rx_mbps.toFixed(2)}</span><span class="metric-unit">Mbps</span></span>`
+          : `<span class="addr-muted">-</span>`;
         return `
           <tr>
             <td>
-              <strong>${escapeHtml(p.alias)}</strong>
-              <div class="field-feedback">${escapeHtml(shortId(p.peer_id))}</div>
+              <div class="peer-cell">
+                <strong class="peer-alias">${escapeHtml(p.alias)}</strong>
+                <span class="peer-subid" title="${escapeHtml(p.peer_id)}">${escapeHtml(shortId(p.peer_id))}</span>
+              </div>
             </td>
             <td>
-              <button type="button" class="chip-btn" data-copy-domain="${escapeHtml(domain)}">${escapeHtml(domain)}</button>
+              <button type="button" class="domain-chip" data-copy-domain="${escapeHtml(domain)}" title="点击复制虚拟域名">${escapeHtml(domain)}</button>
             </td>
             <td>${formatPathBadge(p.path_kind, p.connected)}</td>
-            <td><code>${escapeHtml(p.selected_addr || "-")}</code></td>
-            <td><code>${escapeHtml(rttText)}</code></td>
-            <td><code>${escapeHtml(mtuText)}</code></td>
-            <td><code>${escapeHtml(rateText)}</code></td>
+            <td>${addrHtml}</td>
+            <td>${rttHtml}</td>
+            <td>${mtuHtml}</td>
+            <td>${rateHtml}</td>
             <td class="col-right">
               <div class="inline-actions" style="justify-content:flex-end">
                 <button type="button" class="btn btn-secondary btn-xs" data-quick-ping="${escapeHtml(p.alias)}">测延迟</button>
@@ -508,7 +536,7 @@
             <td><code>${formatTime(ev.timestamp_ms)}</code></td>
             <td><span class="tag ${lvlClass}">${escapeHtml(ev.level.toUpperCase())}</span></td>
             <td><code>${escapeHtml(ev.category)}</code></td>
-            <td>${escapeHtml(ev.message)}</td>
+            <td class="cell-wrap">${escapeHtml(ev.message)}</td>
           </tr>
         `;
       })

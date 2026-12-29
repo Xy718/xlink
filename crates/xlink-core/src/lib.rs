@@ -12,7 +12,7 @@ pub mod stun;
 use std::{collections::BTreeMap, net::SocketAddr, str::FromStr, sync::Arc, time::Duration};
 
 use anyhow::Result;
-use tokio::task::JoinHandle;
+use tokio::{sync::Notify, task::JoinHandle};
 
 use crate::{
     config::{
@@ -34,6 +34,7 @@ pub struct XlinkRuntime {
     pub socks5_addr: Option<SocketAddr>,
     pub bound_forwards: Vec<(String, SocketAddr)>,
     config: XlinkConfig,
+    roam_rebind_notify: Arc<Notify>,
     tasks: Vec<JoinHandle<()>>,
 }
 
@@ -78,17 +79,36 @@ impl XlinkRuntime {
         );
 
         let mut tasks = Vec::new();
+        let roam_rebind_notify = Arc::new(Notify::new());
 
-        // Watch physical network roaming changes when VPN bypass is enabled
+        // Watch physical network roaming changes when VPN bypass is enabled.
+        // Because UDP sockets are pinned directly to the active physical NIC IP to bypass host TUN
+        // routes, an IP or adapter change (e.g. DHCP renewal or Wi-Fi -> Hotspot switch) requires
+        // rebinding the endpoint socket rather than merely updating the display snapshot.
         if !cfg.node.loopback_only && cfg.node.bypass_vpn {
+            let bound_nic = initial_nic.clone();
             let (mut roam_rx, roam_task) =
                 spawn_roaming_watcher(cfg.node.bind_interface.clone(), initial_nic);
             tasks.push(roam_task);
             let pool_roam = pool.clone();
+            let rebind_signal = roam_rebind_notify.clone();
             tasks.push(tokio::spawn(async move {
                 while roam_rx.changed().await.is_ok() {
-                    let snapshot = roam_rx.borrow().clone();
-                    pool_roam.update_physical_nic_snapshot(snapshot);
+                    let next = roam_rx.borrow().clone();
+                    pool_roam.update_physical_nic_snapshot(next.clone());
+                    let has_usable_ip = next.ipv4.is_some() || next.ipv6.is_some();
+                    if !has_usable_ip {
+                        continue;
+                    }
+                    if next.interface_name != bound_nic.interface_name
+                        || next.ipv4 != bound_nic.ipv4
+                        || next.ipv6 != bound_nic.ipv6
+                    {
+                        rebind_signal.notify_one();
+                    } else {
+                        // Interface recovered back onto the same IP after sleep/wake: refresh STUN/QAD & QUIC paths
+                        pool_roam.endpoint().network_change().await;
+                    }
                 }
             }));
         }
@@ -166,12 +186,17 @@ impl XlinkRuntime {
             socks5_addr,
             bound_forwards,
             config: cfg,
+            roam_rebind_notify,
             tasks,
         })
     }
 
     pub fn config(&self) -> &XlinkConfig {
         &self.config
+    }
+
+    pub fn roam_rebind_notify(&self) -> Arc<Notify> {
+        self.roam_rebind_notify.clone()
     }
 
     pub async fn status(&self) -> NodeStatusReport {
