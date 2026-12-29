@@ -8,6 +8,7 @@ pub mod pool;
 pub mod protocol;
 pub mod service;
 pub mod stun;
+pub mod updater;
 
 use std::{collections::BTreeMap, net::SocketAddr, str::FromStr, sync::Arc, time::Duration};
 
@@ -193,6 +194,12 @@ impl XlinkRuntime {
 
     pub fn config(&self) -> &XlinkConfig {
         &self.config
+    }
+
+    pub fn with_updated_update_section(&self, update: crate::config::UpdateSection) -> XlinkConfig {
+        let mut next = self.config.clone();
+        next.update = update;
+        next
     }
 
     pub fn roam_rebind_notify(&self) -> Arc<Notify> {

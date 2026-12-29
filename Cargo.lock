@@ -6956,7 +6956,7 @@ dependencies = [
 
 [[package]]
 name = "xlink-cli"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -6973,12 +6973,15 @@ dependencies = [
 
 [[package]]
 name = "xlink-core"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "blake3",
  "bytes",
+ "crc32fast",
  "data-encoding",
+ "flate2",
+ "futures-util",
  "if-addrs",
  "ipnet",
  "iroh",
@@ -6987,8 +6990,10 @@ dependencies = [
  "libc",
  "noq-proto",
  "rand 0.10.5",
+ "reqwest",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "socket2",
  "tokio",
  "toml 0.8.23",
@@ -7000,7 +7005,7 @@ dependencies = [
 
 [[package]]
 name = "xlink-gui"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "rand 0.10.5",

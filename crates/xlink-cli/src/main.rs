@@ -22,6 +22,7 @@ use xlink_core::{
     },
     pool::{BenchmarkReport, NodeStatusReport},
     service::{ServicePlatform, render_service_config},
+    updater::{UpdateStatus, XlinkUpdater, is_active_pipeline_phase},
 };
 
 #[derive(Debug, Parser)]
@@ -122,6 +123,43 @@ enum Commands {
         config: Option<PathBuf>,
         #[arg(long)]
         binary: Option<PathBuf>,
+    },
+
+    /// Check, download, verify, and atomically apply Xlink releases from GitHub
+    Update {
+        #[command(subcommand)]
+        action: UpdateCommands,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum UpdateCommands {
+    /// Display current version and cached update status
+    Status {
+        #[arg(long)]
+        ipc_file: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Query GitHub Releases for available updates
+    Check {
+        #[arg(long)]
+        github_token: Option<String>,
+        #[arg(long)]
+        repo: Option<String>,
+        #[arg(long)]
+        ipc_file: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Download, verify SHA256, atomically replace binaries/.app, and restart
+    Apply {
+        /// Optional target version (e.g. 0.1.2); defaults to latest available
+        version: Option<String>,
+        #[arg(long)]
+        github_token: Option<String>,
+        #[arg(long)]
+        ipc_file: Option<PathBuf>,
     },
 }
 
@@ -379,6 +417,7 @@ async fn main() -> Result<()> {
             let cfg = config.unwrap_or_else(default_config_file);
             print!("{}", render_service_config(plat, &bin, &cfg));
         }
+        Commands::Update { action } => run_update_cli(action).await?,
     }
 
     Ok(())
@@ -538,7 +577,7 @@ async fn build_ephemeral_runtime(token: Option<String>) -> Result<XlinkRuntime> 
 
 fn print_status_report(rep: &NodeStatusReport) {
     println!("================================================================");
-    println!("xlink Node       : {}", rep.node_name);
+    println!("xlink Node       : {} (v{})", rep.node_name, rep.version);
     println!("NodeId (PubKey)  : {}", rep.node_id);
     println!("Quick Ticket     : {}", rep.ticket);
     println!(
@@ -656,4 +695,167 @@ fn print_doctor_report(rep: &NetworkDoctorReport) {
         }
     }
     println!("================================================================");
+}
+
+async fn run_update_cli(action: UpdateCommands) -> Result<()> {
+    match action {
+        UpdateCommands::Status { ipc_file, json } => {
+            let st = if let Ok(ipc_path) = resolve_ipc_path(ipc_file).await
+                && let Ok(IpcResponse::Update { status }) =
+                    call_daemon_ipc(&ipc_path, IpcRequest::UpdateStatus).await
+            {
+                *status
+            } else {
+                let cfg = XlinkConfig::load_or_default(&default_config_file()).unwrap_or_default();
+                XlinkUpdater::new(cfg.update).snapshot().await
+            };
+            if json {
+                println!("{}", serde_json::to_string_pretty(&st)?);
+            } else {
+                print_update_status(&st);
+            }
+        }
+        UpdateCommands::Check {
+            github_token,
+            repo,
+            ipc_file,
+            json,
+        } => {
+            let st = if let Ok(ipc_path) = resolve_ipc_path(ipc_file).await
+                && let Ok(resp) = call_daemon_ipc(
+                    &ipc_path,
+                    IpcRequest::UpdateCheck {
+                        github_token: github_token.clone(),
+                        clear_token: false,
+                        repo: repo.clone(),
+                    },
+                )
+                .await
+            {
+                match resp {
+                    IpcResponse::Update { status } => *status,
+                    IpcResponse::Error { message } => bail!("检查更新失败: {message}"),
+                    _ => bail!("Unexpected IPC response"),
+                }
+            } else {
+                let mut cfg =
+                    XlinkConfig::load_or_default(&default_config_file()).unwrap_or_default();
+                if let Some(tok) = github_token {
+                    cfg.update.github_token = Some(tok);
+                }
+                if let Some(r) = repo {
+                    cfg.update.repo = r;
+                }
+                XlinkUpdater::new(cfg.update).check_for_updates().await?
+            };
+            if json {
+                println!("{}", serde_json::to_string_pretty(&st)?);
+            } else {
+                print_update_status(&st);
+            }
+        }
+        UpdateCommands::Apply {
+            version,
+            github_token,
+            ipc_file,
+        } => {
+            if let Ok(ipc_path) = resolve_ipc_path(ipc_file).await
+                && ipc_path.exists()
+            {
+                if github_token.is_some() {
+                    let _ = call_daemon_ipc(
+                        &ipc_path,
+                        IpcRequest::UpdateCheck {
+                            github_token,
+                            clear_token: false,
+                            repo: None,
+                        },
+                    )
+                    .await;
+                }
+                match call_daemon_ipc(
+                    &ipc_path,
+                    IpcRequest::UpdateApply {
+                        target_version: version,
+                    },
+                )
+                .await?
+                {
+                    IpcResponse::Update { mut status } => {
+                        println!("{}", status.message);
+                        while is_active_pipeline_phase(&status.phase) {
+                            tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+                            match call_daemon_ipc(&ipc_path, IpcRequest::UpdateStatus).await {
+                                Ok(IpcResponse::Update { status: next }) => {
+                                    if next.state_seq != status.state_seq {
+                                        println!(
+                                            "[{:>3}%] {} ({})",
+                                            next.progress_pct, next.message, next.phase
+                                        );
+                                    }
+                                    status = next;
+                                }
+                                Err(_) if status.phase == "installing" || status.phase == "restarting" => {
+                                    println!("[100%] 后台服务已完成替换并正在重启新版本...");
+                                    return Ok(());
+                                }
+                                Err(e) => bail!("更新状态轮询中断: {e:#}"),
+                                _ => break,
+                            }
+                        }
+                        if status.phase == "error" {
+                            bail!("自动更新失败: {}", status.error);
+                        }
+                    }
+                    IpcResponse::Error { message } => bail!("启动更新失败: {message}"),
+                    _ => bail!("Unexpected IPC response"),
+                }
+            } else {
+                let mut cfg =
+                    XlinkConfig::load_or_default(&default_config_file()).unwrap_or_default();
+                if let Some(tok) = github_token {
+                    cfg.update.github_token = Some(tok);
+                }
+                let updater = XlinkUpdater::new(cfg.update);
+                let mut st = updater.start_apply_update(version).await?;
+                println!("{}", st.message);
+                while is_active_pipeline_phase(&st.phase) {
+                    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                    let next = updater.snapshot().await;
+                    if next.state_seq != st.state_seq {
+                        println!("[{:>3}%] {} ({})", next.progress_pct, next.message, next.phase);
+                    }
+                    st = next;
+                }
+                if st.phase == "error" {
+                    bail!("自动更新失败: {}", st.error);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn print_update_status(st: &UpdateStatus) {
+    println!("================ xlink Auto-Updater ================");
+    println!("Repository      : {} (auth: {})", st.repo, st.auth_source);
+    println!("Current Version : v{}", st.current_version);
+    if !st.latest_version.is_empty() {
+        println!(
+            "Latest Release  : v{} ({})",
+            st.latest_version,
+            if st.has_update {
+                format!("可升级，落后{}个版本", st.behind_count)
+            } else {
+                "已是最新".to_string()
+            }
+        );
+    }
+    if !st.asset_name.is_empty() {
+        println!("Target Package  : {} ({} bytes)", st.asset_name, st.asset_size);
+    }
+    if !st.error.is_empty() {
+        println!("Error           : {}", st.error);
+    }
+    println!("====================================================");
 }

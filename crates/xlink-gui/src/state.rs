@@ -25,10 +25,12 @@ use xlink_core::{
     net_bypass::{HostNetworkInventory, list_host_network_inventory},
     pool::{BenchmarkReport, NodeStatusReport},
     service::{ServicePlatform, render_service_config},
+    updater::{UpdateStatus, XLINK_VERSION, XlinkUpdater},
 };
 
 pub struct GuiAppState {
     engine: Mutex<EngineMode>,
+    standalone_updater: XlinkUpdater,
     pub allow_exit: Arc<AtomicBool>,
 }
 
@@ -55,6 +57,7 @@ enum EngineMode {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct GuiBootstrapPayload {
+    pub version: String,
     pub mode: String,
     pub daemon_pid: Option<u32>,
     pub config_path: String,
@@ -63,11 +66,13 @@ pub struct GuiBootstrapPayload {
     pub network_inventory: HostNetworkInventory,
     pub config: XlinkConfig,
     pub status: Option<NodeStatusReport>,
+    pub update: UpdateStatus,
     pub last_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct GuiPollPayload {
+    pub version: String,
     pub mode: String,
     pub daemon_pid: Option<u32>,
     pub status: Option<NodeStatusReport>,
@@ -101,10 +106,21 @@ pub struct ServiceRenderInput {
     pub config_path: String,
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct UpdateCheckInput {
+    pub github_token: Option<String>,
+    #[serde(default)]
+    pub clear_token: bool,
+    pub repo: Option<String>,
+}
+
 impl GuiAppState {
     pub fn new() -> Self {
+        let initial_cfg =
+            XlinkConfig::load_or_default(&default_config_file()).unwrap_or_default();
         Self {
             engine: Mutex::new(EngineMode::Uninitialized),
+            standalone_updater: XlinkUpdater::new(initial_cfg.update),
             allow_exit: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -129,7 +145,7 @@ impl GuiAppState {
         {
             ipc_task.abort();
             let _ = fs::remove_file(&ipc_path);
-            let cfg = controller.runtime().await.config().clone();
+            let cfg = controller.effective_config().await;
             controller.shutdown_all().await;
             *guard = EngineMode::Stopped {
                 config_path,
@@ -144,7 +160,7 @@ impl GuiAppState {
         if matches!(*guard, EngineMode::Uninitialized) {
             *guard = initialize_dual_mode_engine().await;
         }
-        build_bootstrap_payload(&mut guard).await
+        build_bootstrap_payload(&mut guard, &self.standalone_updater).await
     }
 
     pub async fn poll_status(&self) -> Result<GuiPollPayload, String> {
@@ -160,40 +176,40 @@ impl GuiAppState {
                 daemon_pid,
                 config_path,
                 cached_config,
-            } => {
-                match call_daemon_ipc(ipc_path, IpcRequest::Status).await {
-                    Ok(IpcResponse::Status { report, pid, .. }) => Ok(GuiPollPayload {
-                        mode: "attached".to_string(),
-                        daemon_pid: Some(pid),
-                        status: Some(*report),
+            } => match call_daemon_ipc(ipc_path, IpcRequest::Status).await {
+                Ok(IpcResponse::Status { report, pid, .. }) => Ok(GuiPollPayload {
+                    version: report.version.clone(),
+                    mode: "attached".to_string(),
+                    daemon_pid: Some(pid),
+                    status: Some(*report),
+                    network_inventory: inventory,
+                    last_error: None,
+                }),
+                _ => {
+                    let cp = config_path.clone();
+                    let cfg = cached_config.clone();
+                    let _ = daemon_pid;
+                    let msg = "后台服务连接已断开，可重新检测后台服务或直接启动内嵌引擎".to_string();
+                    *guard = EngineMode::Stopped {
+                        config_path: cp,
+                        config: cfg,
+                        last_error: Some(msg.clone()),
+                    };
+                    Ok(GuiPollPayload {
+                        version: XLINK_VERSION.to_string(),
+                        mode: "stopped".to_string(),
+                        daemon_pid: None,
+                        status: None,
                         network_inventory: inventory,
-                        last_error: None,
-                    }),
-                    _ => {
-                        //后台服务已退出，平滑退回未启动态并保留最新配置
-                        let cp = config_path.clone();
-                        let cfg = cached_config.clone();
-                        let _ = daemon_pid;
-                        let msg = "后台服务连接已断开，可重新检测后台服务或直接启动内嵌引擎".to_string();
-                        *guard = EngineMode::Stopped {
-                            config_path: cp,
-                            config: cfg,
-                            last_error: Some(msg.clone()),
-                        };
-                        Ok(GuiPollPayload {
-                            mode: "stopped".to_string(),
-                            daemon_pid: None,
-                            status: None,
-                            network_inventory: inventory,
-                            last_error: Some(msg),
-                        })
-                    }
+                        last_error: Some(msg),
+                    })
                 }
-            }
+            },
             EngineMode::Embedded { controller, .. } => {
                 let rt = controller.runtime().await;
                 let report = rt.status().await;
                 Ok(GuiPollPayload {
+                    version: report.version.clone(),
                     mode: "embedded".to_string(),
                     daemon_pid: Some(std::process::id()),
                     status: Some(report),
@@ -202,6 +218,7 @@ impl GuiAppState {
                 })
             }
             EngineMode::Stopped { last_error, .. } => Ok(GuiPollPayload {
+                version: XLINK_VERSION.to_string(),
                 mode: "stopped".to_string(),
                 daemon_pid: None,
                 status: None,
@@ -214,10 +231,9 @@ impl GuiAppState {
 
     pub async fn start_embedded(&self) -> Result<GuiBootstrapPayload, String> {
         let mut guard = self.engine.lock().await;
-        //若当前已有外部后台服务在线，优先接管避免19820/1080端口冲突
         if let Some(attached) = try_attach_external_daemon().await {
             *guard = attached;
-            return build_bootstrap_payload(&mut guard).await;
+            return build_bootstrap_payload(&mut guard, &self.standalone_updater).await;
         }
 
         let (config_path, cfg) = match &*guard {
@@ -227,7 +243,7 @@ impl GuiAppState {
                 ..
             } => (config_path.clone(), config.clone()),
             EngineMode::Embedded { .. } | EngineMode::Attached { .. } => {
-                return build_bootstrap_payload(&mut guard).await;
+                return build_bootstrap_payload(&mut guard, &self.standalone_updater).await;
             }
             EngineMode::Uninitialized => {
                 let p = default_config_file();
@@ -237,7 +253,7 @@ impl GuiAppState {
         };
 
         *guard = boot_embedded_mode(config_path, cfg).await;
-        build_bootstrap_payload(&mut guard).await
+        build_bootstrap_payload(&mut guard, &self.standalone_updater).await
     }
 
     pub async fn stop_engine(&self, stop_external_daemon: bool) -> Result<GuiBootstrapPayload, String> {
@@ -252,7 +268,7 @@ impl GuiAppState {
             } => {
                 ipc_task.abort();
                 let _ = fs::remove_file(&ipc_path);
-                let cfg = controller.runtime().await.config().clone();
+                let cfg = controller.effective_config().await;
                 controller.shutdown_all().await;
                 EngineMode::Stopped {
                     config_path,
@@ -269,24 +285,18 @@ impl GuiAppState {
                 if stop_external_daemon {
                     let _ = call_daemon_ipc(&ipc_path, IpcRequest::Shutdown).await;
                     tokio::time::sleep(std::time::Duration::from_millis(120)).await;
-                    EngineMode::Stopped {
-                        config_path,
-                        config: cached_config,
-                        last_error: None,
-                    }
                 } else {
-                    //仅释放GUI接管不杀后台服务時，允许用户保持停止态查看离线配置
                     let _ = daemon_pid;
-                    EngineMode::Stopped {
-                        config_path,
-                        config: cached_config,
-                        last_error: None,
-                    }
+                }
+                EngineMode::Stopped {
+                    config_path,
+                    config: cached_config,
+                    last_error: None,
                 }
             }
             other => other,
         };
-        build_bootstrap_payload(&mut guard).await
+        build_bootstrap_payload(&mut guard, &self.standalone_updater).await
     }
 
     pub async fn probe_and_attach_daemon(&self) -> Result<GuiBootstrapPayload, String> {
@@ -296,7 +306,7 @@ impl GuiAppState {
         }
         if let Some(attached) = try_attach_external_daemon().await {
             *guard = attached;
-            build_bootstrap_payload(&mut guard).await
+            build_bootstrap_payload(&mut guard, &self.standalone_updater).await
         } else {
             Err("未检测到正在运行的xlink后台服务(LaunchDaemon/Scheduled Task/xlink up)".to_string())
         }
@@ -304,6 +314,8 @@ impl GuiAppState {
 
     pub async fn apply_config(&self, next_cfg: XlinkConfig) -> Result<GuiBootstrapPayload, String> {
         validate_full_config(&next_cfg)?;
+        self.standalone_updater
+            .sync_update_config(next_cfg.update.clone());
 
         let mut guard = self.engine.lock().await;
         match &mut *guard {
@@ -362,7 +374,7 @@ impl GuiAppState {
             }
         }
 
-        build_bootstrap_payload(&mut guard).await
+        build_bootstrap_payload(&mut guard, &self.standalone_updater).await
     }
 
     pub async fn run_ping(&self, peer: String, count: u32) -> Result<PingResultPayload, String> {
@@ -503,6 +515,179 @@ impl GuiAppState {
 
         serde_json::to_string_pretty(&val).map_err(|e| e.to_string())
     }
+
+    pub async fn update_status(&self) -> Result<UpdateStatus, String> {
+        let guard = self.engine.lock().await;
+        match &*guard {
+            EngineMode::Attached { ipc_path, .. } => {
+                match call_daemon_ipc(ipc_path, IpcRequest::UpdateStatus).await {
+                    Ok(IpcResponse::Update { status }) => Ok(*status),
+                    Ok(IpcResponse::Error { message }) => Err(message),
+                    _ => Ok(self.standalone_updater.snapshot().await),
+                }
+            }
+            EngineMode::Embedded { controller, .. } => Ok(controller.updater().snapshot().await),
+            _ => Ok(self.standalone_updater.snapshot().await),
+        }
+    }
+
+    pub async fn update_check(&self, input: UpdateCheckInput) -> Result<UpdateStatus, String> {
+        let mut guard = self.engine.lock().await;
+        match &mut *guard {
+            EngineMode::Attached {
+                ipc_path,
+                cached_config,
+                ..
+            } => {
+                match call_daemon_ipc(
+                    ipc_path,
+                    IpcRequest::UpdateCheck {
+                        github_token: input.github_token,
+                        clear_token: input.clear_token,
+                        repo: input.repo,
+                    },
+                )
+                .await
+                .map_err(|e| format!("{e:#}"))?
+                {
+                    IpcResponse::Update { status } => {
+                        if let Ok(IpcResponse::Config { config, .. }) =
+                            call_daemon_ipc(ipc_path, IpcRequest::GetConfig).await
+                        {
+                            *cached_config = *config;
+                        }
+                        Ok(*status)
+                    }
+                    IpcResponse::Error { message } => Err(message),
+                    _ => Err("非预期的IPC更新检查响应".to_string()),
+                }
+            }
+            EngineMode::Embedded { controller, .. } => {
+                controller
+                    .update_credentials(input.github_token, input.clear_token, input.repo)
+                    .await
+                    .map_err(|e| format!("{e:#}"))?;
+                controller.updater().invalidate_gh_cache();
+                controller
+                    .updater()
+                    .check_for_updates()
+                    .await
+                    .map_err(|e| format!("{e:#}"))
+            }
+            EngineMode::Stopped {
+                config_path,
+                config,
+                ..
+            } => {
+                if input.clear_token {
+                    config.update.github_token = None;
+                } else if let Some(tok) = input.github_token {
+                    let t = tok.trim();
+                    if t != "***redacted***" && t != "••••••••" {
+                        config.update.github_token = if t.is_empty() {
+                            None
+                        } else {
+                            Some(t.to_string())
+                        };
+                    }
+                }
+                if let Some(r) = input.repo
+                    && !r.trim().is_empty()
+                {
+                    config.update.repo = r.trim().to_string();
+                }
+                let _ = config.save(config_path);
+                self.standalone_updater
+                    .sync_update_config(config.update.clone());
+                self.standalone_updater.invalidate_gh_cache();
+                self.standalone_updater
+                    .check_for_updates()
+                    .await
+                    .map_err(|e| format!("{e:#}"))
+            }
+            EngineMode::Uninitialized => self
+                .standalone_updater
+                .check_for_updates()
+                .await
+                .map_err(|e| format!("{e:#}")),
+        }
+    }
+
+    pub async fn update_apply(
+        &self,
+        target_version: Option<String>,
+    ) -> Result<UpdateStatus, String> {
+        self.mark_allow_exit();
+        let guard = self.engine.lock().await;
+        match &*guard {
+            EngineMode::Attached { ipc_path, .. } => {
+                match call_daemon_ipc(ipc_path, IpcRequest::UpdateApply { target_version })
+                    .await
+                    .map_err(|e| format!("{e:#}"))?
+                {
+                    IpcResponse::Update { status } => Ok(*status),
+                    IpcResponse::Error { message } => Err(message),
+                    _ => Err("非预期的IPC更新执行响应".to_string()),
+                }
+            }
+            EngineMode::Embedded { controller, .. } => controller
+                .updater()
+                .start_apply_update(target_version)
+                .await
+                .map_err(|e| format!("{e:#}")),
+            _ => self
+                .standalone_updater
+                .start_apply_update(target_version)
+                .await
+                .map_err(|e| format!("{e:#}")),
+        }
+    }
+
+    pub async fn update_gh_login(&self) -> Result<UpdateStatus, String> {
+        let guard = self.engine.lock().await;
+        match &*guard {
+            EngineMode::Attached { ipc_path, .. } => {
+                match call_daemon_ipc(ipc_path, IpcRequest::UpdateGhLogin)
+                    .await
+                    .map_err(|e| format!("{e:#}"))?
+                {
+                    IpcResponse::Update { status } => Ok(*status),
+                    IpcResponse::Error { message } => Err(message),
+                    _ => Err("非预期的IPC GitHub登录响应".to_string()),
+                }
+            }
+            EngineMode::Embedded { controller, .. } => controller
+                .updater()
+                .start_gh_login()
+                .await
+                .map_err(|e| format!("{e:#}")),
+            _ => self
+                .standalone_updater
+                .start_gh_login()
+                .await
+                .map_err(|e| format!("{e:#}")),
+        }
+    }
+
+    pub async fn update_gh_login_cancel(&self) -> Result<UpdateStatus, String> {
+        let guard = self.engine.lock().await;
+        match &*guard {
+            EngineMode::Attached { ipc_path, .. } => {
+                match call_daemon_ipc(ipc_path, IpcRequest::UpdateGhLoginCancel)
+                    .await
+                    .map_err(|e| format!("{e:#}"))?
+                {
+                    IpcResponse::Update { status } => Ok(*status),
+                    IpcResponse::Error { message } => Err(message),
+                    _ => Err("非预期的IPC取消登录响应".to_string()),
+                }
+            }
+            EngineMode::Embedded { controller, .. } => {
+                Ok(controller.updater().cancel_gh_login().await)
+            }
+            _ => Ok(self.standalone_updater.cancel_gh_login().await),
+        }
+    }
 }
 
 fn validate_full_config(cfg: &XlinkConfig) -> Result<(), String> {
@@ -602,7 +787,10 @@ async fn boot_embedded_mode(config_path: PathBuf, cfg: XlinkConfig) -> EngineMod
     }
 }
 
-async fn build_bootstrap_payload(guard: &mut EngineMode) -> Result<GuiBootstrapPayload, String> {
+async fn build_bootstrap_payload(
+    guard: &mut EngineMode,
+    standalone_updater: &XlinkUpdater,
+) -> Result<GuiBootstrapPayload, String> {
     let host_os = ServicePlatform::detect_current().as_str().to_string();
     let cli_binary_path = discover_cli_binary_path().display().to_string();
     let network_inventory = list_host_network_inventory();
@@ -633,7 +821,17 @@ async fn build_bootstrap_payload(guard: &mut EngineMode) -> Result<GuiBootstrapP
                 _ => None,
             };
 
+            let update = match call_daemon_ipc(ipc_path, IpcRequest::UpdateStatus).await {
+                Ok(IpcResponse::Update { status: u }) => *u,
+                _ => standalone_updater.snapshot().await,
+            };
+            let ver = status
+                .as_ref()
+                .map(|s| s.version.clone())
+                .unwrap_or_else(|| XLINK_VERSION.to_string());
+
             Ok(GuiBootstrapPayload {
+                version: ver,
                 mode: "attached".to_string(),
                 daemon_pid: Some(*daemon_pid),
                 config_path: config_path.display().to_string(),
@@ -642,6 +840,7 @@ async fn build_bootstrap_payload(guard: &mut EngineMode) -> Result<GuiBootstrapP
                 network_inventory,
                 config: cached_config.clone(),
                 status,
+                update,
                 last_error: None,
             })
         }
@@ -651,9 +850,11 @@ async fn build_bootstrap_payload(guard: &mut EngineMode) -> Result<GuiBootstrapP
             ..
         } => {
             let rt = controller.runtime().await;
-            let cfg = rt.config().clone();
+            let cfg = controller.effective_config().await;
             let status = rt.status().await;
+            let update = controller.updater().snapshot().await;
             Ok(GuiBootstrapPayload {
+                version: status.version.clone(),
                 mode: "embedded".to_string(),
                 daemon_pid: Some(std::process::id()),
                 config_path: config_path.display().to_string(),
@@ -662,6 +863,7 @@ async fn build_bootstrap_payload(guard: &mut EngineMode) -> Result<GuiBootstrapP
                 network_inventory,
                 config: cfg,
                 status: Some(status),
+                update,
                 last_error: None,
             })
         }
@@ -669,17 +871,23 @@ async fn build_bootstrap_payload(guard: &mut EngineMode) -> Result<GuiBootstrapP
             config_path,
             config,
             last_error,
-        } => Ok(GuiBootstrapPayload {
-            mode: "stopped".to_string(),
-            daemon_pid: None,
-            config_path: config_path.display().to_string(),
-            cli_binary_path,
-            host_os,
-            network_inventory,
-            config: config.clone(),
-            status: None,
-            last_error: last_error.clone(),
-        }),
+        } => {
+            standalone_updater.sync_update_config(config.update.clone());
+            let update = standalone_updater.snapshot().await;
+            Ok(GuiBootstrapPayload {
+                version: XLINK_VERSION.to_string(),
+                mode: "stopped".to_string(),
+                daemon_pid: None,
+                config_path: config_path.display().to_string(),
+                cli_binary_path,
+                host_os,
+                network_inventory,
+                config: config.clone(),
+                status: None,
+                update,
+                last_error: last_error.clone(),
+            })
+        }
         EngineMode::Uninitialized => Err("状态未初始化".to_string()),
     }
 }
@@ -825,6 +1033,75 @@ pub fn gui_render_service(input: ServiceRenderInput) -> Result<String, String> {
         std::path::Path::new(input.binary_path.trim()),
         std::path::Path::new(input.config_path.trim()),
     ))
+}
+
+#[tauri::command]
+pub async fn gui_update_status(
+    state: tauri::State<'_, Arc<GuiAppState>>,
+) -> Result<UpdateStatus, String> {
+    state.update_status().await
+}
+
+#[tauri::command]
+pub async fn gui_update_check(
+    state: tauri::State<'_, Arc<GuiAppState>>,
+    input: Option<UpdateCheckInput>,
+) -> Result<UpdateStatus, String> {
+    state.update_check(input.unwrap_or_default()).await
+}
+
+#[tauri::command]
+pub async fn gui_update_apply(
+    state: tauri::State<'_, Arc<GuiAppState>>,
+    target_version: Option<String>,
+) -> Result<UpdateStatus, String> {
+    state.update_apply(target_version).await
+}
+
+#[tauri::command]
+pub async fn gui_update_gh_login(
+    state: tauri::State<'_, Arc<GuiAppState>>,
+) -> Result<UpdateStatus, String> {
+    state.update_gh_login().await
+}
+
+#[tauri::command]
+pub async fn gui_update_gh_login_cancel(
+    state: tauri::State<'_, Arc<GuiAppState>>,
+) -> Result<UpdateStatus, String> {
+    state.update_gh_login_cancel().await
+}
+
+#[tauri::command]
+pub fn gui_open_external_url(url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("https://") {
+        return Err("仅允许打开 https:// 外部链接".to_string());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("/usr/bin/open")
+            .arg(trimmed)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", trimmed])
+            .creation_flags(0x0800_0000)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(trimmed)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 #[tauri::command]

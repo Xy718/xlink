@@ -34,7 +34,7 @@ const DEFAULT_CLEAN_DNS_IPS: &[IpAddr] = &[
 ];
 
 /// Builds a multi-provider UDP + TCP DNS resolver immune to `/etc/resolv.conf` Fake-IP hijacking.
-fn build_clean_dns_resolver(custom_servers: &[IpAddr]) -> DnsResolver {
+pub fn build_clean_dns_resolver(custom_servers: &[IpAddr]) -> DnsResolver {
     let servers: &[IpAddr] = if custom_servers.is_empty() {
         DEFAULT_CLEAN_DNS_IPS
     } else {

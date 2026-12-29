@@ -13,9 +13,10 @@ use tauri::{
 
 use crate::state::{
     GuiAppState, gui_apply_config, gui_attach_daemon, gui_bootstrap, gui_export_snapshot,
-    gui_generate_token, gui_inspect_peer_input, gui_poll_status, gui_quit_app,
-    gui_render_service, gui_run_bench, gui_run_doctor, gui_run_ping, gui_start_embedded,
-    gui_stop_engine, gui_validate_mapping,
+    gui_generate_token, gui_inspect_peer_input, gui_open_external_url, gui_poll_status,
+    gui_quit_app, gui_render_service, gui_run_bench, gui_run_doctor, gui_run_ping,
+    gui_start_embedded, gui_stop_engine, gui_update_apply, gui_update_check,
+    gui_update_gh_login, gui_update_gh_login_cancel, gui_update_status, gui_validate_mapping,
 };
 
 fn main() {
@@ -64,6 +65,12 @@ fn main() {
             gui_run_doctor,
             gui_export_snapshot,
             gui_render_service,
+            gui_update_status,
+            gui_update_check,
+            gui_update_apply,
+            gui_update_gh_login,
+            gui_update_gh_login_cancel,
+            gui_open_external_url,
             gui_quit_app,
         ])
         .run(tauri::generate_context!())
@@ -74,6 +81,8 @@ fn setup_system_tray(app: &tauri::AppHandle, state: Arc<GuiAppState>) -> tauri::
     let show_item = MenuItem::with_id(app, "show_main", "打开主面板", true, None::<&str>)?;
     let copy_ticket_item =
         MenuItem::with_id(app, "copy_ticket", "复制本机连接凭证", true, None::<&str>)?;
+    let check_upd_item =
+        MenuItem::with_id(app, "check_update", "检查版本更新", true, None::<&str>)?;
     let sep1 = PredefinedMenuItem::separator(app)?;
     let start_item = MenuItem::with_id(app, "start_engine", "启动内嵌引擎", true, None::<&str>)?;
     let attach_item =
@@ -86,6 +95,7 @@ fn setup_system_tray(app: &tauri::AppHandle, state: Arc<GuiAppState>) -> tauri::
         &[
             &show_item,
             &copy_ticket_item,
+            &check_upd_item,
             &sep1,
             &start_item,
             &attach_item,
@@ -110,6 +120,10 @@ fn setup_system_tray(app: &tauri::AppHandle, state: Arc<GuiAppState>) -> tauri::
             "copy_ticket" => {
                 reveal_main_window(app_handle);
                 let _ = app_handle.emit("tray://copy-ticket", ());
+            }
+            "check_update" => {
+                reveal_main_window(app_handle);
+                let _ = app_handle.emit("tray://open-update", ());
             }
             "start_engine" => {
                 let st = state_for_menu.clone();

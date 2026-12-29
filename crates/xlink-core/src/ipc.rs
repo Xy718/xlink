@@ -20,6 +20,7 @@ use crate::{
     config::XlinkConfig,
     doctor::{NetworkDoctorReport, export_diagnostic_snapshot, run_network_doctor},
     pool::{BenchmarkReport, NodeStatusReport},
+    updater::{UpdateStatus, XlinkUpdater},
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -60,6 +61,18 @@ pub enum IpcRequest {
         peer: Option<String>,
     },
     ExportSnapshot,
+    UpdateStatus,
+    UpdateCheck {
+        github_token: Option<String>,
+        #[serde(default)]
+        clear_token: bool,
+        repo: Option<String>,
+    },
+    UpdateApply {
+        target_version: Option<String>,
+    },
+    UpdateGhLogin,
+    UpdateGhLoginCancel,
     Shutdown,
 }
 
@@ -89,6 +102,9 @@ pub enum IpcResponse {
     Snapshot {
         bundle: serde_json::Value,
     },
+    Update {
+        status: Box<UpdateStatus>,
+    },
     Ack {
         message: String,
     },
@@ -100,12 +116,14 @@ pub enum IpcResponse {
 /// Hot-reloadable runtime holder shared between the IPC server and either CLI `xlink up` or Tauri GUI.
 pub struct DaemonController {
     inner: RwLock<ManagedDaemonState>,
+    updater: XlinkUpdater,
     shutdown_tx: watch::Sender<bool>,
 }
 
 struct ManagedDaemonState {
     runtime: Arc<XlinkRuntime>,
     config_path: Option<PathBuf>,
+    update_override: Option<crate::config::UpdateSection>,
 }
 
 impl DaemonController {
@@ -114,15 +132,82 @@ impl DaemonController {
         config_path: Option<PathBuf>,
     ) -> (Arc<Self>, watch::Receiver<bool>) {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let updater = XlinkUpdater::new(runtime.config().update.clone());
+        let shutdown_for_upd = shutdown_tx.clone();
+        updater.set_shutdown_hook(Arc::new(move || {
+            let _ = shutdown_for_upd.send(true);
+        }));
+        updater.spawn_auto_check_loop(shutdown_rx.clone());
+
         let ctrl = Arc::new(Self {
             inner: RwLock::new(ManagedDaemonState {
                 runtime,
                 config_path,
+                update_override: None,
             }),
+            updater,
             shutdown_tx,
         });
         Self::spawn_roaming_supervisor(ctrl.clone(), shutdown_rx.clone());
         (ctrl, shutdown_rx)
+    }
+
+    pub fn updater(&self) -> &XlinkUpdater {
+        &self.updater
+    }
+
+    pub async fn effective_config(&self) -> XlinkConfig {
+        let guard = self.inner.read().await;
+        if let Some(ref u) = guard.update_override {
+            guard.runtime.with_updated_update_section(u.clone())
+        } else {
+            guard.runtime.config().clone()
+        }
+    }
+
+    /// Updates GitHub repository / token credentials in-place without dropping active QUIC tunnels.
+    pub async fn update_credentials(
+        &self,
+        github_token: Option<String>,
+        clear_token: bool,
+        repo: Option<String>,
+    ) -> Result<()> {
+        if !clear_token && github_token.is_none() && repo.is_none() {
+            return Ok(());
+        }
+        let mut guard = self.inner.write().await;
+        let mut cfg = if let Some(ref u) = guard.update_override {
+            guard.runtime.with_updated_update_section(u.clone())
+        } else {
+            guard.runtime.config().clone()
+        };
+
+        if clear_token {
+            cfg.update.github_token = None;
+        } else if let Some(tok) = github_token {
+            let trimmed = tok.trim();
+            if trimmed != "***redacted***" && trimmed != "••••••••" {
+                cfg.update.github_token = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                };
+            }
+        }
+        if let Some(r) = repo {
+            let trimmed = r.trim();
+            if !trimmed.is_empty() {
+                cfg.update.repo = trimmed.to_string();
+            }
+        }
+
+        if let Some(ref path) = guard.config_path {
+            cfg.save(path)?;
+        }
+        self.updater.sync_update_config(cfg.update.clone());
+        self.updater.invalidate_gh_cache();
+        guard.update_override = Some(cfg.update);
+        Ok(())
     }
 
     fn spawn_roaming_supervisor(
@@ -166,6 +251,8 @@ impl DaemonController {
         if save_to_disk && let Some(ref path) = guard.config_path {
             next_cfg.save(path)?;
         }
+        self.updater.sync_update_config(next_cfg.update.clone());
+        guard.update_override = None;
 
         let prior_events = guard.runtime.pool.recent_events();
         // Shut down existing sockets first so fixed bind_port (e.g. 19820) and SOCKS5 port (1080)
@@ -182,7 +269,11 @@ impl DaemonController {
     /// Rebinds the QUIC endpoint and STUN NAT mapping onto the newly active physical NIC IP.
     pub async fn rebind_for_network_roam(&self) -> Result<()> {
         let mut guard = self.inner.write().await;
-        let cfg = guard.runtime.config().clone();
+        let cfg = if let Some(ref u) = guard.update_override {
+            guard.runtime.with_updated_update_section(u.clone())
+        } else {
+            guard.runtime.config().clone()
+        };
         let prior_events = guard.runtime.pool.recent_events();
 
         tracing::info!("Rebinding xlink QUIC endpoint after physical NIC / IP roaming change");
@@ -305,9 +396,9 @@ async fn handle_ipc_conn(
             }
         }
         IpcRequest::GetConfig => {
-            let rt = controller.runtime().await;
+            let cfg = controller.effective_config().await;
             IpcResponse::Config {
-                config: Box::new(rt.config().clone()),
+                config: Box::new(cfg),
                 config_path: controller.config_path().await,
             }
         }
@@ -362,6 +453,64 @@ async fn handle_ipc_conn(
             let doc = run_network_doctor(&rt, None).await;
             let bundle = export_diagnostic_snapshot(&rt, "daemon_ipc", Some(&doc)).await;
             IpcResponse::Snapshot { bundle }
+        }
+        IpcRequest::UpdateStatus => {
+            let st = controller.updater().snapshot().await;
+            IpcResponse::Update {
+                status: Box::new(st),
+            }
+        }
+        IpcRequest::UpdateCheck {
+            github_token,
+            clear_token,
+            repo,
+        } => {
+            if let Err(e) = controller
+                .update_credentials(github_token, clear_token, repo)
+                .await
+            {
+                IpcResponse::Error {
+                    message: format!("{e:#}"),
+                }
+            } else {
+                controller.updater().invalidate_gh_cache();
+                match controller.updater().check_for_updates().await {
+                    Ok(st) => IpcResponse::Update {
+                        status: Box::new(st),
+                    },
+                    Err(e) => IpcResponse::Error {
+                        message: format!("{e:#}"),
+                    },
+                }
+            }
+        }
+        IpcRequest::UpdateApply { target_version } => {
+            match controller
+                .updater()
+                .start_apply_update(target_version)
+                .await
+            {
+                Ok(st) => IpcResponse::Update {
+                    status: Box::new(st),
+                },
+                Err(e) => IpcResponse::Error {
+                    message: format!("{e:#}"),
+                },
+            }
+        }
+        IpcRequest::UpdateGhLogin => match controller.updater().start_gh_login().await {
+            Ok(st) => IpcResponse::Update {
+                status: Box::new(st),
+            },
+            Err(e) => IpcResponse::Error {
+                message: format!("{e:#}"),
+            },
+        },
+        IpcRequest::UpdateGhLoginCancel => {
+            let st = controller.updater().cancel_gh_login().await;
+            IpcResponse::Update {
+                status: Box::new(st),
+            }
         }
         IpcRequest::Shutdown => {
             controller.request_shutdown();

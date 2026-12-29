@@ -1,4 +1,5 @@
 /target/
+/dist/
 *.key
 ipc.addr
 *.ipc.json

@@ -13,6 +13,7 @@
       <div class="brand-group">
         <div class="brand-mark" aria-hidden="true">X</div>
         <span class="brand-title">Xlink</span>
+        <button type="button" id="btn-open-update" class="version-badge" title="查看版本与检查更新">v0.1.2</button>
         <span id="mode-badge" class="status-pill pill-neutral">初始化中</span>
       </div>
 
@@ -373,6 +374,19 @@
                     <input id="set-auto-connect" type="checkbox" checked />
                     <span>后台自动连接已配置节点并保活NAT映射表</span>
                   </label>
+                  <label class="toggle-row">
+                    <input id="set-auto-update" type="checkbox" checked />
+                    <span>启动后自动后台检查GitHub Release版本更新</span>
+                  </label>
+                </div>
+
+                <div class="version-setting-bar">
+                  <div class="version-setting-meta">
+                    <span class="card-label">当前程序版本</span>
+                    <code id="set-current-version">v0.1.2</code>
+                    <span id="set-update-hint" class="tag hidden">发现新版本</span>
+                  </div>
+                  <button type="button" id="btn-settings-open-update" class="btn btn-secondary btn-sm">检查更新</button>
                 </div>
               </div>
             </section>
@@ -477,6 +491,104 @@
         </div>
       </section>
     </main>
+  </div>
+
+  <!--版本更新与历史版本切换弹窗-->
+  <div id="modal-update" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-update-title">
+    <div class="modal-card">
+      <div class="modal-header">
+        <div class="modal-title-group">
+          <h2 id="modal-update-title" class="section-title">版本更新</h2>
+          <button type="button" id="btn-update-open-repo" class="chip-btn mono-chip" title="在浏览器打开GitHub Releases页面">Xy718/xlink ↗</button>
+        </div>
+        <button type="button" id="btn-close-update-x" class="btn btn-ghost btn-xs" aria-label="关闭">关闭</button>
+      </div>
+
+      <div class="modal-body">
+        <!--版本对比摘要卡-->
+        <div class="update-summary-box">
+          <div class="update-summary-meta">
+            <div class="update-ver-line">
+              <span class="card-label">当前版本</span>
+              <code id="upd-cur-ver" class="ver-pill">v0.1.2</code>
+              <span id="upd-arrow" class="ver-arrow hidden">→</span>
+              <code id="upd-target-ver" class="ver-pill ver-pill-new hidden">v0.1.2</code>
+              <span id="upd-behind-tag" class="tag tag-ok hidden"></span>
+            </div>
+            <div id="upd-summary-sub" class="field-feedback">正在读取版本信息...</div>
+          </div>
+          <button type="button" id="btn-check-update" class="btn btn-secondary btn-sm">检查更新</button>
+        </div>
+
+        <!--目标版本选择(支持跨版本升级与历史版本回退)-->
+        <div id="upd-target-selector-row" class="update-selector-bar hidden">
+          <label for="select-update-version">目标版本</label>
+          <select id="select-update-version" class="mono-select"></select>
+        </div>
+
+        <!--下载/SHA256校验/原子替换/自动重启实时单调进度条-->
+        <div id="upd-progress-box" class="update-progress-card hidden">
+          <div class="update-progress-head">
+            <span id="upd-progress-msg">正在准备自动更新...</span>
+            <code id="upd-progress-pct">0%</code>
+          </div>
+          <div class="progress-track">
+            <div id="upd-progress-fill" class="progress-fill" style="width: 4%"></div>
+          </div>
+        </div>
+
+        <!--错误提示-->
+        <div id="upd-error-box" class="update-error-card hidden"></div>
+
+        <!--私有库凭证与GitHub CLI浏览器一键授权折叠栏-->
+        <details id="upd-auth-fold" class="fold-panel">
+          <summary>
+            <span>GitHub更新源凭证</span>
+            <span id="upd-auth-badge" class="tag">检测中</span>
+          </summary>
+          <div class="fold-body">
+            <div id="upd-gh-cli-row" class="gh-login-bar hidden">
+              <span class="field-feedback">检测到本机已安装GitHub CLI，可一键在浏览器完成授权</span>
+              <button type="button" id="btn-gh-web-login" class="btn btn-secondary btn-xs">浏览器授权登录</button>
+            </div>
+
+            <div id="upd-gh-device-box" class="gh-device-card hidden">
+              <div class="gh-device-row">
+                <span>浏览器设备授权码:</span>
+                <code id="upd-gh-user-code" class="device-code">----</code>
+              </div>
+              <div class="inline-actions">
+                <button type="button" id="btn-gh-copy-open" class="btn btn-primary btn-xs">复制授权码并打开GitHub</button>
+                <button type="button" id="btn-gh-cancel-login" class="btn btn-secondary btn-xs">取消</button>
+              </div>
+            </div>
+
+            <div class="field">
+              <label for="input-upd-gh-token">私有库只读访问令牌(Personal Access Token，未装gh时填写)</label>
+              <div class="input-action-row">
+                <input id="input-upd-gh-token" type="password" placeholder="ghp_... 或 github_pat_..." />
+                <button type="button" id="btn-save-upd-token" class="btn btn-secondary btn-sm">保存并检查</button>
+                <button type="button" id="btn-clear-upd-token" class="btn btn-ghost btn-sm hidden">清除</button>
+              </div>
+            </div>
+          </div>
+        </details>
+
+        <!--多版本增量Release Notes展示区-->
+        <div id="upd-notes-section" class="update-notes-wrap hidden">
+          <div class="update-notes-head">
+            <span id="upd-notes-title" class="card-label">版本更新说明</span>
+            <code id="upd-asset-label" class="field-feedback"></code>
+          </div>
+          <div id="upd-notes-list" class="update-notes-scroll"></div>
+        </div>
+      </div>
+
+      <div class="modal-footer">
+        <button type="button" id="btn-close-update-footer" class="btn btn-secondary">关闭</button>
+        <button type="button" id="btn-apply-update" class="btn btn-primary hidden">立即更新</button>
+      </div>
+    </div>
   </div>
 
   <div id="toast-container" class="toast-stack" aria-live="polite"></div>

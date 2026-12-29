@@ -26,6 +26,14 @@ allow_subnets = []
 # 本地混合透明网关: 同时兼容 SOCKS5 (TCP + UDP Associate)、HTTP CONNECT 以及 <别名>.xlink 域名路由
 listen = "127.0.0.1:1080"
 
+[update]
+# 自动更新源 GitHub 仓库 (支持私有库与公开库)
+repo = "Xy718/xlink"
+# 启动后 10s 及每 2 小时自动后台检查新版本
+auto_check = true
+# 未安装 gh CLI 的节点可填入只读 Personal Access Token (Contents: Read-only)
+# github_token = "github_pat_..."
+
 [peers.office-mac]
 id = "在此填入公司MacMini运行 xlink keygen 生成的52位公钥NodeId"
 # 可选直连坐标或 Ticket 加速首包建连

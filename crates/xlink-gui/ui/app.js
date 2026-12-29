@@ -13,6 +13,7 @@
 
   //全局前端状态快照
   const appState = {
+    version: "0.1.2",
     mode: "stopped",
     daemonPid: null,
     configPath: "",
@@ -45,16 +46,214 @@
         listen: "127.0.0.1:1080",
         default_peer: null,
       },
+      update: {
+        repo: "Xy718/xlink",
+        github_token: null,
+        auto_check: true,
+      },
       peers: {},
     },
     status: null,
+    updateInfo: null,
+    selectedUpdateVersion: "",
+    updateModalOpen: false,
+    prevGhLoginPhase: "idle",
+    authFoldAutoOpened: false,
     lastError: null,
     editingPeerAlias: null,
     mappingDirection: "forward",
     logFilter: "all",
     servicePlatform: "macos",
-    pollTimer: null,
+    stopStatusPoll: null,
+    stopFastUpdatePoll: null,
+    stopBgUpdatePoll: null,
   };
+
+  //单飞与乱序响应屏障协调器，防止弱网或高负载下并发轮询回跳覆盖新状态
+  function createPollCoordinator() {
+    let latestIssuedSeq = 0;
+    let latestSettledBarrier = 0;
+    let inFlightPromise = null;
+
+    return {
+      invalidateInFlight() {
+        latestIssuedSeq += 1;
+        latestSettledBarrier = latestIssuedSeq;
+        inFlightPromise = null;
+        return latestSettledBarrier;
+      },
+      run(fetcher, onFresh, onError, opts) {
+        const force = Boolean(opts && opts.force);
+        if (!force && inFlightPromise !== null) {
+          return inFlightPromise;
+        }
+        latestIssuedSeq += 1;
+        const reqSeq = latestIssuedSeq;
+        if (force) {
+          latestSettledBarrier = reqSeq;
+        }
+        let currentPromise = null;
+        currentPromise = (async () => {
+          try {
+            const data = await fetcher();
+            if (reqSeq >= latestSettledBarrier) {
+              latestSettledBarrier = reqSeq;
+              onFresh(data);
+            }
+            return data;
+          } catch (err) {
+            if (reqSeq >= latestSettledBarrier && onError) {
+              onError(err);
+            }
+            return undefined;
+          } finally {
+            if (inFlightPromise === currentPromise) {
+              inFlightPromise = null;
+            }
+          }
+        })();
+        inFlightPromise = currentPromise;
+        return currentPromise;
+      },
+    };
+  }
+
+  //链式setTimeout串行轮询器，每次请求结束后再等待固定间隔，彻底避免慢请求堆积
+  function startSerialPollLoop(tick, intervalMs, opts) {
+    let cancelled = false;
+    let timerId = null;
+    const safeDelay = Math.max(80, intervalMs);
+
+    const scheduleNext = (delay) => {
+      if (cancelled) return;
+      timerId = setTimeout(async () => {
+        timerId = null;
+        if (cancelled) return;
+        try {
+          await tick();
+        } catch (_) {}
+        scheduleNext(safeDelay);
+      }, delay);
+    };
+
+    scheduleNext(opts && opts.immediate ? 0 : safeDelay);
+
+    return () => {
+      cancelled = true;
+      if (timerId !== null) {
+        clearTimeout(timerId);
+        timerId = null;
+      }
+    };
+  }
+
+  function pipelinePhaseRank(phase) {
+    switch (phase) {
+      case "downloading":
+        return 1;
+      case "verifying":
+        return 2;
+      case "installing":
+        return 3;
+      case "restarting":
+        return 4;
+      case "done":
+        return 5;
+      default:
+        return 0;
+    }
+  }
+
+  function isActiveUpdatePipelinePhase(phase) {
+    const r = pipelinePhaseRank(phase);
+    return r >= 1 && r <= 4;
+  }
+
+  //在线更新状态单调合并，基于state_seq与pipeline_run_id杜绝下载进度条左右回跳
+  function mergeMonotonicUpdateStatus(prev, incoming) {
+    if (!prev || !incoming) {
+      return incoming || prev;
+    }
+    if (
+      typeof prev.state_seq === "number" &&
+      prev.state_seq > 0 &&
+      typeof incoming.state_seq === "number" &&
+      incoming.state_seq > 0 &&
+      incoming.state_seq < prev.state_seq
+    ) {
+      return prev;
+    }
+    if (
+      typeof prev.pipeline_run_id === "number" &&
+      prev.pipeline_run_id > 0 &&
+      typeof incoming.pipeline_run_id === "number" &&
+      incoming.pipeline_run_id > prev.pipeline_run_id
+    ) {
+      return incoming;
+    }
+
+    const prevRank = pipelinePhaseRank(prev.phase);
+    const nextRank = pipelinePhaseRank(incoming.phase);
+    const samePipelineRun =
+      prev.pipeline_run_id && incoming.pipeline_run_id
+        ? prev.pipeline_run_id === incoming.pipeline_run_id
+        : !prev.target_version ||
+          !incoming.target_version ||
+          prev.target_version === incoming.target_version;
+
+    if (prevRank >= 1 && prevRank <= 4 && samePipelineRun) {
+      if (incoming.phase === "error" || incoming.phase === "done") {
+        return incoming;
+      }
+      if (nextRank === 0) {
+        return {
+          ...incoming,
+          phase: prev.phase,
+          target_version: prev.target_version || incoming.target_version,
+          pipeline_run_id: prev.pipeline_run_id || incoming.pipeline_run_id,
+          state_seq: Math.max(prev.state_seq || 0, incoming.state_seq || 0),
+          progress_pct: prev.progress_pct,
+          downloaded_bytes: prev.downloaded_bytes,
+          total_bytes: prev.total_bytes || incoming.total_bytes,
+          message: prev.message,
+          error: prev.error,
+        };
+      }
+      if (nextRank < prevRank) {
+        return {
+          ...incoming,
+          phase: prev.phase,
+          state_seq: Math.max(prev.state_seq || 0, incoming.state_seq || 0),
+          progress_pct: prev.progress_pct,
+          downloaded_bytes: prev.downloaded_bytes,
+          total_bytes: prev.total_bytes || incoming.total_bytes,
+          message: prev.message,
+        };
+      }
+      if (nextRank === prevRank) {
+        const regressed =
+          incoming.progress_pct < prev.progress_pct ||
+          incoming.downloaded_bytes < prev.downloaded_bytes;
+        if (regressed) {
+          return {
+            ...incoming,
+            state_seq: Math.max(prev.state_seq || 0, incoming.state_seq || 0),
+            progress_pct: Math.max(prev.progress_pct, incoming.progress_pct),
+            downloaded_bytes: Math.max(prev.downloaded_bytes, incoming.downloaded_bytes),
+            total_bytes: Math.max(prev.total_bytes, incoming.total_bytes),
+            message:
+              incoming.downloaded_bytes >= prev.downloaded_bytes && incoming.message
+                ? incoming.message
+                : prev.message,
+          };
+        }
+      }
+    }
+    return incoming;
+  }
+
+  const statusPollCoord = createPollCoordinator();
+  const updatePollCoord = createPollCoordinator();
 
   const $ = (id) => document.getElementById(id);
 
@@ -169,6 +368,7 @@
 
   //将后端bootstrap完整快照同步至界面
   function applyBootstrapPayload(payload) {
+    appState.version = payload.version || payload.status?.version || appState.version;
     appState.mode = payload.mode;
     appState.daemonPid = payload.daemon_pid;
     appState.configPath = payload.config_path;
@@ -178,6 +378,12 @@
     appState.config = payload.config;
     appState.status = payload.status;
     appState.lastError = payload.last_error;
+
+    if (payload.update) {
+      applyIncomingUpdateStatus(payload.update);
+    } else {
+      renderVersionIndicators();
+    }
 
     renderTopbarAndBanner();
     renderOverview();
@@ -190,12 +396,14 @@
   //轻量轮询刷新实时链路指标与事件流，不覆盖用户正在编辑的表单
   function applyPollPayload(payload) {
     const modeChanged = appState.mode !== payload.mode;
+    appState.version = payload.version || payload.status?.version || appState.version;
     appState.mode = payload.mode;
     appState.daemonPid = payload.daemon_pid;
     appState.status = payload.status;
     appState.networkInventory = payload.network_inventory || appState.networkInventory;
     appState.lastError = payload.last_error;
 
+    renderVersionIndicators();
     renderTopbarAndBanner();
     renderOverview();
     renderEventLogTable();
@@ -549,6 +757,7 @@
     $("set-bind-port").value = cfg.node?.bind_port ?? 19820;
     $("set-bypass-vpn").checked = cfg.node?.bypass_vpn !== false;
     $("set-auto-connect").checked = cfg.node?.auto_connect !== false;
+    $("set-auto-update").checked = cfg.update?.auto_check !== false;
     $("set-enable-dht").checked = cfg.node?.enable_dht !== false;
     $("set-enable-pkarr").checked = cfg.node?.enable_pkarr_https !== false;
     $("set-socks5-listen").value = cfg.socks5?.listen || "";
@@ -591,6 +800,513 @@
     }
 
     setRelaySegmentUI(cfg.node?.relay_mode || "disabled");
+    renderVersionIndicators();
+  }
+
+  function normalizeVer(raw) {
+    return String(raw || "")
+      .trim()
+      .replace(/^v/i, "");
+  }
+
+  function parseSemver(raw) {
+    const m = normalizeVer(raw).match(/^(\d+)\.(\d+)\.(\d+)$/);
+    if (!m) return null;
+    return [Number(m[1]), Number(m[2]), Number(m[3])];
+  }
+
+  function compareSemver(a, b) {
+    if (!a || !b) return 0;
+    for (let i = 0; i < 3; i += 1) {
+      if (a[i] !== b[i]) return a[i] > b[i] ? 1 : -1;
+    }
+    return 0;
+  }
+
+  function formatBytes(bytes) {
+    const n = Number(bytes || 0);
+    if (!n || n <= 0) return "";
+    if (n < 1024) return `${n} B`;
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+    return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  }
+
+  //将Release Notes中的Markdown标题、列表、行内代码与加粗安全转为HTML，杜绝界面裸露**标记
+  function formatInlineMarkdown(escapedLine) {
+    return escapedLine
+      .replace(/`([^`]+)`/g, "<code>$1</code>")
+      .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+  }
+
+  function renderMarkdownNotes(rawMd) {
+    const text = String(rawMd || "").trim();
+    if (!text) {
+      return `<p style="color:var(--text-muted)">该版本未提供额外说明</p>`;
+    }
+    const lines = text.split(/\r?\n/);
+    const out = [];
+    let inList = false;
+    const closeList = () => {
+      if (inList) {
+        out.push("</ul>");
+        inList = false;
+      }
+    };
+
+    lines.forEach((rawLine) => {
+      const line = rawLine.trim();
+      if (!line || /^---+$/.test(line)) {
+        closeList();
+        return;
+      }
+      const headingMatch = line.match(/^#{1,4}\s+(.+)$/);
+      if (headingMatch) {
+        closeList();
+        out.push(`<h4>${formatInlineMarkdown(escapeHtml(headingMatch[1]))}</h4>`);
+        return;
+      }
+      const listMatch = line.match(/^[-*]\s+(.+)$/);
+      if (listMatch) {
+        if (!inList) {
+          out.push("<ul>");
+          inList = true;
+        }
+        out.push(`<li>${formatInlineMarkdown(escapeHtml(listMatch[1]))}</li>`);
+        return;
+      }
+      closeList();
+      out.push(`<p>${formatInlineMarkdown(escapeHtml(line))}</p>`);
+    });
+    closeList();
+    return out.join("");
+  }
+
+  //接收后端UpdateStatus并执行单调收敛、授权完成自动复检与高频轮询启停
+  function applyIncomingUpdateStatus(incoming) {
+    if (!incoming) return;
+    const prevLogin = appState.prevGhLoginPhase;
+    const merged = mergeMonotonicUpdateStatus(appState.updateInfo, incoming);
+    appState.updateInfo = merged;
+    appState.prevGhLoginPhase = merged.gh_login_phase || "idle";
+
+    if (merged.current_version) {
+      appState.version = normalizeVer(merged.current_version);
+    }
+
+    const releases = merged.releases || [];
+    if (isActiveUpdatePipelinePhase(merged.phase) && merged.target_version) {
+      appState.selectedUpdateVersion = normalizeVer(merged.target_version);
+    } else if (releases.length > 0) {
+      const stillExists = releases.some(
+        (r) => normalizeVer(r.version) === normalizeVer(appState.selectedUpdateVersion)
+      );
+      if (!stillExists) {
+        const defaultTarget =
+          merged.has_update && merged.latest_version
+            ? normalizeVer(merged.latest_version)
+            : normalizeVer(releases[0].version);
+        appState.selectedUpdateVersion = defaultTarget;
+      }
+    } else {
+      appState.selectedUpdateVersion = "";
+    }
+
+    if (
+      (prevLogin === "starting" || prevLogin === "waiting_browser") &&
+      merged.gh_login_phase === "succeeded"
+    ) {
+      showToast("GitHub浏览器授权已完成，正在同步新版本列表");
+      triggerUpdateCheck({});
+    }
+
+    renderVersionIndicators();
+    if (appState.updateModalOpen) {
+      renderUpdateModal();
+    }
+    syncFastUpdatePolling();
+  }
+
+  function shouldRunFastUpdatePoll() {
+    const u = appState.updateInfo;
+    if (appState.updateModalOpen) return true;
+    if (!u) return false;
+    if (isActiveUpdatePipelinePhase(u.phase) || u.phase === "checking") return true;
+    if (u.gh_login_phase === "starting" || u.gh_login_phase === "waiting_browser") return true;
+    return false;
+  }
+
+  function syncFastUpdatePolling() {
+    const wantFast = shouldRunFastUpdatePoll();
+    if (wantFast && !appState.stopFastUpdatePoll) {
+      appState.stopFastUpdatePoll = startSerialPollLoop(async () => {
+        await updatePollCoord.run(
+          () => invokeCmd("gui_update_status"),
+          (st) => applyIncomingUpdateStatus(st)
+        );
+      }, 400);
+    } else if (!wantFast && appState.stopFastUpdatePoll) {
+      appState.stopFastUpdatePoll();
+      appState.stopFastUpdatePoll = null;
+    }
+  }
+
+  function renderVersionIndicators() {
+    const ver = normalizeVer(appState.updateInfo?.current_version || appState.version || "0.1.2");
+    const hasUpd = Boolean(appState.updateInfo?.has_update);
+    const latest = normalizeVer(appState.updateInfo?.latest_version || "");
+
+    const topBtn = $("btn-open-update");
+    if (topBtn) {
+      topBtn.classList.toggle("has-update", hasUpd);
+      topBtn.textContent = hasUpd ? `v${ver} ↑` : `v${ver}`;
+      topBtn.title = hasUpd && latest ? `发现新版本v${latest}，点击打开更新面板` : "查看版本与检查更新";
+    }
+
+    const setVer = $("set-current-version");
+    if (setVer) {
+      setVer.textContent = `v${ver}`;
+    }
+
+    const setHint = $("set-update-hint");
+    if (setHint) {
+      if (hasUpd && latest) {
+        setHint.textContent = `可升级至v${latest}`;
+        setHint.className = "tag tag-ok";
+      } else {
+        setHint.className = "tag hidden";
+      }
+    }
+  }
+
+  function renderUpdateModal() {
+    const u = appState.updateInfo || {
+      current_version: appState.version || "0.1.2",
+      latest_version: "",
+      target_version: "",
+      has_update: false,
+      behind_count: 0,
+      releases: [],
+      repo: appState.config?.update?.repo || "Xy718/xlink",
+      auth_source: "none",
+      has_custom_token: false,
+      gh_installed: false,
+      gh_login_phase: "idle",
+      gh_user_code: "",
+      gh_verification_url: "",
+      gh_login_error: "",
+      phase: "idle",
+      progress_pct: 0,
+      downloaded_bytes: 0,
+      total_bytes: 0,
+      message: "",
+      last_checked_at: "",
+      error: "",
+    };
+
+    const curVer = normalizeVer(u.current_version || appState.version || "0.1.2");
+    const curSem = parseSemver(curVer);
+    const repo = u.repo || appState.config?.update?.repo || "Xy718/xlink";
+    $("btn-update-open-repo").textContent = `${repo} ↗`;
+
+    $("upd-cur-ver").textContent = `v${curVer}`;
+
+    const releases = u.releases || [];
+    const selRow = $("upd-target-selector-row");
+    const selEl = $("select-update-version");
+    const pipelineBusy = isActiveUpdatePipelinePhase(u.phase);
+    const checkingBusy = u.phase === "checking";
+
+    if (releases.length > 0) {
+      selRow.classList.remove("hidden");
+      selEl.innerHTML = releases
+        .map((r) => {
+          const v = normalizeVer(r.version);
+          let tagText = "";
+          if (r.is_latest && r.relation === "newer") {
+            tagText = " (最新可升级)";
+          } else if (r.relation === "newer") {
+            tagText = " (可升级)";
+          } else if (r.relation === "current") {
+            tagText = " (当前运行版本)";
+          } else {
+            tagText = " (历史版本)";
+          }
+          const datePart = r.published_at ? ` [${r.published_at}]` : "";
+          return `<option value="${escapeHtml(v)}">v${escapeHtml(v)}${escapeHtml(tagText)}${escapeHtml(datePart)}</option>`;
+        })
+        .join("");
+      if (
+        appState.selectedUpdateVersion &&
+        releases.some((r) => normalizeVer(r.version) === normalizeVer(appState.selectedUpdateVersion))
+      ) {
+        selEl.value = normalizeVer(appState.selectedUpdateVersion);
+      } else {
+        appState.selectedUpdateVersion = normalizeVer(releases[0].version);
+        selEl.value = appState.selectedUpdateVersion;
+      }
+      selEl.disabled = pipelineBusy || checkingBusy;
+    } else {
+      selRow.classList.add("hidden");
+      selEl.innerHTML = "";
+    }
+
+    const selectedEntry =
+      releases.find((r) => normalizeVer(r.version) === normalizeVer(appState.selectedUpdateVersion)) ||
+      null;
+
+    //顶部当前版本与目标版本对比胶囊
+    const arrowEl = $("upd-arrow");
+    const targetEl = $("upd-target-ver");
+    const behindTag = $("upd-behind-tag");
+
+    if (selectedEntry && selectedEntry.relation !== "current") {
+      arrowEl.classList.remove("hidden");
+      targetEl.classList.remove("hidden");
+      targetEl.textContent = `v${normalizeVer(selectedEntry.version)}`;
+      targetEl.className =
+        selectedEntry.relation === "newer"
+          ? "ver-pill ver-pill-new"
+          : "ver-pill ver-pill-old";
+    } else {
+      arrowEl.classList.add("hidden");
+      targetEl.classList.add("hidden");
+    }
+
+    if (u.has_update && u.behind_count > 0) {
+      behindTag.className = "tag tag-ok";
+      behindTag.textContent = `落后${u.behind_count}个正式版`;
+    } else if (selectedEntry && selectedEntry.relation === "older") {
+      behindTag.className = "tag tag-warn";
+      behindTag.textContent = "历史版本回退";
+    } else if (u.last_checked_at && !u.error) {
+      behindTag.className = "tag";
+      behindTag.textContent = "已是最新";
+    } else {
+      behindTag.className = "tag hidden";
+    }
+
+    //状态摘要副文案
+    const subEl = $("upd-summary-sub");
+    if (checkingBusy) {
+      subEl.className = "field-feedback";
+      subEl.textContent = u.message || "正在连接GitHub检查正式版发布记录...";
+    } else if (u.has_update && u.latest_version) {
+      const checkStamp = u.last_checked_at ? ` (检查于${u.last_checked_at})` : "";
+      subEl.className = "field-feedback is-ok";
+      subEl.textContent = `发现新版本v${normalizeVer(u.latest_version)}${checkStamp}`;
+    } else if (u.last_checked_at && !u.error) {
+      subEl.className = "field-feedback";
+      subEl.textContent = `当前已是最新正式版 (上次检查 ${u.last_checked_at})`;
+    } else if (u.error) {
+      subEl.className = "field-feedback is-err";
+      subEl.textContent = "检查或更新遇到问题，请查看下方提示";
+    } else {
+      subEl.className = "field-feedback";
+      subEl.textContent = "点击右侧检查更新获取GitHub Releases版本列表";
+    }
+
+    const checkBtn = $("btn-check-update");
+    checkBtn.disabled = checkingBusy || pipelineBusy;
+    checkBtn.textContent = checkingBusy ? "检查中..." : "检查更新";
+
+    //下载校验安装单调进度卡
+    const progBox = $("upd-progress-box");
+    if (pipelineBusy || u.phase === "done") {
+      progBox.classList.remove("hidden");
+      const pct = Math.max(3, Math.min(100, Number(u.progress_pct || 0)));
+      let detailMsg = u.message || "正在执行自动更新...";
+      if (u.phase === "downloading" && u.total_bytes > 0) {
+        detailMsg = `${detailMsg} (${formatBytes(u.downloaded_bytes)} / ${formatBytes(u.total_bytes)})`;
+      }
+      $("upd-progress-msg").textContent = detailMsg;
+      $("upd-progress-pct").textContent = `${pct}%`;
+      $("upd-progress-fill").style.width = `${pct}%`;
+    } else {
+      progBox.classList.add("hidden");
+    }
+
+    //错误卡片
+    const errBox = $("upd-error-box");
+    const combinedErr = u.error || u.gh_login_error || "";
+    if (combinedErr) {
+      errBox.textContent = combinedErr;
+      errBox.classList.remove("hidden");
+    } else {
+      errBox.textContent = "";
+      errBox.classList.add("hidden");
+    }
+
+    //GitHub更新源鉴权状态折叠面板
+    const authBadge = $("upd-auth-badge");
+    const authMap = {
+      gh_cli: ["GitHub CLI已授权", "tag tag-ok"],
+      custom_token: ["已配置访问令牌", "tag tag-ok"],
+      env_token: ["环境变量令牌", "tag tag-ok"],
+      public: ["公开匿名访问", "tag"],
+      none: ["未配置凭证", "tag tag-warn"],
+    };
+    const [authLabel, authCls] = authMap[u.auth_source] || ["未配置凭证", "tag tag-warn"];
+    authBadge.className = authCls;
+    authBadge.textContent = authLabel;
+
+    const authFold = $("upd-auth-fold");
+    if (
+      !appState.authFoldAutoOpened &&
+      combinedErr &&
+      (u.auth_source === "none" || u.auth_source === "public" || combinedErr.includes("401") || combinedErr.includes("404"))
+    ) {
+      authFold.open = true;
+      appState.authFoldAutoOpened = true;
+    }
+
+    const ghCliRow = $("upd-gh-cli-row");
+    const ghDeviceBox = $("upd-gh-device-box");
+    const ghWebBtn = $("btn-gh-web-login");
+    if (u.gh_login_phase === "waiting_browser" && u.gh_user_code) {
+      ghCliRow.classList.add("hidden");
+      ghDeviceBox.classList.remove("hidden");
+      $("upd-gh-user-code").textContent = u.gh_user_code;
+      authFold.open = true;
+    } else {
+      ghDeviceBox.classList.add("hidden");
+      if (u.gh_installed) {
+        ghCliRow.classList.remove("hidden");
+        ghWebBtn.disabled = u.gh_login_phase === "starting" || pipelineBusy;
+        ghWebBtn.textContent =
+          u.gh_login_phase === "starting"
+            ? "获取授权码中..."
+            : u.auth_source === "gh_cli"
+            ? "重新浏览器授权"
+            : "浏览器授权登录";
+      } else {
+        ghCliRow.classList.add("hidden");
+      }
+    }
+
+    $("btn-clear-upd-token").classList.toggle("hidden", !u.has_custom_token);
+    if (u.has_custom_token && !$("input-upd-gh-token").value) {
+      $("input-upd-gh-token").placeholder = "已保存访问令牌(输入新值可覆盖)";
+    } else if (!u.has_custom_token) {
+      $("input-upd-gh-token").placeholder = "ghp_... 或 github_pat_...";
+    }
+
+    //多版本累计增量Release Notes
+    const notesWrap = $("upd-notes-section");
+    const notesList = $("upd-notes-list");
+    if (selectedEntry) {
+      notesWrap.classList.remove("hidden");
+      const sizeStr = formatBytes(selectedEntry.asset_size);
+      $("upd-asset-label").textContent = selectedEntry.asset_name
+        ? `${selectedEntry.asset_name}${sizeStr ? ` (${sizeStr})` : ""}`
+        : "";
+
+      const selSem = parseSemver(selectedEntry.version);
+      let blocks = [selectedEntry];
+      if (selectedEntry.relation === "newer" && curSem && selSem) {
+        const delta = releases.filter((r) => {
+          const rs = parseSemver(r.version);
+          return rs && compareSemver(rs, curSem) > 0 && compareSemver(rs, selSem) <= 0;
+        });
+        if (delta.length > 0) {
+          blocks = delta;
+        }
+      }
+
+      $("upd-notes-title").textContent =
+        blocks.length > 1
+          ? `跨${blocks.length}个版本增量更新说明`
+          : `v${normalizeVer(selectedEntry.version)} 版本说明`;
+
+      notesList.innerHTML = blocks
+        .map((item) => {
+          const v = normalizeVer(item.version);
+          const badgeCls =
+            item.relation === "newer"
+              ? "tag tag-ok"
+              : item.relation === "older"
+              ? "tag tag-warn"
+              : "tag";
+          return `
+            <div class="release-note-block">
+              <div class="release-note-head">
+                <span class="${badgeCls}">v${escapeHtml(v)}</span>
+                <span class="field-feedback">${escapeHtml(item.published_at || "")}</span>
+              </div>
+              <div class="release-note-body">${renderMarkdownNotes(item.release_notes)}</div>
+            </div>
+          `;
+        })
+        .join("");
+    } else {
+      notesWrap.classList.add("hidden");
+      notesList.innerHTML = "";
+    }
+
+    //底部主执行按钮
+    const applyBtn = $("btn-apply-update");
+    if (pipelineBusy) {
+      applyBtn.className = "btn btn-primary";
+      applyBtn.disabled = true;
+      const phaseTextMap = {
+        downloading: "正在下载安装包...",
+        verifying: "正在校验SHA256...",
+        installing: "正在替换安装...",
+        restarting: "正在自动重启...",
+      };
+      applyBtn.textContent = phaseTextMap[u.phase] || "正在更新...";
+    } else if (selectedEntry && selectedEntry.relation === "newer") {
+      applyBtn.className = "btn btn-primary";
+      applyBtn.disabled = checkingBusy;
+      applyBtn.textContent = `立即更新至 v${normalizeVer(selectedEntry.version)}`;
+    } else if (selectedEntry && selectedEntry.relation === "older") {
+      applyBtn.className = "btn btn-secondary";
+      applyBtn.disabled = checkingBusy;
+      applyBtn.textContent = `切换至历史版本 v${normalizeVer(selectedEntry.version)}`;
+    } else {
+      applyBtn.className = "btn btn-primary hidden";
+    }
+  }
+
+  async function triggerUpdateCheck(inputObj = {}) {
+    updatePollCoord.invalidateInFlight();
+    try {
+      const st = await invokeCmd("gui_update_check", { input: inputObj });
+      applyIncomingUpdateStatus(st);
+      return st;
+    } catch (err) {
+      showToast(String(err));
+      return null;
+    }
+  }
+
+  async function openUpdateModal() {
+    appState.updateModalOpen = true;
+    $("modal-update").classList.remove("hidden");
+    renderUpdateModal();
+    syncFastUpdatePolling();
+
+    try {
+      const latestSnap = await invokeCmd("gui_update_status");
+      applyIncomingUpdateStatus(latestSnap);
+    } catch (_) {}
+
+    const u = appState.updateInfo;
+    const nowUnix = Math.floor(Date.now() / 1000);
+    const stale = !u || !u.last_checked_unix || nowUnix - u.last_checked_unix > 60;
+    if (
+      !u ||
+      (!isActiveUpdatePipelinePhase(u.phase) &&
+        u.phase !== "checking" &&
+        (stale || Boolean(u.error) || (u.releases || []).length === 0))
+    ) {
+      triggerUpdateCheck({});
+    }
+  }
+
+  function closeUpdateModal() {
+    appState.updateModalOpen = false;
+    $("modal-update").classList.add("hidden");
+    syncFastUpdatePolling();
   }
 
   function setRelaySegmentUI(mode) {
@@ -1281,6 +1997,13 @@
       nextCfg.security.allow_subnets = splitCsvOrLines($("set-allow-subnets").value);
       nextCfg.security.allow_peers = splitCsvOrLines($("set-allow-peers").value);
 
+      nextCfg.update = nextCfg.update || {
+        repo: "Xy718/xlink",
+        github_token: null,
+        auto_check: true,
+      };
+      nextCfg.update.auto_check = $("set-auto-update").checked;
+
       const btn = $("btn-save-settings");
       btn.disabled = true;
       try {
@@ -1314,10 +2037,123 @@
       copyText($("svc-output-code").textContent, "服务配置")
     );
 
-    //监听系统托盘发来的复制凭证与状态刷新事件
+    //版本更新弹窗与GitHub授权交互
+    $("btn-open-update").addEventListener("click", () => openUpdateModal());
+    $("btn-settings-open-update").addEventListener("click", () => openUpdateModal());
+    $("btn-close-update-x").addEventListener("click", () => closeUpdateModal());
+    $("btn-close-update-footer").addEventListener("click", () => closeUpdateModal());
+    $("modal-update").addEventListener("click", (e) => {
+      if (e.target === $("modal-update")) {
+        closeUpdateModal();
+      }
+    });
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && appState.updateModalOpen) {
+        closeUpdateModal();
+      }
+    });
+
+    $("btn-update-open-repo").addEventListener("click", async () => {
+      const repo =
+        appState.updateInfo?.repo || appState.config?.update?.repo || "Xy718/xlink";
+      try {
+        await invokeCmd("gui_open_external_url", {
+          url: `https://github.com/${repo}/releases`,
+        });
+      } catch (err) {
+        showToast(String(err));
+      }
+    });
+
+    $("select-update-version").addEventListener("change", (e) => {
+      appState.selectedUpdateVersion = normalizeVer(e.target.value);
+      renderUpdateModal();
+    });
+
+    $("btn-check-update").addEventListener("click", () => triggerUpdateCheck({}));
+
+    $("btn-apply-update").addEventListener("click", async () => {
+      const targetVer = normalizeVer(appState.selectedUpdateVersion);
+      const btn = $("btn-apply-update");
+      btn.disabled = true;
+      updatePollCoord.invalidateInFlight();
+      try {
+        const st = await invokeCmd("gui_update_apply", {
+          targetVersion: targetVer || null,
+        });
+        applyIncomingUpdateStatus(st);
+      } catch (err) {
+        showToast(String(err));
+        btn.disabled = false;
+      }
+    });
+
+    $("btn-gh-web-login").addEventListener("click", async () => {
+      updatePollCoord.invalidateInFlight();
+      try {
+        const st = await invokeCmd("gui_update_gh_login");
+        applyIncomingUpdateStatus(st);
+      } catch (err) {
+        showToast(String(err));
+      }
+    });
+
+    $("btn-gh-copy-open").addEventListener("click", async () => {
+      const code = appState.updateInfo?.gh_user_code || "";
+      const verifyUrl =
+        appState.updateInfo?.gh_verification_url || "https://github.com/login/device";
+      if (code) {
+        await copyText(code, "设备授权码");
+      }
+      try {
+        await invokeCmd("gui_open_external_url", { url: verifyUrl });
+      } catch (err) {
+        showToast(String(err));
+      }
+    });
+
+    $("btn-gh-cancel-login").addEventListener("click", async () => {
+      updatePollCoord.invalidateInFlight();
+      try {
+        const st = await invokeCmd("gui_update_gh_login_cancel");
+        applyIncomingUpdateStatus(st);
+      } catch (err) {
+        showToast(String(err));
+      }
+    });
+
+    $("btn-save-upd-token").addEventListener("click", async () => {
+      const tok = $("input-upd-gh-token").value.trim();
+      if (!tok) {
+        showToast("请输入GitHub个人访问令牌");
+        return;
+      }
+      const btn = $("btn-save-upd-token");
+      btn.disabled = true;
+      try {
+        const st = await triggerUpdateCheck({ github_token: tok });
+        if (st && !st.error) {
+          $("input-upd-gh-token").value = "";
+          showToast("访问令牌已保存并完成更新检查");
+        }
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    $("btn-clear-upd-token").addEventListener("click", async () => {
+      $("input-upd-gh-token").value = "";
+      await triggerUpdateCheck({ clear_token: true });
+      showToast("已清除自定义访问令牌");
+    });
+
+    //监听系统托盘发来的复制凭证、版本更新与状态刷新事件
     if (tauriEvent && typeof tauriEvent.listen === "function") {
       tauriEvent.listen("tray://copy-ticket", () => {
         copyText(appState.status?.ticket, "本机连接凭证");
+      });
+      tauriEvent.listen("tray://open-update", () => {
+        openUpdateModal();
       });
       tauriEvent.listen("tray://refresh", async () => {
         try {
@@ -1337,13 +2173,21 @@
       showToast(String(err));
     }
 
-    appState.pollTimer = setInterval(async () => {
+    appState.stopStatusPoll = startSerialPollLoop(async () => {
       if (document.hidden) return;
-      try {
-        const poll = await invokeCmd("gui_poll_status");
-        applyPollPayload(poll);
-      } catch (_) {}
+      await statusPollCoord.run(
+        () => invokeCmd("gui_poll_status"),
+        (poll) => applyPollPayload(poll)
+      );
     }, 1800);
+
+    appState.stopBgUpdatePoll = startSerialPollLoop(async () => {
+      if (document.hidden || appState.stopFastUpdatePoll) return;
+      await updatePollCoord.run(
+        () => invokeCmd("gui_update_status"),
+        (st) => applyIncomingUpdateStatus(st)
+      );
+    }, 20000);
   }
 
   window.addEventListener("DOMContentLoaded", boot);

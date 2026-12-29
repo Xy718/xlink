@@ -103,6 +103,8 @@ impl DiagEventLog {
 /// Live status report serialized over local IPC for `xlink status` and Desktop GUI.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeStatusReport {
+    #[serde(default = "default_report_version")]
+    pub version: String,
     pub node_name: String,
     pub node_id: String,
     pub ticket: String,
@@ -114,6 +116,10 @@ pub struct NodeStatusReport {
     pub peers: Vec<PeerLinkTelemetry>,
     #[serde(default)]
     pub recent_events: Vec<DiagEvent>,
+}
+
+fn default_report_version() -> String {
+    env!("CARGO_PKG_VERSION").to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1526,6 +1532,7 @@ impl PeerPool {
         }
 
         NodeStatusReport {
+            version: env!("CARGO_PKG_VERSION").to_string(),
             node_name: self.node_name.clone(),
             node_id: self.endpoint.id().to_string(),
             ticket: self.ticket.encode().unwrap_or_default(),

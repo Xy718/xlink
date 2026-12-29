@@ -17,6 +17,9 @@ pub const XLINK_ALPN: &[u8] = b"xlink/v1";
 /// Virtual domain suffix intercepted by the local SOCKS5/HTTP gateway.
 pub const VIRTUAL_DOMAIN_SUFFIX: &str = ".xlink";
 
+/// Default GitHub repository used by the built-in self-updater.
+pub const DEFAULT_UPDATE_REPO: &str = "Xy718/xlink";
+
 /// Default UDP port for xlink peer endpoints.
 pub const DEFAULT_BIND_PORT: u16 = 19820;
 
@@ -207,6 +210,8 @@ pub struct XlinkConfig {
     pub node: NodeSection,
     #[serde(default)]
     pub security: SecuritySection,
+    #[serde(default)]
+    pub update: UpdateSection,
     pub socks5: Option<Socks5Section>,
     #[serde(default)]
     pub peers: BTreeMap<String, PeerConfig>,
@@ -253,6 +258,14 @@ impl XlinkConfig {
         let mut copy = self.clone();
         if copy.security.token.as_ref().is_some_and(|t| !t.is_empty()) {
             copy.security.token = Some("***redacted***".to_string());
+        }
+        if copy
+            .update
+            .github_token
+            .as_ref()
+            .is_some_and(|t| !t.is_empty())
+        {
+            copy.update.github_token = Some("***redacted***".to_string());
         }
         copy
     }
@@ -331,6 +344,29 @@ impl Default for SecuritySection {
             allow_remote_bind: true,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateSection {
+    #[serde(default = "default_update_repo")]
+    pub repo: String,
+    pub github_token: Option<String>,
+    #[serde(default = "default_true")]
+    pub auto_check: bool,
+}
+
+impl Default for UpdateSection {
+    fn default() -> Self {
+        Self {
+            repo: default_update_repo(),
+            github_token: None,
+            auto_check: true,
+        }
+    }
+}
+
+fn default_update_repo() -> String {
+    DEFAULT_UPDATE_REPO.to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
