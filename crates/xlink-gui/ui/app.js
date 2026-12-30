@@ -13,7 +13,7 @@
 
   //全局前端状态快照
   const appState = {
-    version: "0.1.3",
+    version: "0.1.4",
     mode: "stopped",
     daemonPid: null,
     configPath: "",
@@ -1042,7 +1042,7 @@
   }
 
   function renderVersionIndicators() {
-    const ver = normalizeVer(appState.updateInfo?.current_version || appState.version || "0.1.2");
+    const ver = normalizeVer(appState.updateInfo?.current_version || appState.version || "0.1.4");
     const hasUpd = Boolean(appState.updateInfo?.has_update);
     const latest = normalizeVer(appState.updateInfo?.latest_version || "");
 
@@ -1071,7 +1071,7 @@
 
   function renderUpdateModal() {
     const u = appState.updateInfo || {
-      current_version: appState.version || "0.1.2",
+      current_version: appState.version || "0.1.4",
       latest_version: "",
       target_version: "",
       has_update: false,

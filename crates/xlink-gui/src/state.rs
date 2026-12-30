@@ -231,7 +231,7 @@ impl GuiAppState {
 
     pub async fn start_embedded(&self) -> Result<GuiBootstrapPayload, String> {
         let mut guard = self.engine.lock().await;
-        if let Some(attached) = try_attach_external_daemon().await {
+        if let Some(attached) = try_attach_or_wake_privileged_daemon().await {
             *guard = attached;
             return build_bootstrap_payload(&mut guard, &self.standalone_updater).await;
         }
@@ -728,10 +728,11 @@ impl GuiAppState {
 
         install_and_start_privileged_service(&cli_bin, &config_path)?;
 
-        //等待特权守护进程完成初始化并写出ipc.addr后自动接管
+        //等待特权守护进程完成初始化并写出ipc.addr后自动接管(Windows留足20s供用户点击UAC确认框)
         let mut guard = self.engine.lock().await;
-        for _ in 0..25 {
-            tokio::time::sleep(std::time::Duration::from_millis(240)).await;
+        let max_polls = if cfg!(windows) { 80 } else { 25 };
+        for _ in 0..max_polls {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
             if let Some(attached) = try_attach_external_daemon().await {
                 *guard = attached;
                 return build_bootstrap_payload(&mut guard, &self.standalone_updater).await;
@@ -819,13 +820,22 @@ fn install_and_start_privileged_service(
         use windows_sys::Win32::UI::{
             Shell::ShellExecuteW, WindowsAndMessaging::SW_HIDE,
         };
+        let _ = cli_bin;
+        let gui_exe = std::env::current_exe()
+            .map_err(|e| format!("定位当前程序路径失败: {e}"))?;
+        let user_id = resolve_windows_task_user_id();
+        let xml_text = build_windows_elevated_task_xml(&user_id, &gui_exe, config_path);
+        let tmp_xml = std::env::temp_dir().join("xlink-elevated-daemon.xml");
+        fs::write(&tmp_xml, encode_utf16le_with_bom(&xml_text))
+            .map_err(|e| format!("写入计划任务XML失败: {e}"))?;
+
         let to_wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
         let verb = to_wide("runas");
         let file = to_wide("cmd.exe");
         let cmd_arg = format!(
-            "/C schtasks /Create /F /RL HIGHEST /SC ONLOGON /TN \"XlinkDaemon\" /TR \"\\\"{}\\\" up --config \\\"{}\\\"\" && schtasks /Run /TN \"XlinkDaemon\"",
-            cli_bin.display(),
-            config_path.display()
+            "/C schtasks.exe /Create /TN \"XlinkDaemon\" /XML \"{}\" /F && schtasks.exe /Run /TN \"XlinkDaemon\" & del /F /Q \"{}\" >nul 2>&1",
+            tmp_xml.display(),
+            tmp_xml.display()
         );
         let params = to_wide(&cmd_arg);
         let ret = unsafe {
@@ -839,10 +849,139 @@ fn install_and_start_privileged_service(
             )
         };
         if (ret as isize) <= 32 {
-            return Err("未完成Windows管理员(UAC)授权".to_string());
+            let _ = fs::remove_file(&tmp_xml);
+            return Err("已取消Windows管理员(UAC)授权".to_string());
         }
         Ok(())
     }
+}
+
+#[cfg(windows)]
+fn resolve_windows_task_user_id() -> String {
+    let uname = std::env::var("USERNAME").unwrap_or_else(|_| "Administrators".to_string());
+    if let Ok(dom) = std::env::var("USERDOMAIN")
+        && !dom.trim().is_empty()
+    {
+        return format!("{}\\{}", dom.trim(), uname.trim());
+    }
+    uname
+}
+
+#[cfg(windows)]
+fn encode_utf16le_with_bom(s: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(2 + s.len() * 2);
+    out.extend_from_slice(&[0xff, 0xfe]);
+    for u in s.encode_utf16() {
+        out.extend_from_slice(&u.to_le_bytes());
+    }
+    out
+}
+
+#[cfg(windows)]
+fn xml_escape_win(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+///生成Windows单次授权免UAC静默后台计划任务XML：
+///1.开机登录自动以HighestAvailable权限静默拉起xlink-gui.exe --daemon(SUBSYSTEM:WINDOWS零黑框)
+///2.支持日常双击普通权限xlink-gui.exe时通过schtasks /Run零UAC静默唤醒后台特权服务
+///3.关闭电池限制与72小时超时强杀限制(PT0S)
+#[cfg(windows)]
+fn build_windows_elevated_task_xml(
+    user_id: &str,
+    gui_exe: &std::path::Path,
+    config_path: &std::path::Path,
+) -> String {
+    let exe_str = gui_exe.display().to_string();
+    let args_str = format!("--daemon --config \"{}\"", config_path.display());
+    let work_dir = gui_exe
+        .parent()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    let work_dir_tag = if work_dir.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n      <WorkingDirectory>{}</WorkingDirectory>",
+            xml_escape_win(&work_dir)
+        )
+    };
+
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>Xlink Elevated IPv6 Overlay Daemon</Description>
+    <URI>\XlinkDaemon</URI>
+  </RegistrationInfo>
+  <Principals>
+    <Principal id="Author">
+      <UserId>{user}</UserId>
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>HighestAvailable</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <IdleSettings>
+      <StopOnIdleEnd>false</StopOnIdleEnd>
+      <RestartOnIdle>false</RestartOnIdle>
+    </IdleSettings>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>false</Hidden>
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>
+    <WakeToRun>false</WakeToRun>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>7</Priority>
+  </Settings>
+  <Triggers>
+    <LogonTrigger>
+      <Enabled>true</Enabled>
+      <UserId>{user}</UserId>
+    </LogonTrigger>
+  </Triggers>
+  <Actions Context="Author">
+    <Exec>
+      <Command>{cmd}</Command>
+      <Arguments>{args}</Arguments>{wdir}
+    </Exec>
+  </Actions>
+</Task>"#,
+        user = xml_escape_win(user_id.trim()),
+        cmd = xml_escape_win(&exe_str),
+        args = xml_escape_win(&args_str),
+        wdir = work_dir_tag,
+    )
+}
+
+#[cfg(windows)]
+fn is_windows_elevated_task_registered() -> bool {
+    use std::os::windows::process::CommandExt;
+    std::process::Command::new("schtasks.exe")
+        .args(["/Query", "/TN", "XlinkDaemon"])
+        .creation_flags(0x0800_0000)
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+#[cfg(windows)]
+fn start_windows_elevated_task_silent() -> bool {
+    use std::os::windows::process::CommandExt;
+    std::process::Command::new("schtasks.exe")
+        .args(["/Run", "/TN", "XlinkDaemon"])
+        .creation_flags(0x0800_0000)
+        .output()
+        .is_ok_and(|o| o.status.success())
 }
 
 fn validate_full_config(cfg: &XlinkConfig) -> Result<(), String> {
@@ -866,7 +1005,7 @@ fn validate_full_config(cfg: &XlinkConfig) -> Result<(), String> {
 }
 
 async fn initialize_dual_mode_engine() -> EngineMode {
-    if let Some(attached) = try_attach_external_daemon().await {
+    if let Some(attached) = try_attach_or_wake_privileged_daemon().await {
         return attached;
     }
 
@@ -888,6 +1027,25 @@ async fn initialize_dual_mode_engine() -> EngineMode {
     };
 
     boot_embedded_mode(config_path, cfg).await
+}
+
+async fn try_attach_or_wake_privileged_daemon() -> Option<EngineMode> {
+    if let Some(attached) = try_attach_external_daemon().await {
+        return Some(attached);
+    }
+    //Windows已注册过一次XlinkDaemon计划任务时，普通双击打开GUI直接通过schtasks /Run零UAC静默唤醒特权守护服务并接管
+    #[cfg(windows)]
+    {
+        if is_windows_elevated_task_registered() && start_windows_elevated_task_silent() {
+            for _ in 0..16 {
+                tokio::time::sleep(std::time::Duration::from_millis(220)).await;
+                if let Some(attached) = try_attach_external_daemon().await {
+                    return Some(attached);
+                }
+            }
+        }
+    }
+    None
 }
 
 async fn try_attach_external_daemon() -> Option<EngineMode> {

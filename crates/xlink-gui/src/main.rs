@@ -2,13 +2,18 @@
 
 mod state;
 
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 
 use tauri::{
     Emitter, Manager, WindowEvent,
     image::Image,
     menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+};
+use xlink_core::{
+    XlinkRuntime,
+    config::{XlinkConfig, default_config_file, default_ipc_addr_file},
+    ipc::{DaemonController, start_ipc_server},
 };
 
 use crate::state::{
@@ -30,6 +35,15 @@ fn main() {
         )
         .with_target(false)
         .init();
+
+    //无窗口后台守护模式(供Windows最高权限计划任务XlinkDaemon直接调用，彻底消除SUBSYSTEM:CONSOLE黑框闪烁)
+    if let Some(cfg_path) = parse_headless_daemon_arg() {
+        if let Err(err) = run_headless_daemon(cfg_path) {
+            tracing::error!("Headless daemon exited with error: {err:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
 
     let shared_state = Arc::new(GuiAppState::new());
     let close_state = shared_state.clone();
@@ -198,4 +212,48 @@ fn build_fallback_tray_icon() -> Image<'static> {
         }
     }
     Image::new_owned(rgba, 32, 32)
+}
+
+fn parse_headless_daemon_arg() -> Option<PathBuf> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if !args.iter().any(|a| a == "--daemon") {
+        return None;
+    }
+    let mut i = 0usize;
+    while i < args.len() {
+        if (args[i] == "--config" || args[i] == "-c") && i + 1 < args.len() {
+            return Some(PathBuf::from(&args[i + 1]));
+        }
+        i += 1;
+    }
+    Some(default_config_file())
+}
+
+fn run_headless_daemon(config_path: PathBuf) -> anyhow::Result<()> {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(async move {
+        let cfg = XlinkConfig::load_or_default(&config_path)?;
+        let ipc_path = config_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|dir| dir.join("ipc.addr"))
+            .unwrap_or_else(default_ipc_addr_file);
+        let runtime = Arc::new(XlinkRuntime::start(cfg.clone()).await?);
+        let (controller, mut shutdown_rx) =
+            DaemonController::new(runtime, Some(config_path.clone()));
+        let (_ipc_addr, ipc_task) =
+            start_ipc_server(controller.clone(), cfg.node.ipc_listen, ipc_path.clone()).await?;
+
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = shutdown_rx.changed() => {}
+        }
+
+        ipc_task.abort();
+        let _ = std::fs::remove_file(&ipc_path);
+        controller.shutdown_all().await;
+        Ok(())
+    })
 }

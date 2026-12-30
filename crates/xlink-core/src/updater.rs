@@ -2288,8 +2288,15 @@ fn spawn_windows_restart_sequence(
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "xlink-gui.exe".to_string());
-    let target_exe = install_dir.join(exe_name);
+    let target_exe = install_dir.join(&exe_name);
+    let gui_exe = install_dir.join("xlink-gui.exe");
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let is_daemon_proc = args.iter().any(|a| a == "--daemon") || exe_name.eq_ignore_ascii_case("xlink.exe");
+    let has_elevated_task = std::process::Command::new("schtasks.exe")
+        .args(["/Query", "/TN", "XlinkDaemon"])
+        .creation_flags(0x0800_0000)
+        .output()
+        .is_ok_and(|o| o.status.success());
 
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(350));
@@ -2301,11 +2308,29 @@ fn spawn_windows_restart_sequence(
             .map(|a| format!("\"{}\"", a.replace('"', "\\\"")))
             .collect::<Vec<_>>()
             .join(" ");
-        let cmd_line = format!(
-            "ping 127.0.0.1 -n 2 > nul & start \"\" \"{}\" {}",
-            target_exe.display(),
-            quoted_args
-        );
+
+        let cmd_line = if has_elevated_task {
+            //若已注册单次UAC计划任务XlinkDaemon，更新后直接通过计划任务零UAC重拉起特权后台，并重开前端面板
+            if is_daemon_proc {
+                format!(
+                    "ping 127.0.0.1 -n 2 > nul & schtasks.exe /Run /TN \"XlinkDaemon\" > nul 2>&1 & taskkill /F /IM xlink-gui.exe /FI \"WINDOWTITLE eq Xlink*\" > nul 2>&1 & start \"\" \"{}\"",
+                    gui_exe.display()
+                )
+            } else {
+                format!(
+                    "ping 127.0.0.1 -n 2 > nul & schtasks.exe /End /TN \"XlinkDaemon\" > nul 2>&1 & schtasks.exe /Run /TN \"XlinkDaemon\" > nul 2>&1 & start \"\" \"{}\" {}",
+                    target_exe.display(),
+                    quoted_args
+                )
+            }
+        } else {
+            format!(
+                "ping 127.0.0.1 -n 2 > nul & start \"\" \"{}\" {}",
+                target_exe.display(),
+                quoted_args
+            )
+        };
+
         let _ = std::process::Command::new("cmd.exe")
             .args(["/C", &cmd_line])
             .creation_flags(0x0800_0000)
