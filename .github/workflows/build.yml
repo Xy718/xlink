@@ -14,6 +14,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -173,20 +177,26 @@ jobs:
 
           $uninstReg = Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*" -ErrorAction SilentlyContinue |
             Where-Object { $_.DisplayName -eq "Xlink" } | Select-Object -First 1
-          $instDir = if ($uninstReg -and $uninstReg.InstallLocation) { $uninstReg.InstallLocation.TrimEnd('\') } else { "$env:LOCALAPPDATA\Xlink" }
+          $instDir = if ($uninstReg -and $uninstReg.InstallLocation) { $uninstReg.InstallLocation.Trim().Trim('"').TrimEnd('\') } else { "$env:LOCALAPPDATA\Xlink" }
           Write-Host "Verified NSIS InstallLocation: $instDir"
 
           foreach ($reqFile in @("xlink-gui.exe", "xlink.exe", "wintun.dll", "xlink.example.toml", "uninstall.exe")) {
             $full = Join-Path $instDir $reqFile
-            if (-not (Test-Path $full)) { throw "Installed directory missing expected file: $full" }
+            if (-not (Test-Path -LiteralPath $full)) { throw "Installed directory missing expected file: $full" }
           }
-          $cliVer = & (Join-Path $instDir "xlink.exe") --version
+          $cliVer = (& (Join-Path $instDir "xlink.exe") --version) -join " "
           Write-Host "Installed xlink.exe --version => $cliVer"
           if ($cliVer -notmatch "0\.1\.10") { throw "Unexpected xlink.exe version output: $cliVer" }
 
           $unProc = Start-Process -FilePath (Join-Path $instDir "uninstall.exe") -ArgumentList "/S" -Wait -PassThru
           if ($unProc.ExitCode -ne 0) { throw "NSIS silent uninstall failed with exit code $($unProc.ExitCode)" }
-          Start-Sleep -Seconds 2
+          for ($i = 0; $i -lt 20; $i++) {
+            if (-not (Test-Path -LiteralPath (Join-Path $instDir "xlink-gui.exe"))) { break }
+            Start-Sleep -Milliseconds 500
+          }
+          if (Test-Path -LiteralPath (Join-Path $instDir "xlink-gui.exe")) {
+            throw "NSIS silent uninstall did not remove xlink-gui.exe from $instDir"
+          }
 
           Copy-Item "target/${{ matrix.target }}/release/xlink-gui.exe" "dist/portable/xlink-gui.exe" -Force
           Copy-Item "crates/xlink-gui/win-resources/xlink.exe" "dist/portable/xlink.exe" -Force
