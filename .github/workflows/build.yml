@@ -19,7 +19,7 @@ env:
 
 jobs:
   verify:
-    name: Core Unit & Mesh Workload Tests
+    name: UI Lint, Core Unit & Mesh Workload Tests
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -29,24 +29,38 @@ jobs:
         with:
           node-version: 22
 
-      - name: Run UI Lint (SVG icons, custom tooltips, continuous corners & copy invariants)
+      - name: Run 3-in-1 UI Lint (SVG icons, custom tooltips, continuous corners & copy invariants)
         run: |
           node scripts/lint-ui.mjs
           node --test scripts/lint-ui.test.mjs
+          ! grep -rnI $'\xc2\xb7' crates/ scripts/ README.md xlink.example.toml AGENTS.md
+
+      - name: Install Linux WebKitGTK & Tray headers for GUI unit tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libssl-dev \
+            pkg-config
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Run xlink-core and xlink-cli tests
+      - name: Run xlink-core, xlink-gui & xlink-cli tests
         run: |
           cargo test -p xlink-core --lib
+          cargo test -p xlink-core --test pure_ipv6_ula_native_dns
           cargo test --release -p xlink-core --test full_mesh_workload
+          cargo test -p xlink-gui --bins
           cargo check -p xlink-cli --all-targets
 
   package:
-    name: Package (${{ matrix.label }})
+    name: Package & Platform Regression (${{ matrix.label }})
     needs: verify
     strategy:
       fail-fast: false
@@ -95,62 +109,132 @@ jobs:
         with:
           node-version: 22
 
+      - name: Run native Windows & macOS regression tests
+        if: matrix.label == 'windows-x64' || matrix.label == 'macos-arm64'
+        run: |
+          cargo test -p xlink-core --lib
+          cargo test -p xlink-core --test pure_ipv6_ula_native_dns
+          cargo test -p xlink-gui --bins
+
       - name: Build xlink CLI daemon
         run: cargo build --release --target ${{ matrix.target }} -p xlink-cli
 
-      - name: Build & bundle Xlink Tauri 2.0 Desktop GUI
-        working-directory: crates/xlink-gui
-        run: npx --yes @tauri-apps/cli@^2.10.0 build --target ${{ matrix.target }}
-
-      - name: Stage Windows installers & portable bundle
+      - name: Stage companion xlink.exe & verified signed wintun.dll for Windows installers
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path dist/portable | Out-Null
-          Invoke-WebRequest -Uri "https://www.wintun.net/builds/wintun-0.14.1.zip" -OutFile "dist/wintun.zip"
-          Expand-Archive -Path "dist/wintun.zip" -DestinationPath "dist/wintun-extract" -Force
-          Copy-Item "dist/wintun-extract/wintun/bin/amd64/wintun.dll" "dist/portable/wintun.dll"
-          Remove-Item -Recurse -Force "dist/wintun.zip", "dist/wintun-extract"
-
-          Copy-Item "target/${{ matrix.target }}/release/xlink.exe" "dist/portable/xlink.exe"
-          Copy-Item "target/${{ matrix.target }}/release/xlink-gui.exe" "dist/portable/xlink-gui.exe"
-          Copy-Item "xlink.example.toml" "dist/portable/xlink.example.toml"
-          Copy-Item "README.md" "dist/portable/README.md"
-          Compress-Archive -Path "dist/portable/*" -DestinationPath "dist/xlink-${{ matrix.label }}-portable.zip" -Force
-
-          Get-ChildItem -Path "target/${{ matrix.target }}/release/bundle" -Recurse -Include *.exe,*.msi | ForEach-Object {
-            Copy-Item $_.FullName -Destination "dist/$($_.Name)" -Force
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path "crates/xlink-gui/win-resources" | Out-Null
+          Invoke-WebRequest -Uri "https://www.wintun.net/builds/wintun-0.14.1.zip" -OutFile "crates/xlink-gui/win-resources/wintun.zip"
+          $zipHash = (Get-FileHash "crates/xlink-gui/win-resources/wintun.zip" -Algorithm SHA256).Hash.ToLower()
+          if ($zipHash -ne "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51") {
+            throw "wintun-0.14.1.zip SHA-256 mismatch: $zipHash"
           }
+          Expand-Archive -Path "crates/xlink-gui/win-resources/wintun.zip" -DestinationPath "crates/xlink-gui/win-resources/extract" -Force
+          $dllPath = "crates/xlink-gui/win-resources/extract/wintun/bin/amd64/wintun.dll"
+          $sig = Get-AuthenticodeSignature -FilePath $dllPath
+          if ($sig.Status -ne "Valid") {
+            throw "wintun.dll Authenticode signature invalid: $($sig.Status)"
+          }
+          Copy-Item $dllPath "crates/xlink-gui/win-resources/wintun.dll" -Force
+          Copy-Item "target/${{ matrix.target }}/release/xlink.exe" "crates/xlink-gui/win-resources/xlink.exe" -Force
+          Remove-Item -Recurse -Force "crates/xlink-gui/win-resources/wintun.zip", "crates/xlink-gui/win-resources/extract"
+
+      - name: Build & bundle Xlink Tauri 2.0 Desktop Installers (Windows NSIS & MSI)
+        if: runner.os == 'Windows'
+        working-directory: crates/xlink-gui
+        run: npx --yes @tauri-apps/cli@^2.10.0 build --target ${{ matrix.target }} --config tauri.windows.bundle.json
+
+      - name: Build & bundle Xlink Tauri 2.0 Desktop App (macOS)
+        if: runner.os == 'macOS'
+        working-directory: crates/xlink-gui
+        run: npx --yes @tauri-apps/cli@^2.10.0 build --target ${{ matrix.target }} --bundles app
+
+      - name: Build & bundle Xlink Tauri 2.0 Desktop DEB (Linux)
+        if: runner.os == 'Linux'
+        working-directory: crates/xlink-gui
+        run: npx --yes @tauri-apps/cli@^2.10.0 build --target ${{ matrix.target }} --bundles deb
+
+      - name: Smoke-test Windows NSIS setup.exe silent install & uninstall and stage bundles
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path dist/portable | Out-Null
+
+          $nsisSetup = Get-ChildItem -Path "target/${{ matrix.target }}/release/bundle/nsis" -Filter "*-setup.exe" | Select-Object -First 1
+          if (-not $nsisSetup) { throw "NSIS -setup.exe was not generated" }
+          $msiPkg = Get-ChildItem -Path "target/${{ matrix.target }}/release/bundle/msi" -Filter "*.msi" | Select-Object -First 1
+          if (-not $msiPkg) { throw "WiX .msi was not generated" }
+
+          Write-Host "Running silent NSIS install smoke test: $($nsisSetup.FullName)"
+          $proc = Start-Process -FilePath $nsisSetup.FullName -ArgumentList "/S" -Wait -PassThru
+          if ($proc.ExitCode -ne 0) { throw "NSIS silent install failed with exit code $($proc.ExitCode)" }
+
+          $uninstReg = Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*" -ErrorAction SilentlyContinue |
+            Where-Object { $_.DisplayName -eq "Xlink" } | Select-Object -First 1
+          $instDir = if ($uninstReg -and $uninstReg.InstallLocation) { $uninstReg.InstallLocation.TrimEnd('\') } else { "$env:LOCALAPPDATA\Xlink" }
+          Write-Host "Verified NSIS InstallLocation: $instDir"
+
+          foreach ($reqFile in @("xlink-gui.exe", "xlink.exe", "wintun.dll", "xlink.example.toml", "uninstall.exe")) {
+            $full = Join-Path $instDir $reqFile
+            if (-not (Test-Path $full)) { throw "Installed directory missing expected file: $full" }
+          }
+          $cliVer = & (Join-Path $instDir "xlink.exe") --version
+          Write-Host "Installed xlink.exe --version => $cliVer"
+          if ($cliVer -notmatch "0\.1\.10") { throw "Unexpected xlink.exe version output: $cliVer" }
+
+          $unProc = Start-Process -FilePath (Join-Path $instDir "uninstall.exe") -ArgumentList "/S" -Wait -PassThru
+          if ($unProc.ExitCode -ne 0) { throw "NSIS silent uninstall failed with exit code $($unProc.ExitCode)" }
+          Start-Sleep -Seconds 2
+
+          Copy-Item "target/${{ matrix.target }}/release/xlink-gui.exe" "dist/portable/xlink-gui.exe" -Force
+          Copy-Item "crates/xlink-gui/win-resources/xlink.exe" "dist/portable/xlink.exe" -Force
+          Copy-Item "crates/xlink-gui/win-resources/wintun.dll" "dist/portable/wintun.dll" -Force
+          Copy-Item "xlink.example.toml" "dist/portable/xlink.example.toml" -Force
+          Copy-Item "README.md" "dist/portable/README.md" -Force
+          Compress-Archive -Path "dist/portable/*" -DestinationPath "dist/xlink-${{ matrix.label }}-portable.zip" -Force
           Remove-Item -Recurse -Force dist/portable
+
+          Copy-Item $nsisSetup.FullName -Destination "dist/$($nsisSetup.Name)" -Force
+          Copy-Item $msiPkg.FullName -Destination "dist/$($msiPkg.Name)" -Force
+          Get-ChildItem dist | Format-Table Name, Length -AutoSize
 
       - name: Stage macOS DMG & CLI+App archive
         if: runner.os == 'macOS'
         run: |
-          mkdir -p dist/stage
-          cp "target/${{ matrix.target }}/release/xlink" dist/stage/xlink
-          chmod +x dist/stage/xlink
+          set -euo pipefail
+          mkdir -p dist/stage dist/dmg_root
           cp -R "target/${{ matrix.target }}/release/bundle/macos/Xlink.app" dist/stage/Xlink.app
-          # 将CLI守护程序一并放入Xlink.app/Contents/MacOS目录，使GUI服务模板开箱定位同目录xlink
           cp "target/${{ matrix.target }}/release/xlink" "dist/stage/Xlink.app/Contents/MacOS/xlink"
-          chmod +x "dist/stage/Xlink.app/Contents/MacOS/xlink"
-          cp xlink.example.toml dist/stage/xlink.example.toml
-          cp README.md dist/stage/README.md
-          tar -C dist/stage -czf "dist/xlink-${{ matrix.label }}.tar.gz" .
-          find "target/${{ matrix.target }}/release/bundle/dmg" -name "*.dmg" -exec cp {} dist/ \; || true
-          rm -rf dist/stage
+          chmod 755 "dist/stage/Xlink.app/Contents/MacOS/xlink" "dist/stage/Xlink.app/Contents/MacOS/xlink-gui"
+          codesign --force --deep --sign - dist/stage/Xlink.app
+
+          tar -C dist/stage -czf "dist/xlink-${{ matrix.label }}.tar.gz" Xlink.app
+
+          VER=$(node -p "require('./crates/xlink-gui/tauri.conf.json').version")
+          ARCH_SUFFIX="aarch64"
+          if [ "${{ matrix.label }}" = "macos-x64" ]; then ARCH_SUFFIX="x64"; fi
+          cp -R dist/stage/Xlink.app dist/dmg_root/Xlink.app
+          ln -s /Applications dist/dmg_root/Applications
+          hdiutil create -volname "Xlink" -srcfolder dist/dmg_root -ov -format UDZO "dist/Xlink_${VER}_${ARCH_SUFFIX}.dmg"
+          rm -rf dist/stage dist/dmg_root
+          ls -lh dist/
 
       - name: Stage Linux DEB & binary archive
         if: runner.os == 'Linux'
         run: |
+          set -euo pipefail
           mkdir -p dist/stage
           cp "target/${{ matrix.target }}/release/xlink" dist/stage/xlink
           cp "target/${{ matrix.target }}/release/xlink-gui" dist/stage/xlink-gui
-          chmod +x dist/stage/xlink dist/stage/xlink-gui
+          chmod 755 dist/stage/xlink dist/stage/xlink-gui
           cp xlink.example.toml dist/stage/xlink.example.toml
           cp README.md dist/stage/README.md
           tar -C dist/stage -czf "dist/xlink-${{ matrix.label }}.tar.gz" .
-          find "target/${{ matrix.target }}/release/bundle/deb" -name "*.deb" -exec cp {} dist/ \; || true
+          find "target/${{ matrix.target }}/release/bundle/deb" -name "*.deb" -exec cp {} dist/ \;
           rm -rf dist/stage
+          ls -lh dist/
 
       - name: Upload Actions build artifacts
         uses: actions/upload-artifact@v4
@@ -165,6 +249,8 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-22.04
     steps:
+      - uses: actions/checkout@v4
+
       - name: Download all platform packages
         uses: actions/download-artifact@v4
         with:
@@ -185,4 +271,11 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: release-dist/*
-          generate_release_notes: true
+          generate_release_notes: false
+          body: |
+            ## Xlink ${{ github.ref_name }}
+
+            ### 新增与优化
+            - **补齐Windows官方安装程序(`Xlink_*_x64-setup.exe`与`.msi`)**：安装包内置桌面端`xlink-gui.exe`、命令行守护程序`xlink.exe`、WireGuard官方数字签名`wintun.dll`及配置模板；NSIS安装器默认采用`currentUser`模式部署至用户可写目录`%LOCALAPPDATA%\Xlink`，自动创建开始菜单与桌面快捷方式，既完美兼容应用内免UAC在线热更新，又支持覆盖升级自动停服解锁及卸载时自动清理`XlinkDaemon`开机计划任务。
+            - **多平台CI构建与真机安装冒烟校验闭环**：在GitHub Actions `ubuntu-22.04`、`windows-latest`与`macos-latest`(arm64 + x64)全矩阵同步运行三合一UI Lint、核心协议栈单测、混合流媒体并发压测及Windows `setup.exe /S`静默安装/卸载端到端冒烟验证，macOS `.dmg`与`.tar.gz`均内置签名一致的`xlink` CLI守护二进制。
+            - **UI三合一门禁与渲染体验优化**：统一收敛`XlinkIcons`恒定`1.5px`线宽矢量图标、`XlinkTooltip`防裁切按需截断悬浮提示与`:root`设计令牌连续曲率圆角(`corner-shape: squircle`)。

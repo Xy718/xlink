@@ -2853,8 +2853,13 @@ fn cleanup_stale_old_binaries() -> Result<()> {
     if let Ok(entries) = fs::read_dir(dir) {
         for e in entries.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
-            if name.contains(".exe.old") || name.ends_with(".update-stage") {
+            if name.contains(".exe.old")
+                || name.contains(".dll.old")
+                || name.ends_with(".update-stage")
+            {
                 let _ = fs::remove_file(e.path());
+            } else if name == "_update_stage" {
+                let _ = fs::remove_dir_all(e.path());
             }
         }
     }
@@ -2963,6 +2968,22 @@ mod tests {
                 digest: None,
             },
             GhReleaseAsset {
+                id: 20,
+                name: "Xlink_0.1.10_x64-setup.exe".into(),
+                url: "https://api.github.com/assets/20".into(),
+                browser_download_url: String::new(),
+                size: 210,
+                digest: None,
+            },
+            GhReleaseAsset {
+                id: 21,
+                name: "Xlink_0.1.10_x64_en-US.msi".into(),
+                url: "https://api.github.com/assets/21".into(),
+                browser_download_url: String::new(),
+                size: 220,
+                digest: None,
+            },
+            GhReleaseAsset {
                 id: 3,
                 name: "SHA256SUMS.txt".into(),
                 url: "https://api.github.com/assets/3".into(),
@@ -3017,6 +3038,151 @@ mod tests {
         assert_eq!(fs::read(out_dir.join("xlink.exe")).unwrap(), b"cli-binary-v2");
         assert_eq!(fs::read(out_dir.join("xlink-gui.exe")).unwrap(), b"gui-binary-v2");
         assert!(!tmp.join("evil.txt").exists());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[tokio::test]
+    async fn end_to_end_check_verify_and_atomic_flat_binary_swap() {
+        let tmp = std::env::temp_dir().join(format!("xlink-e2e-flat-upd-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let install_dir = tmp.join("install");
+        fs::create_dir_all(&install_dir).unwrap();
+
+        let (archive_name, entries): (&str, Vec<(&str, &[u8])>) = if cfg!(windows) {
+            fs::write(install_dir.join("xlink.exe"), b"old-v0.1.0-cli").unwrap();
+            fs::write(install_dir.join("xlink-gui.exe"), b"old-v0.1.0-gui").unwrap();
+            fs::write(install_dir.join("wintun.dll"), b"old-wintun-dll").unwrap();
+            (
+                "xlink-windows-x64-portable.zip",
+                vec![
+                    ("xlink.exe", b"new-v0.1.10-cli"),
+                    ("xlink-gui.exe", b"new-v0.1.10-gui"),
+                    ("wintun.dll", b"new-wintun-dll"),
+                ],
+            )
+        } else {
+            fs::write(install_dir.join("xlink"), b"old-v0.1.0-cli").unwrap();
+            fs::write(install_dir.join("xlink-gui"), b"old-v0.1.0-gui").unwrap();
+            (
+                "xlink-linux-x64.zip",
+                vec![
+                    ("xlink", b"new-v0.1.10-cli"),
+                    ("xlink-gui", b"new-v0.1.10-gui"),
+                ],
+            )
+        };
+
+        let zip_bytes = build_uncompressed_zip(&entries);
+        let sha_hex = data_encoding::HEXLOWER.encode(&Sha256::digest(&zip_bytes));
+        let sums_body = format!("{sha_hex}  {archive_name}\n");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let srv_addr = listener.local_addr().unwrap();
+        let zip_arc = Arc::new(zip_bytes);
+        let sums_arc = Arc::new(sums_body);
+        let sha_clone = sha_hex.clone();
+        let archive_owned = archive_name.to_string();
+
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let z = zip_arc.clone();
+                let s = sums_arc.clone();
+                let sh = sha_clone.clone();
+                let aname = archive_owned.clone();
+                tokio::spawn(async move {
+                    let mut req_buf = vec![0u8; 4096];
+                    let n = sock.read(&mut req_buf).await.unwrap_or(0);
+                    let req_line = String::from_utf8_lossy(&req_buf[..n]);
+                    if req_line.starts_with("GET /repos/Xy718/xlink/releases") {
+                        let json = serde_json::json!([
+                            {
+                                "tag_name": "v0.1.10",
+                                "name": "Xlink v0.1.10",
+                                "body": "- 支持Windows安装器与在线热更新",
+                                "draft": false,
+                                "prerelease": false,
+                                "published_at": "2026-12-30T18:30:00Z",
+                                "html_url": "https://github.com/Xy718/xlink/releases/tag/v0.1.10",
+                                "assets": [
+                                    {
+                                        "id": 300,
+                                        "name": "Xlink_0.1.10_x64-setup.exe",
+                                        "url": format!("http://{srv_addr}/assets/300"),
+                                        "browser_download_url": "",
+                                        "size": 128
+                                    },
+                                    {
+                                        "id": 301,
+                                        "name": aname,
+                                        "url": format!("http://{srv_addr}/assets/301"),
+                                        "browser_download_url": "",
+                                        "size": z.len(),
+                                        "digest": format!("sha256:{sh}")
+                                    },
+                                    {
+                                        "id": 302,
+                                        "name": "SHA256SUMS.txt",
+                                        "url": format!("http://{srv_addr}/assets/302"),
+                                        "browser_download_url": "",
+                                        "size": s.len()
+                                    }
+                                ]
+                            }
+                        ])
+                        .to_string();
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            json.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(json.as_bytes()).await;
+                    } else if req_line.starts_with("GET /assets/302") {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            s.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(s.as_bytes()).await;
+                    } else if req_line.starts_with("GET /assets/301") {
+                        let hdr = format!(
+                            "HTTP/1.1 302 Found\r\nLocation: http://{srv_addr}/cdn/{aname}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                    } else if req_line.starts_with("GET /cdn/") {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            z.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(&z).await;
+                    }
+                });
+            }
+        });
+
+        let mut ucfg = UpdateSection::default();
+        ucfg.github_token = Some("mock-pat-token".to_string());
+        let updater = XlinkUpdater::new(ucfg);
+        updater.configure_for_test(format!("http://{srv_addr}"), install_dir.clone(), "0.1.0");
+
+        let checked = updater.check_for_updates().await.unwrap();
+        assert!(checked.has_update);
+        assert_eq!(checked.latest_version, "0.1.10");
+
+        let done = updater.start_apply_update(None).await.unwrap();
+        assert_eq!(done.phase, "done");
+        assert_eq!(done.progress_pct, 100);
+
+        if cfg!(windows) {
+            assert_eq!(fs::read(install_dir.join("xlink.exe")).unwrap(), b"new-v0.1.10-cli");
+            assert_eq!(fs::read(install_dir.join("xlink-gui.exe")).unwrap(), b"new-v0.1.10-gui");
+            assert_eq!(fs::read(install_dir.join("wintun.dll")).unwrap(), b"new-wintun-dll");
+        } else {
+            assert_eq!(fs::read(install_dir.join("xlink")).unwrap(), b"new-v0.1.10-cli");
+            assert_eq!(fs::read(install_dir.join("xlink-gui")).unwrap(), b"new-v0.1.10-gui");
+        }
+
         let _ = fs::remove_dir_all(&tmp);
     }
 

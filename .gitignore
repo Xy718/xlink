@@ -1,5 +1,6 @@
 /target/
 /dist/
+/crates/xlink-gui/win-resources/
 *.key
 ipc.addr
 *.ipc.json

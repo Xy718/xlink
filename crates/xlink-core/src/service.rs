@@ -46,7 +46,7 @@ impl std::str::FromStr for ServicePlatform {
 /// Generates unattended boot-time daemon definitions for macOS (`LaunchDaemon`), Linux (`systemd`),
 /// and Windows (`Scheduled Task`).
 ///
-/// On macOS, when invoked by a standard desktop user (e.g. `xy718`), `UserName` and `HOME` are
+/// On macOS, when invoked by a standard desktop user (e.g. `alice`), `UserName` and `HOME` are
 /// embedded into the `LaunchDaemon` plist so the daemon boots before desktop login while sharing
 /// `~/.xlink/ipc.addr` seamlessly with the user's CLI and Desktop GUI session.
 pub fn render_service_config(

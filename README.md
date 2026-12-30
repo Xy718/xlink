@@ -16,7 +16,7 @@
    - **内嵌引擎模式**：未安装系统服务时，双击桌面端即在进程内直接启动`xlink-core`引擎并同步暴露本地IPC控制端口，终端执行`xlink status`同样可实时联查。
 6. **多Overlay网络组隔离与零IPv4冲突的`*.xlink`系统原生域名直通**：
    - 支持在同一节点上划分多个`Overlay网络组`，每个网络组拥有独立的`/64` RFC 4193 ULA子网、独立DNS子域(`<alias>.<network>.xlink`与`<alias>.xlink`)及可选的组级预共享密钥(`PSK`)。
-   - 可按需在设置页一键开启`*.xlink`系统原生域名直通(或启动时传入`xlink up --native-dns`)：全系统任意软件无需设置代理或端口转发，直接访问`office-mac.xlink`、`office-mac.corp-rd.xlink`、`http://office-mac.xlink:8080`、`ssh xy718@office-mac.xlink`、`ping6 office-mac.xlink`即可直达远端节点上的IPv4/IPv6服务。
+   - 可按需在设置页一键开启`*.xlink`系统原生域名直通(或启动时传入`xlink up --native-dns`)：全系统任意软件无需设置代理或端口转发，直接访问`office-mac.xlink`、`office-mac.corp-rd.xlink`、`http://office-mac.xlink:8080`、`ssh user@office-mac.xlink`、`ping6 office-mac.xlink`即可直达远端节点上的IPv4/IPv6服务。
    - **与云厂商OpenVPN及TUN代理物理隔离**：虚拟网卡仅挂载基于节点公钥派生的RFC 4193私有IPv6前缀(`fd00::/8`)，**不分配任何IPv4地址、不添加任何IPv4路由、不抢53端口**(macOS采用`/etc/resolver/xlink`指向`127.0.0.1:19853`，三端同步受控`hosts`标记块并在关闭或退出时自动无痕清理)，与`10.0.0.0/8`、`172.16.0.0/12`云VPC OpenVPN及`198.18.0.0/15` Fake-IP代理完全互不干扰。
 7. **内置在线热更新与历史版本切换**：
    - 桌面端与守护进程内置自动更新器(启动后后台静默检查，每2小时定期巡检)，默认直接通过GitHub公开源免配置匿名获取更新，在共享出口IP触发REST API限流时自动无感回退网页源，并复用纯净直连DNS免疫Fake-IP劫持。
@@ -47,7 +47,7 @@
 ### GitHub Actions自动构建产物
 
 推送到GitHub仓库后，[build.yml](.github/workflows/build.yml)会自动运行单元与混合负载压测，并在Actions页面产出多端构建包：
-- `xlink-windows-x64`：包含Windows安装包(`-setup.exe`/`msi`)与免安装便携包(`xlink-windows-x64-portable.zip`，内含同目录的`xlink-gui.exe`与`xlink.exe`)。
+- `xlink-windows-x64`：包含标准图形化Windows安装程序(`Xlink_<版本>_x64-setup.exe`与`.msi`，已内置`xlink-gui.exe`、`xlink.exe`与官方签名`wintun.dll`，默认安装至用户目录`%LOCALAPPDATA%\Xlink`以支持免UAC应用内在线热更新，卸载时自动清理`XlinkDaemon`计划任务)及免安装便携包(`xlink-windows-x64-portable.zip`)。
 - `xlink-macos-arm64` / `xlink-macos-x64`：包含`Xlink.dmg`与`xlink-macos-*.tar.gz`(`Xlink.app`已内置`xlink` CLI守护二进制)。
 - `xlink-linux-x64`：包含`.deb`包与`xlink-linux-x64.tar.gz`。
 
@@ -80,9 +80,9 @@ cargo build --release -p xlink-cli -p xlink-gui
    ```
    - 随后在`Xlink.app`点击顶部**接管后台服务**，状态胶囊显示`已接管后台服务(PID ...)`即表示开机守护与桌面控制面板已打通。
 
-### 第二步：配置家里Windows端并加入Overlay网络组
+### 第二步：安装家里Windows端并加入Overlay网络组
 
-1. 解压`xlink-windows-x64-portable.zip`到固定目录(如`C:\Xlink`，内含`xlink-gui.exe`、`xlink.exe`与官方签名`wintun.dll`)，运行`xlink-gui.exe`。
+1. **安装运行**：从GitHub Releases下载`Xlink_<版本>_x64-setup.exe`双击完成安装(自动部署`xlink-gui.exe`、`xlink.exe`与官方签名`wintun.dll`，并创建开始菜单及桌面快捷方式；若偏好绿色版也可直接解压`xlink-windows-x64-portable.zip`到固定目录运行)。
 2. **首次弹出Windows Defender防火墙提示时，务必同时勾选“专用网络”与“公用网络”并允许访问**，确保UDP打洞端口收发畅通。
 3. 如需开启`*.xlink`全系统原生域名直通，在**服务与设置**点击**授权启用直通**(仅首次弹出一次UAC注册开机最高权限后台任务`XlinkDaemon`，此后开机与双击打开面板均零UAC、零黑框静默接管)。
 4. 在首屏**Overlay拓扑**页：

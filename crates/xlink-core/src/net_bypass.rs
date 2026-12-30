@@ -558,6 +558,6 @@ mod tests {
 
         assert!(!is_usable_global_ipv6("fe80::1".parse().unwrap()));
         assert!(!is_usable_global_ipv6("fdfe:dcba:9876::1".parse().unwrap()));
-        assert!(is_usable_global_ipv6("240e:3b7:3210::1".parse().unwrap()));
+        assert!(is_usable_global_ipv6("2606:4700:4700::1111".parse().unwrap()));
     }
 }

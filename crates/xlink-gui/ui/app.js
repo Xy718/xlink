@@ -29,7 +29,7 @@
 
   //全局前端状态快照
   const appState = {
-    version: "0.1.9",
+    version: "0.1.10",
     mode: "stopped",
     daemonPid: null,
     configPath: "",
@@ -1585,7 +1585,7 @@
       error: "",
     };
 
-    const curVer = normalizeVer(u.current_version || appState.version || "0.1.9");
+    const curVer = normalizeVer(u.current_version || appState.version || "0.1.10");
     const curSem = parseSemver(curVer);
     const repo = u.repo || appState.config?.update?.repo || "Xy718/xlink";
     const repoTextEl = $("upd-repo-text");

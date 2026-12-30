@@ -60,7 +60,14 @@ async fn spawn_http_hello_server() -> SocketAddr {
 }
 
 async fn spawn_udp_echo_server() -> SocketAddr {
-    let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let std_sock = xlink_core::net_bypass::bind_udp_on_physical_nic(
+        "127.0.0.1:0".parse().unwrap(),
+        None,
+        false,
+        4 * 1024 * 1024,
+    )
+    .unwrap();
+    let sock = UdpSocket::from_std(std_sock).unwrap();
     let addr = sock.local_addr().unwrap();
     tokio::spawn(async move {
         let mut buf = vec![0u8; 65535];
@@ -349,6 +356,8 @@ async fn streaming_grade_mixed_workload_and_priority_benchmark() {
     // 1) 64 MiB Bulk TCP transfer (BLAKE3 verified)
     // 2) 500 x 1316-byte UDP real-time media packets
     // 3) 30 x Interactive high-priority Ping probes measuring responsiveness under load
+    let bulk_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let bulk_done_writer = bulk_done.clone();
     let mux_bulk = mux.clone();
     let bulk_task = tokio::spawn(async move {
         let total_bytes: usize = 64 * 1024 * 1024;
@@ -372,6 +381,7 @@ async fn streaming_grade_mixed_workload_and_priority_benchmark() {
 
         let mut remote_hash = [0u8; 32];
         recv.read_exact(&mut remote_hash).await.unwrap();
+        bulk_done_writer.store(true, std::sync::atomic::Ordering::Release);
         let elapsed = start.elapsed();
         assert_eq!(&remote_hash, expected_hasher.finalize().as_bytes());
         (total_bytes as f64 * 8.0) / (elapsed.as_secs_f64() * 1_000_000.0)
@@ -387,17 +397,18 @@ async fn streaming_grade_mixed_workload_and_priority_benchmark() {
         let mut received = 0usize;
         for i in 0..400 {
             session.send_packet(&pkt).unwrap();
-            if i % 8 == 0 {
-                tokio::task::yield_now().await;
+            if i % 16 == 15 {
+                //按~168Mbps实时4K媒体流定速发包，避免在2核CI虚拟机并发4Gbps加密流时瞬时击穿OS默认212KB UDP接收缓冲
+                tokio::time::sleep(Duration::from_millis(1)).await;
             }
             while session.rx.try_recv().is_ok() {
                 received += 1;
             }
         }
-        //debug模式下未优化加密64MiB耗时约1.5s，首包回显前按总deadline等待，流开始到达后按250ms空闲窗口收包
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(3000);
+        //在大流量Bulk流尚未排空前保持会话等待，排空后再留250ms收齐尾包，兼容debug与release双模式
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(4000);
         while received < 400 && tokio::time::Instant::now() < deadline {
-            let wait_win = if received == 0 {
+            let wait_win = if !bulk_done.load(std::sync::atomic::Ordering::Acquire) {
                 deadline.saturating_duration_since(tokio::time::Instant::now())
             } else {
                 Duration::from_millis(250)

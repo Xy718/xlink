@@ -998,7 +998,7 @@ fn resolve_windows_task_user_id() -> String {
     uname
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 fn encode_utf16le_with_bom(s: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(2 + s.len() * 2);
     out.extend_from_slice(&[0xff, 0xfe]);
@@ -1008,7 +1008,7 @@ fn encode_utf16le_with_bom(s: &str) -> Vec<u8> {
     out
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 fn xml_escape_win(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -1017,11 +1017,33 @@ fn xml_escape_win(s: &str) -> String {
         .replace('\'', "&apos;")
 }
 
+#[cfg(any(windows, test))]
+fn xml_unescape_win(s: &str) -> String {
+    s.replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+#[cfg(any(windows, test))]
+fn extract_windows_task_command_path(task_xml: &str) -> Option<PathBuf> {
+    let start = task_xml.find("<Command>")? + "<Command>".len();
+    let end = task_xml[start..].find("</Command>")? + start;
+    let raw = xml_unescape_win(task_xml[start..end].trim());
+    let trimmed = raw.trim_matches('"').trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(trimmed))
+    }
+}
+
 ///生成Windows单次授权免UAC静默后台计划任务XML：
 ///1.开机登录自动以HighestAvailable权限静默拉起xlink-gui.exe --daemon(SUBSYSTEM:WINDOWS零黑框)
 ///2.支持日常双击普通权限xlink-gui.exe时通过schtasks /Run零UAC静默唤醒后台特权服务
 ///3.关闭电池限制与72小时超时强杀限制(PT0S)
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 fn build_windows_elevated_task_xml(
     user_id: &str,
     gui_exe: &std::path::Path,
@@ -1098,11 +1120,21 @@ fn build_windows_elevated_task_xml(
 #[cfg(windows)]
 fn is_windows_elevated_task_registered() -> bool {
     use std::os::windows::process::CommandExt;
-    std::process::Command::new("schtasks.exe")
-        .args(["/Query", "/TN", "XlinkDaemon"])
+    let Ok(out) = std::process::Command::new("schtasks.exe")
+        .args(["/Query", "/TN", "XlinkDaemon", "/XML"])
         .creation_flags(0x0800_0000)
         .output()
-        .is_ok_and(|o| o.status.success())
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let xml = String::from_utf8_lossy(&out.stdout);
+    if let Some(cmd_path) = extract_windows_task_command_path(&xml) {
+        return cmd_path.exists();
+    }
+    true
 }
 
 #[cfg(windows)]
@@ -1402,6 +1434,14 @@ fn discover_cli_binary_path() -> PathBuf {
         }
     }
     if cfg!(windows) {
+        if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+            for sub in ["Xlink", r"Programs\Xlink"] {
+                let cand = PathBuf::from(&local_app).join(sub).join("xlink.exe");
+                if cand.exists() {
+                    return cand;
+                }
+            }
+        }
         PathBuf::from(r"C:\Program Files\Xlink\xlink.exe")
     } else {
         PathBuf::from("/usr/local/bin/xlink")
@@ -1650,4 +1690,28 @@ pub async fn gui_quit_app(
     state.cleanup_on_exit().await;
     app.exit(0);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_scheduled_task_xml_escapes_user_install_dir_and_extracts_command() {
+        let gui_exe = PathBuf::from(r"C:\Users\Alice & Bob\AppData\Local\Xlink\xlink-gui.exe");
+        let cfg_path = PathBuf::from(r"C:\Users\Alice & Bob\.xlink\xlink.toml");
+        let xml = build_windows_elevated_task_xml(r"HOME-PC\Alice & Bob", &gui_exe, &cfg_path);
+
+        assert!(xml.contains("<RunLevel>HighestAvailable</RunLevel>"));
+        assert!(xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
+        assert!(xml.contains("--daemon --config &quot;C:\\Users\\Alice &amp; Bob\\.xlink\\xlink.toml&quot;"));
+        assert_eq!(
+            extract_windows_task_command_path(&xml),
+            Some(gui_exe)
+        );
+
+        let utf16 = encode_utf16le_with_bom(&xml);
+        assert_eq!(&utf16[..2], &[0xff, 0xfe]);
+        assert_eq!(utf16.len() % 2, 0);
+    }
 }

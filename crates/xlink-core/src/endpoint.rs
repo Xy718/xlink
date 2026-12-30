@@ -293,14 +293,14 @@ mod tests {
             TransportAddr::Ip("198.18.0.2:19820".parse().unwrap()),
             TransportAddr::Ip("[fe80::1]:19820".parse().unwrap()),
             TransportAddr::Ip("192.168.1.50:19820".parse().unwrap()),
-            TransportAddr::Ip("115.227.106.105:30049".parse().unwrap()),
-            TransportAddr::Ip("[240e:3b7:3210::1]:19820".parse().unwrap()),
+            TransportAddr::Ip("203.0.113.42:30049".parse().unwrap()),
+            TransportAddr::Ip("[2606:4700:4700::1111]:19820".parse().unwrap()),
         ];
 
         let out = filter.apply(&input);
         assert_eq!(out.len(), 4);
-        assert_eq!(out[0], TransportAddr::Ip("[240e:3b7:3210::1]:19820".parse().unwrap()));
-        assert_eq!(out[1], TransportAddr::Ip("115.227.106.105:30049".parse().unwrap()));
+        assert_eq!(out[0], TransportAddr::Ip("[2606:4700:4700::1111]:19820".parse().unwrap()));
+        assert_eq!(out[1], TransportAddr::Ip("203.0.113.42:30049".parse().unwrap()));
         assert_eq!(out[2], TransportAddr::Ip("192.168.1.50:19820".parse().unwrap()));
         assert_eq!(out[3], TransportAddr::Relay(relay));
     }
