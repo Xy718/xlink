@@ -13,7 +13,7 @@
 
   //全局前端状态快照
   const appState = {
-    version: "0.1.5",
+    version: "0.1.7",
     mode: "stopped",
     daemonPid: null,
     configPath: "",
@@ -64,6 +64,7 @@
     status: null,
     updateInfo: null,
     selectedUpdateVersion: "",
+    userPickedUpdateVersion: "",
     updateModalOpen: false,
     prevGhLoginPhase: "idle",
     authFoldAutoOpened: false,
@@ -1550,14 +1551,43 @@
       error: "",
     };
 
-    const curVer = normalizeVer(u.current_version || appState.version || "0.1.2");
+    const curVer = normalizeVer(u.current_version || appState.version || "0.1.7");
     const curSem = parseSemver(curVer);
     const repo = u.repo || appState.config?.update?.repo || "Xy718/xlink";
     $("btn-update-open-repo").textContent = `${repo} ↗`;
 
     $("upd-cur-ver").textContent = `v${curVer}`;
 
-    const releases = u.releases || [];
+    const rawReleases = (u.releases || []).map((r) => {
+      const rv = normalizeVer(r.version);
+      const rs = parseSemver(rv);
+      let rel = r.relation;
+      if (curSem && rs) {
+        const cmp = compareSemver(rs, curSem);
+        rel = cmp > 0 ? "newer" : cmp === 0 ? "current" : "older";
+      }
+      return { ...r, version: rv, relation: rel };
+    });
+    const releases = [...rawReleases];
+    //确保当前运行版本始终在下拉列表中可选，避免远端缓存尚未包含当前版本时被迫落到历史版本
+    if (releases.length > 0 && !releases.some((r) => r.relation === "current")) {
+      releases.push({
+        version: curVer,
+        published_at: "",
+        is_latest: false,
+        relation: "current",
+        asset_name: "",
+        asset_size: 0,
+        release_notes: "当前正在运行的版本。",
+      });
+      releases.sort((a, b) => {
+        const sa = parseSemver(a.version);
+        const sb = parseSemver(b.version);
+        if (sa && sb) return compareSemver(sb, sa);
+        return 0;
+      });
+    }
+
     const selRow = $("upd-target-selector-row");
     const selEl = $("select-update-version");
     const pipelineBusy = isActiveUpdatePipelinePhase(u.phase);
@@ -1582,15 +1612,31 @@
           return `<option value="${escapeHtml(v)}">v${escapeHtml(v)}${escapeHtml(tagText)}${escapeHtml(datePart)}</option>`;
         })
         .join("");
+
+      const newestUpgrade = releases.find((r) => r.relation === "newer");
+      const currentEntry = releases.find((r) => r.relation === "current");
+      //默认目标:有新版本时指向最新可升级版，无新版本时始终指向当前运行版本，绝不自动选中历史回退版
+      const defaultTargetVer =
+        pipelineBusy && u.target_version
+          ? normalizeVer(u.target_version)
+          : newestUpgrade
+          ? normalizeVer(newestUpgrade.version)
+          : currentEntry
+          ? normalizeVer(currentEntry.version)
+          : curVer;
+
       if (
-        appState.selectedUpdateVersion &&
-        releases.some((r) => normalizeVer(r.version) === normalizeVer(appState.selectedUpdateVersion))
+        appState.userPickedUpdateVersion &&
+        releases.some(
+          (r) => normalizeVer(r.version) === normalizeVer(appState.userPickedUpdateVersion)
+        )
       ) {
-        selEl.value = normalizeVer(appState.selectedUpdateVersion);
+        appState.selectedUpdateVersion = normalizeVer(appState.userPickedUpdateVersion);
       } else {
-        appState.selectedUpdateVersion = normalizeVer(releases[0].version);
-        selEl.value = appState.selectedUpdateVersion;
+        appState.userPickedUpdateVersion = "";
+        appState.selectedUpdateVersion = defaultTargetVer;
       }
+      selEl.value = appState.selectedUpdateVersion;
       selEl.disabled = pipelineBusy || checkingBusy;
     } else {
       selRow.classList.add("hidden");
@@ -1824,6 +1870,9 @@
   }
 
   async function triggerUpdateCheck(inputObj = {}) {
+    if (!isActiveUpdatePipelinePhase(appState.updateInfo?.phase)) {
+      appState.userPickedUpdateVersion = "";
+    }
     updatePollCoord.invalidateInFlight();
     try {
       const st = await invokeCmd("gui_update_check", { input: inputObj });
@@ -1837,6 +1886,9 @@
 
   async function openUpdateModal() {
     appState.updateModalOpen = true;
+    if (!isActiveUpdatePipelinePhase(appState.updateInfo?.phase)) {
+      appState.userPickedUpdateVersion = "";
+    }
     $("modal-update").classList.remove("hidden");
     renderUpdateModal();
     syncFastUpdatePolling();
@@ -3161,7 +3213,9 @@
     });
 
     $("select-update-version").addEventListener("change", (e) => {
-      appState.selectedUpdateVersion = normalizeVer(e.target.value);
+      const picked = normalizeVer(e.target.value);
+      appState.userPickedUpdateVersion = picked;
+      appState.selectedUpdateVersion = picked;
       renderUpdateModal();
     });
 
