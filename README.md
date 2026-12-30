@@ -10,15 +10,17 @@
    - 反向物理直绑：自动识别并跳过`utun`、`wintun`、`Clash`、`Mihomo`、`Surge`、`Sing-box`及`198.18.0.0/15` Fake-IP网段，将外部P2P UDP Socket直接硬件绑定至真实物理网卡(macOS `IP_BOUND_IF`、Windows `IP_UNICAST_IF`、Linux物理源IP)，内置纯净直连DNS与多节点STUN NAT判定，并支持切网漫游监控。
 3. **无中心多源寻址与双向并发打洞**：基于Ed25519公钥身份，结合BitTorrent Mainline DHT、Pkarr HTTPS 443离线签名解析、原生全局IPv6及后台双向NAT保活打洞实现零服务器直连；双端严格对称型NAT4且无IPv6场景可一键切换公共中继或自定义中继兜底。
 4. **高带宽低抖动传输底座**：启用Google BBRv3拥塞控制、128MiB连接窗口、三档QUIC流优先级调度(`Interactive`、`Normal`、`Bulk`)，以及RFC 9221不可靠数据报配合256槽位O(1)环形微帧分片重组器。
-5. **Tauri 2.0双模式桌面端**：
-   - **自动接管模式**：启动桌面端时自动探测本机是否已运行开机系统服务(如macOS `LaunchDaemon`或Windows开机计划任务)；若已运行则通过本地鉴权IPC无缝接管，支持在界面直接热重载配置、测速与自检，关闭窗口退驻系统托盘，退出面板时不影响后台服务持续在线。
+5. **Tauri 2.0双模式桌面端与交互式Overlay拓扑工作台**：
+   - **首屏Overlay网络拓扑图**：直观呈现本机已加入的所有`Overlay网络组`(`[networks.<id>]`)、每组独立的RFC 4193 IPv6 ULA `/64`子网与DNS域(`*.<network>.xlink`)、本机端点与组内全部对等节点(含已配置节点、入站连接节点及通过`MeshSync`协议自动发现的同组传递成员)，支持在拓扑页直接创建网络组、导出/导入`xlknet1:`组网邀请码、一键纳管同组发现节点与编辑对等节点。
+   - **自动接管模式**：启动桌面端时自动探测本机是否已运行开机系统服务(如macOS `LaunchDaemon`或Windows无弹窗最高权限开机计划任务`XlinkDaemon`)；若已运行则通过本地鉴权IPC无缝接管，支持在界面直接热重载配置、测速与自检，关闭窗口退驻系统托盘，退出面板时不影响后台服务持续在线。
    - **内嵌引擎模式**：未安装系统服务时，双击桌面端即在进程内直接启动`xlink-core`引擎并同步暴露本地IPC控制端口，终端执行`xlink status`同样可实时联查。
-6. **零IPv4冲突的`*.xlink`系统原生域名直通（纯IPv6 ULA虚拟网卡）**：
-   - 可按需在设置页一键开启`*.xlink`系统原生域名直通（或启动时传入`xlink up --native-dns`）：全系统任意软件无需设置代理或端口映射，直接访问`office-mac.xlink`、`http://office-mac.xlink:8080`、`ssh xy718@office-mac.xlink`、`ping6 office-mac.xlink`即可直达远端节点上的IPv4/IPv6服务。
-   - **与云厂商OpenVPN及TUN代理物理隔离**：虚拟网卡仅挂载基于节点公钥派生的RFC 4193 40位随机私有IPv6前缀（`fd00::/8`），**不分配任何IPv4地址、不添加任何IPv4路由、不抢53端口**（macOS采用`/etc/resolver/xlink`指向`127.0.0.1:19853`，三端同步受控`hosts`标记块并在关闭或退出时自动无痕清理），与`10.0.0.0/8`、`172.16.0.0/12`云VPC OpenVPN及`198.18.0.0/15` Fake-IP代理完全互不干扰。
-7. **内置私有库在线热更新与历史版本切换**：
-   - 桌面端与守护进程内置自动更新器(启动后后台静默检查，每2小时定期巡检)，自动复用本机纯净直连DNS以免疫Fake-IP劫持，并在跨源重定向至`objects.githubusercontent.com`签名下载链接时自动剥离鉴权头。
-   - 原生适配GitHub私有库与公开库：支持自动读取本机`gh` CLI登录态、面板内一键拉起GitHub设备码浏览器授权，或在未安装`gh`的Windows/Linux节点填入只读Personal Access Token。
+6. **多Overlay网络组隔离与零IPv4冲突的`*.xlink`系统原生域名直通**：
+   - 支持在同一节点上划分多个`Overlay网络组`，每个网络组拥有独立的`/64` RFC 4193 ULA子网、独立DNS子域(`<alias>.<network>.xlink`与`<alias>.xlink`)及可选的组级预共享密钥(`PSK`)。
+   - 可按需在设置页一键开启`*.xlink`系统原生域名直通(或启动时传入`xlink up --native-dns`)：全系统任意软件无需设置代理或端口转发，直接访问`office-mac.xlink`、`office-mac.corp-rd.xlink`、`http://office-mac.xlink:8080`、`ssh xy718@office-mac.xlink`、`ping6 office-mac.xlink`即可直达远端节点上的IPv4/IPv6服务。
+   - **与云厂商OpenVPN及TUN代理物理隔离**：虚拟网卡仅挂载基于节点公钥派生的RFC 4193私有IPv6前缀(`fd00::/8`)，**不分配任何IPv4地址、不添加任何IPv4路由、不抢53端口**(macOS采用`/etc/resolver/xlink`指向`127.0.0.1:19853`，三端同步受控`hosts`标记块并在关闭或退出时自动无痕清理)，与`10.0.0.0/8`、`172.16.0.0/12`云VPC OpenVPN及`198.18.0.0/15` Fake-IP代理完全互不干扰。
+7. **内置在线热更新与历史版本切换**：
+   - 桌面端与守护进程内置自动更新器(启动后后台静默检查，每2小时定期巡检)，默认直接通过GitHub公开源免配置匿名获取更新，在共享出口IP触发REST API限流时自动无感回退网页源，并复用纯净直连DNS免疫Fake-IP劫持。
+   - 同时兼容企业自建GitHub私有分支仓库：当更新源指向私有库时，按需支持读取本机`gh` CLI登录态、面板内设备码浏览器授权，或配置只读Personal Access Token。
    - 下载完成后强制校验`SHA256SUMS.txt`(或Release Asset SHA-256摘要)，支持跨版本增量Release Notes预览、指定历史版本回退、macOS `.app`整包原子替换及Windows `.exe`防杀软锁死原子切换，替换后自动重启后台服务与桌面端。
 
 ---
@@ -78,14 +80,16 @@ cargo build --release -p xlink-cli -p xlink-gui
    ```
    - 随后在`Xlink.app`点击顶部**接管后台服务**，状态胶囊显示`已接管后台服务(PID ...)`即表示开机守护与桌面控制面板已打通。
 
-### 第二步：配置家里Windows端并双向添加节点
+### 第二步：配置家里Windows端并加入Overlay网络组
 
-1. 解压`xlink-windows-x64-portable.zip`或安装Setup程序，运行`xlink-gui.exe`。
+1. 解压`xlink-windows-x64-portable.zip`到固定目录(如`C:\Xlink`，内含`xlink-gui.exe`、`xlink.exe`与官方签名`wintun.dll`)，运行`xlink-gui.exe`。
 2. **首次弹出Windows Defender防火墙提示时，务必同时勾选“专用网络”与“公用网络”并允许访问**，确保UDP打洞端口收发畅通。
-3. 进入**服务与设置**，填入与macOS端一致的`Token`并保存。
-4. 进入**节点与映射 -> 对等节点通讯录**，添加别名`office-mac`并粘贴macOS端的`xlk1:`凭证(或公钥`NodeId`)保存。
-   - *双向打洞建议*：若两端均无公网IPv6且处于纯零中继模式(`仅直连`)，建议把Windows端的连接凭证也添加到macOS端的节点通讯录中；两端后台自动连接器会双向并发发送QUIC握手包，无需中继即可穿透双端锥型NAT(NAT2/NAT3)。
-5. 在**端口映射规则**按需点击`SSH 22`、`VNC 5900`等快捷模板一键生效，或直接将本地SSH/浏览器的SOCKS5代理指向`127.0.0.1:1080`访问`office-mac.xlink`。
+3. 如需开启`*.xlink`全系统原生域名直通，在**服务与设置**点击**授权启用直通**(仅首次弹出一次UAC注册开机最高权限后台任务`XlinkDaemon`，此后开机与双击打开面板均零UAC、零黑框静默接管)。
+4. 在首屏**Overlay拓扑**页：
+   - **方式A(推荐，一键凭邀请码入组)**：在macOS端拓扑画布顶部点击**导出组邀请码**复制`xlknet1:...`凭证，在Windows端左侧栏点击**凭邀请码入组**并粘贴，即可一次性同步Overlay网络组配置、ULA子网、组PSK密钥与引导对等节点。
+   - **方式B(手动添加对等节点)**：在拓扑画布点击**+ 添加对等节点**，填入别名`office-mac`并粘贴macOS端的`xlk1:`凭证保存。
+   - 连入同一Overlay网络组后，节点间会自动通过`MeshSync`协议同步真实节点名称与组内成员列表；在拓扑图中点击发现的同组节点即可一键纳管建立P2P直连。
+5. 开启原生直通后可直接`ssh user@office-mac.xlink`或浏览器访问`http://office-mac.xlink:端口`；未开启原生直通时，也可在**节点与转发**配置本地端口转发规则，或将应用SOCKS5/HTTP代理指向`127.0.0.1:1080`访问`office-mac.xlink`。
 
 ### 第三步：真机跨网不通时的一键排障定位
 

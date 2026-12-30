@@ -118,8 +118,9 @@ async fn handle_socks5_client(
             };
 
             let priority = StreamPriority::infer_for_port(remote_port);
+            let tok = pool.outbound_token_for_peer(peer_id);
             match mux
-                .open_tcp_stream(&remote_host, remote_port, pool.outbound_token(), priority)
+                .open_tcp_stream(&remote_host, remote_port, tok.as_deref(), priority)
                 .await
             {
                 Ok((send, recv)) => {
@@ -196,7 +197,11 @@ async fn run_socks5_udp_associate(
                 if !sessions.contains_key(&key)
                     && let Ok(mux) = pool.get_or_connect(peer_id).await
                     && let Ok(mut handle) = mux
-                        .open_udp_datagram_session(&remote_host, remote_port, pool.outbound_token())
+                        .open_udp_datagram_session(
+                            &remote_host,
+                            remote_port,
+                            pool.outbound_token_for_peer(peer_id).as_deref(),
+                        )
                         .await
                 {
                     // Spawn reply collector forwarding remote packets back with original dst header
@@ -378,11 +383,12 @@ async fn handle_http_proxy_client(
         let (host, port) = parse_host_port_default(target_uri, 443)?;
         let (peer_id, remote_host, remote_port) = router.resolve_route(&host, port)?;
         let mux = pool.get_or_connect(peer_id).await?;
+        let tok = pool.outbound_token_for_peer(peer_id);
         let (send, recv) = mux
             .open_tcp_stream(
                 &remote_host,
                 remote_port,
-                pool.outbound_token(),
+                tok.as_deref(),
                 StreamPriority::infer_for_port(remote_port),
             )
             .await?;
@@ -413,11 +419,12 @@ async fn handle_http_proxy_client(
         let port = parsed.port_or_known_default().unwrap_or(80);
         let (peer_id, remote_host, remote_port) = router.resolve_route(host, port)?;
         let mux = pool.get_or_connect(peer_id).await?;
+        let tok = pool.outbound_token_for_peer(peer_id);
         let (mut send, recv) = mux
             .open_tcp_stream(
                 &remote_host,
                 remote_port,
-                pool.outbound_token(),
+                tok.as_deref(),
                 StreamPriority::Normal,
             )
             .await?;

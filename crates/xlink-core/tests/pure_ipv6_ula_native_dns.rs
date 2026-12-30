@@ -446,3 +446,156 @@ async fn pure_ipv6_ula_dns_icmpv6_udp_and_concurrent_tcp_to_remote_ipv4_services
     office_rt.shutdown().await;
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn overlay_network_group_mesh_sync_resolves_inbound_names_and_discovers_transitive_peers() {
+    use xlink_core::config::OverlayNetworkConfig;
+
+    let tmp_dir = std::env::temp_dir().join(format!("xlink-meshsync-e2e-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    //1.启动星型引导中心节点hub-office，配置独立PSK的Overlay网络组corp-rd
+    let mut hub_cfg = make_loopback_cfg("hub-office", tmp_dir.join("hub.key"));
+    hub_cfg.security.token = Some("global-fallback-token".to_string());
+    hub_cfg.networks.insert(
+        "corp-rd".to_string(),
+        OverlayNetworkConfig {
+            name: "研发Overlay组".to_string(),
+            ula_subnet: Some("fd66:7788:99aa:bbcc::/64".to_string()),
+            token: Some("corp-rd-exclusive-psk".to_string()),
+            enabled: true,
+        },
+    );
+    let hub_rt = XlinkRuntime::start(hub_cfg).await.unwrap();
+    let hub_st = hub_rt.status().await;
+    let hub_id: iroh::EndpointId = hub_st.node_id.parse().unwrap();
+
+    //2.启动成员节点macbook-a与windows-c，仅单向配置hub-office在同一Overlay网络组corp-rd内
+    let mut a_cfg = make_loopback_cfg("macbook-a", tmp_dir.join("a.key"));
+    a_cfg.security.token = None;
+    a_cfg.networks.insert(
+        "corp-rd".to_string(),
+        OverlayNetworkConfig {
+            name: "研发Overlay组".to_string(),
+            ula_subnet: Some("fd66:7788:99aa:bbcc::/64".to_string()),
+            token: Some("corp-rd-exclusive-psk".to_string()),
+            enabled: true,
+        },
+    );
+    a_cfg.peers.insert(
+        "hub-office".to_string(),
+        PeerConfig {
+            ticket: Some(hub_st.ticket.clone()),
+            network: Some("corp-rd".to_string()),
+            ..Default::default()
+        },
+    );
+    let a_rt = XlinkRuntime::start(a_cfg).await.unwrap();
+
+    let mut c_cfg = make_loopback_cfg("windows-c", tmp_dir.join("c.key"));
+    c_cfg.security.token = None;
+    c_cfg.networks.insert(
+        "corp-rd".to_string(),
+        OverlayNetworkConfig {
+            name: "研发Overlay组".to_string(),
+            ula_subnet: Some("fd66:7788:99aa:bbcc::/64".to_string()),
+            token: Some("corp-rd-exclusive-psk".to_string()),
+            enabled: true,
+        },
+    );
+    c_cfg.peers.insert(
+        "hub-office".to_string(),
+        PeerConfig {
+            ticket: Some(hub_st.ticket.clone()),
+            network: Some("corp-rd".to_string()),
+            ..Default::default()
+        },
+    );
+    let c_rt = XlinkRuntime::start(c_cfg).await.unwrap();
+
+    //3.macbook-a先连入hub-office并完成组级PSK鉴权与MeshSync
+    a_rt.pool.get_or_connect(hub_id).await.unwrap();
+    a_rt.pool.sync_all_connected_peers().await;
+
+    //4.windows-c随后连入hub-office；hub-office应实时将windows-c反向推送给已在线的macbook-a
+    c_rt.pool.get_or_connect(hub_id).await.unwrap();
+    c_rt.pool.sync_all_connected_peers().await;
+
+    //等待异步fanout_mesh_update_to_group在回环QUIC流上收敛
+    let deadline = StdInstant::now() + Duration::from_secs(3);
+    loop {
+        let a_status = a_rt.status().await;
+        let a_rd = a_status
+            .overlay_networks
+            .iter()
+            .find(|n| n.id == "corp-rd")
+            .unwrap();
+        let has_c = a_rd
+            .members
+            .iter()
+            .any(|m| m.alias == "windows-c" && m.role == "discovered");
+        if has_c || StdInstant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    //5.断言hub-office侧将两条入站连接都还原为真实node_name且归属到corp-rd网络组(而非inbound-xxxx)
+    let hub_after = hub_rt.status().await;
+    let hub_rd = hub_after
+        .overlay_networks
+        .iter()
+        .find(|n| n.id == "corp-rd")
+        .expect("corp-rd on hub");
+    assert_eq!(hub_rd.auth_mode, "group_psk");
+    assert_eq!(hub_rd.online_peers, 2);
+    assert!(
+        hub_rd
+            .members
+            .iter()
+            .any(|m| m.alias == "macbook-a" && m.role == "inbound" && m.connected)
+    );
+    assert!(
+        hub_rd
+            .members
+            .iter()
+            .any(|m| m.alias == "windows-c" && m.role == "inbound" && m.connected)
+    );
+
+    //6.断言windows-c与macbook-a均在corp-rd拓扑中自动发现对方(role=discovered, via_peer=hub-office, 附带可一键纳管的xlk1凭证)
+    let c_after = c_rt.status().await;
+    let c_rd = c_after
+        .overlay_networks
+        .iter()
+        .find(|n| n.id == "corp-rd")
+        .unwrap();
+    let disc_a = c_rd
+        .members
+        .iter()
+        .find(|m| m.alias == "macbook-a")
+        .expect("windows-c should discover macbook-a via hub-office");
+    assert_eq!(disc_a.role, "discovered");
+    assert_eq!(disc_a.via_peer.as_deref(), Some("hub-office"));
+    assert!(disc_a.ticket.as_deref().unwrap_or("").starts_with("xlk1:"));
+
+    let a_after = a_rt.status().await;
+    let a_rd = a_after
+        .overlay_networks
+        .iter()
+        .find(|n| n.id == "corp-rd")
+        .unwrap();
+    let disc_c = a_rd
+        .members
+        .iter()
+        .find(|m| m.alias == "windows-c")
+        .expect("macbook-a should immediately receive fanout discovery of windows-c");
+    assert_eq!(disc_c.role, "discovered");
+    assert_eq!(disc_c.via_peer.as_deref(), Some("hub-office"));
+    assert!(disc_c.ticket.as_deref().unwrap_or("").starts_with("xlk1:"));
+
+    c_rt.shutdown().await;
+    a_rt.shutdown().await;
+    hub_rt.shutdown().await;
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

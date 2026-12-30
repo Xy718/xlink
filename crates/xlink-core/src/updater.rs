@@ -137,7 +137,7 @@ impl Default for UpdateStatus {
             asset_name: String::new(),
             asset_size: 0,
             repo: DEFAULT_UPDATE_REPO.to_string(),
-            auth_source: "none".to_string(),
+            auth_source: "public".to_string(),
             has_custom_token: false,
             gh_installed: false,
             gh_login_phase: "idle".to_string(),
@@ -468,12 +468,19 @@ impl XlinkUpdater {
         self.inner.lock().expect("mutex poisoned").update_cfg.auto_check
     }
 
-    /// Fast snapshot query: uses pure in-memory state during active checks/downloads without spawning `gh`.
+    /// Fast snapshot query: uses pure in-memory state during active checks/downloads or clean public mode without spawning `gh`.
     pub async fn snapshot(&self) -> UpdateStatus {
         {
             let g = self.inner.lock().expect("mutex poisoned");
             if is_active_pipeline_phase(&g.status.phase) || g.status.phase == "checking" {
                 return build_snapshot_locked(&g, None, None);
+            }
+            let gh_login_busy = matches!(
+                g.status.gh_login_phase.as_str(),
+                "starting" | "waiting_browser" | "error"
+            ) || !g.status.gh_login_error.is_empty();
+            if g.status.auth_source == "public" && g.status.error.is_empty() && !gh_login_busy {
+                return build_snapshot_locked(&g, Some("public".to_string()), None);
             }
         }
 
@@ -481,7 +488,12 @@ impl XlinkUpdater {
         let gh_installed = self.resolve_gh_binary(false).is_some();
 
         let g = self.inner.lock().expect("mutex poisoned");
-        build_snapshot_locked(&g, Some(auth_src), Some(gh_installed))
+        let effective_auth = if g.status.auth_source == "public" && g.status.error.is_empty() {
+            "public".to_string()
+        } else {
+            auth_src
+        };
+        build_snapshot_locked(&g, Some(effective_auth), Some(gh_installed))
     }
 
     pub fn resolve_gh_binary(&self, force_refresh: bool) -> Option<PathBuf> {
@@ -592,68 +604,144 @@ impl XlinkUpdater {
             (g.api_base_url.clone(), effective_repo(&g.update_cfg), cur)
         };
 
-        let (token, mut auth_src) = self.resolve_auth_token().await;
         let api_url = format!("{base_url}/repos/{repo}/releases?per_page=30");
+        let is_official_github_api = base_url.eq_ignore_ascii_case("https://api.github.com");
 
-        // Try authenticated request first if token exists (since Xy718/xlink is private by default),
-        // falling back to unauthenticated if a stale token returns 401 on a public repo.
-        let initial_tok = if token.is_empty() { None } else { Some(token.as_str()) };
-        if initial_tok.is_none() {
+        // 1. Try anonymous public GitHub REST API first (zero credentials required for public repos).
+        let mut auth_src = "public".to_string();
+        let mut parsed_releases: Option<Vec<GhReleaseItem>> = None;
+        let anon_res = do_github_get(&api_url, None, Some("application/vnd.github+json")).await;
+
+        let anon_fail_status = match anon_res {
+            Ok(resp) if resp.status().is_success() => match resp.bytes().await {
+                Ok(body_bytes) => match serde_json::from_slice::<Vec<GhReleaseItem>>(&body_bytes) {
+                    Ok(list) => {
+                        parsed_releases = Some(list);
+                        None
+                    }
+                    Err(e) => {
+                        let msg = format!("解析 Release JSON 失败: {e}");
+                        self.finish_check_with_error(&auth_src, &msg);
+                        return Ok(self.snapshot().await);
+                    }
+                },
+                Err(e) => {
+                    let msg = format!(
+                        "读取 Release 响应失败: {}",
+                        sanitize_update_error(&e.to_string())
+                    );
+                    self.finish_check_with_error(&auth_src, &msg);
+                    return Ok(self.snapshot().await);
+                }
+            },
+            Ok(resp) => Some(resp.status().as_u16()),
+            Err(err) => {
+                // If api.github.com is unreachable, try public github.com Atom/assets feed before failing.
+                if is_official_github_api
+                    && let Ok(web_list) = fetch_public_github_web_releases(&repo).await
+                    && !web_list.is_empty()
+                {
+                    parsed_releases = Some(web_list);
+                    None
+                } else {
+                    let msg = format!(
+                        "请求 GitHub Release 失败: {}",
+                        sanitize_update_error(&format!("{err:#}"))
+                    );
+                    self.finish_check_with_error(&auth_src, &msg);
+                    return Ok(self.snapshot().await);
+                }
+            }
+        };
+
+        // 2. When shared proxy egress IP hits api.github.com 60/hr anonymous rate limit (403/429),
+        //    fall back to public github.com releases.atom + expanded_assets without requiring any token.
+        if parsed_releases.is_none()
+            && is_official_github_api
+            && matches!(anon_fail_status, Some(403 | 429))
+            && let Ok(web_list) = fetch_public_github_web_releases(&repo).await
+            && !web_list.is_empty()
+        {
+            parsed_releases = Some(web_list);
             auth_src = "public".to_string();
         }
 
-        let resp_res = do_github_get(&api_url, initial_tok, Some("application/vnd.github+json")).await;
-        let mut resp = match resp_res {
-            Ok(r) => r,
-            Err(err) => {
-                let msg = format!("请求 GitHub Release 失败: {}", sanitize_update_error(&format!("{err:#}")));
-                self.finish_check_with_error(&auth_src, &msg);
+        // 3. Only when anonymous access fails (e.g. 404 on a private fork, or web fallback also blocked),
+        //    fall back to configured token / env token / gh CLI credentials.
+        let raw_releases: Vec<GhReleaseItem> = if let Some(list) = parsed_releases {
+            list
+        } else {
+            let (token, tok_src) = self.resolve_auth_token().await;
+            if token.is_empty() {
+                auth_src = "none".to_string();
+                let code = anon_fail_status.unwrap_or(500);
+                let err_msg = match code {
+                    404 => format!(
+                        "仓库 {repo} 为私有仓库或不存在 (HTTP 404)，请在下方登录 GitHub 或填入访问令牌"
+                    ),
+                    403 | 429 => "GitHub 匿名接口触发访问限流，请稍后重试或配置访问令牌提升配额".to_string(),
+                    401 => "仓库需要访问凭证 (HTTP 401)，请登录 GitHub CLI 或填入访问令牌".to_string(),
+                    c => format!("获取 GitHub Release 列表失败 (HTTP {c})"),
+                };
+                self.finish_check_with_error(&auth_src, &err_msg);
                 return Ok(self.snapshot().await);
             }
-        };
 
-        if resp.status().as_u16() == 401 && initial_tok.is_some() {
-            // Stale token against a public repo: retry anonymously once
-            if let Ok(anon_resp) = do_github_get(&api_url, None, Some("application/vnd.github+json")).await
-                && anon_resp.status().is_success()
+            auth_src = tok_src;
+            let authed_resp = match do_github_get(
+                &api_url,
+                Some(token.as_str()),
+                Some("application/vnd.github+json"),
+            )
+            .await
             {
-                resp = anon_resp;
-                auth_src = "public".to_string();
-            }
-        }
-
-        let status_code = resp.status();
-        if !status_code.is_success() {
-            if auth_src == "gh_cli" {
-                self.invalidate_gh_cache();
-            }
-            let err_msg = match status_code.as_u16() {
-                401 => "GitHub 访问凭证已失效 (HTTP 401)，请重新登录 GitHub CLI 或更新访问令牌".to_string(),
-                404 if token.is_empty() => format!(
-                    "仓库 {repo} 为私有仓库或不存在 (HTTP 404)，请在下方登录 GitHub 或填入访问令牌"
-                ),
-                403 | 429 => "GitHub 接口触发访问限流或令牌权限不足，请检查令牌是否包含仓库只读权限".to_string(),
-                code => format!("获取 GitHub Release 列表失败 (HTTP {code})"),
+                Ok(r) => r,
+                Err(err) => {
+                    let msg = format!(
+                        "请求 GitHub Release 失败: {}",
+                        sanitize_update_error(&format!("{err:#}"))
+                    );
+                    self.finish_check_with_error(&auth_src, &msg);
+                    return Ok(self.snapshot().await);
+                }
             };
-            self.finish_check_with_error(&auth_src, &err_msg);
-            return Ok(self.snapshot().await);
-        }
 
-        let body_bytes = match resp.bytes().await {
-            Ok(b) => b,
-            Err(e) => {
-                let msg = format!("读取 Release 响应失败: {}", sanitize_update_error(&e.to_string()));
-                self.finish_check_with_error(&auth_src, &msg);
+            let status_code = authed_resp.status();
+            if !status_code.is_success() {
+                if auth_src == "gh_cli" {
+                    self.invalidate_gh_cache();
+                }
+                let err_msg = match status_code.as_u16() {
+                    401 => "GitHub 访问凭证已失效 (HTTP 401)，请重新登录 GitHub CLI 或更新访问令牌".to_string(),
+                    404 => format!(
+                        "无法访问私有仓库 {repo} (HTTP 404)，请确认令牌具备该仓库 Contents 只读权限"
+                    ),
+                    403 | 429 => "GitHub 接口触发访问限流或令牌权限不足，请检查令牌是否包含仓库只读权限".to_string(),
+                    code => format!("获取 GitHub Release 列表失败 (HTTP {code})"),
+                };
+                self.finish_check_with_error(&auth_src, &err_msg);
                 return Ok(self.snapshot().await);
             }
-        };
 
-        let raw_releases: Vec<GhReleaseItem> = match serde_json::from_slice(&body_bytes) {
-            Ok(list) => list,
-            Err(e) => {
-                let msg = format!("解析 Release JSON 失败: {e}");
-                self.finish_check_with_error(&auth_src, &msg);
-                return Ok(self.snapshot().await);
+            let body_bytes = match authed_resp.bytes().await {
+                Ok(b) => b,
+                Err(e) => {
+                    let msg = format!(
+                        "读取 Release 响应失败: {}",
+                        sanitize_update_error(&e.to_string())
+                    );
+                    self.finish_check_with_error(&auth_src, &msg);
+                    return Ok(self.snapshot().await);
+                }
+            };
+
+            match serde_json::from_slice(&body_bytes) {
+                Ok(list) => list,
+                Err(e) => {
+                    let msg = format!("解析 Release JSON 失败: {e}");
+                    self.finish_check_with_error(&auth_src, &msg);
+                    return Ok(self.snapshot().await);
+                }
             }
         };
 
@@ -905,7 +993,14 @@ impl XlinkUpdater {
         sums_asset: Option<GhReleaseAsset>,
         target_ver_str: String,
     ) -> Result<()> {
-        let (token, _) = self.resolve_auth_token().await;
+        let is_public_source = {
+            self.inner.lock().expect("mutex poisoned").status.auth_source == "public"
+        };
+        let token = if is_public_source {
+            String::new()
+        } else {
+            self.resolve_auth_token().await.0
+        };
         let tok_opt = if token.is_empty() {
             None
         } else {
@@ -951,79 +1046,110 @@ impl XlinkUpdater {
         }
         let _cleanup = TempDirGuard(tmp_dir.clone());
 
-        // Step 2: Stream archive while hashing SHA-256 and updating monotonic progress
+        // Step 2: Stream archive while hashing SHA-256 and updating monotonic progress (with up to 3 automatic retries on transient CDN drop)
         let (dl_url, dl_tok, dl_accept) = select_asset_download_target(&archive_asset, tok_opt);
-        let resp = match do_github_get(&dl_url, dl_tok, dl_accept).await {
-            Ok(r) => r,
-            Err(e) => {
-                return Err(self.set_pipeline_error(anyhow!("下载更新包失败: {e:#}")));
-            }
-        };
-        if !resp.status().is_success() {
-            return Err(self.set_pipeline_error(anyhow!(
-                "下载更新包返回 HTTP {}",
-                resp.status().as_u16()
-            )));
-        }
-
-        let total_size = resp.content_length().unwrap_or(archive_asset.size);
         let archive_path = tmp_dir.join(&archive_asset.name);
-        let mut out_file = match fs::File::create(&archive_path) {
-            Ok(f) => f,
-            Err(e) => {
-                return Err(self.set_pipeline_error(anyhow!("创建临时安装包文件失败: {e}")));
-            }
-        };
+        let mut actual_sha = String::new();
+        let mut last_dl_err = None;
 
-        let mut hasher = Sha256::new();
-        let mut downloaded = 0u64;
-        let mut stream = resp.bytes_stream();
-
-        while let Some(chunk_res) = stream.next().await {
-            let chunk = match chunk_res {
-                Ok(c) => c,
+        for attempt in 1..=3u8 {
+            let resp = match do_github_get(&dl_url, dl_tok, dl_accept).await {
+                Ok(r) => r,
                 Err(e) => {
-                    return Err(self.set_pipeline_error(anyhow!("下载流中断: {e}")));
+                    last_dl_err = Some(anyhow!("下载更新包失败: {e:#}"));
+                    if attempt < 3 {
+                        tokio::time::sleep(Duration::from_millis(700 * u64::from(attempt))).await;
+                        continue;
+                    }
+                    break;
                 }
             };
-            if let Err(e) = out_file.write_all(&chunk) {
-                return Err(self.set_pipeline_error(anyhow!("写入更新包失败: {e}")));
+            if !resp.status().is_success() {
+                let code = resp.status().as_u16();
+                last_dl_err = Some(anyhow!("下载更新包返回HTTP {code}"));
+                if attempt < 3 && resp.status().is_server_error() {
+                    tokio::time::sleep(Duration::from_millis(700 * u64::from(attempt))).await;
+                    continue;
+                }
+                break;
             }
-            hasher.update(&chunk);
-            downloaded += chunk.len() as u64;
 
-            let pct = if total_size > 0 {
-                (5 + (downloaded.saturating_mul(77) / total_size)).clamp(5, 82) as u8
-            } else {
-                45
+            let total_size = resp.content_length().unwrap_or(archive_asset.size);
+            let mut out_file = match fs::File::create(&archive_path) {
+                Ok(f) => f,
+                Err(e) => {
+                    return Err(self.set_pipeline_error(anyhow!("创建临时安装包文件失败: {e}")));
+                }
             };
 
-            let mut g = self.inner.lock().expect("mutex poisoned");
-            g.status.downloaded_bytes = g.status.downloaded_bytes.max(downloaded);
-            g.status.total_bytes = total_size;
-            g.status.progress_pct = g.status.progress_pct.max(pct);
-            g.status.message = format!(
-                "正在下载 v{target_ver_str} 安装包 ({} / {})...",
-                format_byte_size(g.status.downloaded_bytes),
-                format_byte_size(total_size)
-            );
-            bump_seq(&mut g);
+            let mut hasher = Sha256::new();
+            let mut downloaded = 0u64;
+            let mut stream = resp.bytes_stream();
+            let mut stream_failed = None;
+
+            while let Some(chunk_res) = stream.next().await {
+                let chunk = match chunk_res {
+                    Ok(c) => c,
+                    Err(e) => {
+                        stream_failed = Some(anyhow!("下载流中断: {e}"));
+                        break;
+                    }
+                };
+                if let Err(e) = out_file.write_all(&chunk) {
+                    return Err(self.set_pipeline_error(anyhow!("写入更新包失败: {e}")));
+                }
+                hasher.update(&chunk);
+                downloaded += chunk.len() as u64;
+
+                let pct = if total_size > 0 {
+                    (5 + (downloaded.saturating_mul(77) / total_size)).clamp(5, 82) as u8
+                } else {
+                    45
+                };
+
+                let mut g = self.inner.lock().expect("mutex poisoned");
+                g.status.downloaded_bytes = g.status.downloaded_bytes.max(downloaded);
+                g.status.total_bytes = total_size;
+                g.status.progress_pct = g.status.progress_pct.max(pct);
+                g.status.message = format!(
+                    "正在下载v{target_ver_str}安装包({} / {})...",
+                    format_byte_size(g.status.downloaded_bytes),
+                    format_byte_size(total_size)
+                );
+                bump_seq(&mut g);
+            }
+
+            if let Some(err) = stream_failed {
+                last_dl_err = Some(err);
+                if attempt < 3 {
+                    tokio::time::sleep(Duration::from_millis(800 * u64::from(attempt))).await;
+                    continue;
+                }
+                break;
+            }
+
+            if let Err(e) = out_file.flush() {
+                return Err(self.set_pipeline_error(anyhow!("刷新更新包缓存失败: {e}")));
+            }
+            drop(out_file);
+            actual_sha = data_encoding::HEXLOWER.encode(&hasher.finalize());
+            last_dl_err = None;
+            break;
         }
-        if let Err(e) = out_file.flush() {
-            return Err(self.set_pipeline_error(anyhow!("刷新更新包缓存失败: {e}")));
+
+        if let Some(err) = last_dl_err {
+            return Err(self.set_pipeline_error(err));
         }
-        drop(out_file);
 
         // Step 3: Verify SHA-256
         {
             let mut g = self.inner.lock().expect("mutex poisoned");
             g.status.phase = "verifying".to_string();
             g.status.progress_pct = g.status.progress_pct.max(86);
-            g.status.message = "正在校验 SHA256 签名与安装包完整性...".to_string();
+            g.status.message = "正在校验SHA256签名与安装包完整性...".to_string();
             bump_seq(&mut g);
         }
 
-        let actual_sha = data_encoding::HEXLOWER.encode(&hasher.finalize());
         if !actual_sha.eq_ignore_ascii_case(&expected_sha) {
             return Err(self.set_pipeline_error(anyhow!(
                 "安装包 SHA256 校验不一致（期望 {}...，实际 {}...），已安全中止",
@@ -1516,14 +1642,16 @@ fn build_snapshot_locked(
         .is_some_and(|t| !t.trim().is_empty());
     if let Some(src) = auth_override {
         st.auth_source = src;
-    } else if st.has_custom_token {
-        st.auth_source = "custom_token".to_string();
-    } else if g
-        .gh_token_cache
-        .as_ref()
-        .is_some_and(|(_, t)| !t.is_empty())
-    {
-        st.auth_source = "gh_cli".to_string();
+    } else if st.auth_source.is_empty() || st.auth_source == "none" {
+        if st.has_custom_token {
+            st.auth_source = "custom_token".to_string();
+        } else if g
+            .gh_token_cache
+            .as_ref()
+            .is_some_and(|(_, t)| !t.is_empty())
+        {
+            st.auth_source = "gh_cli".to_string();
+        }
     }
     if let Some(inst) = gh_installed_override {
         st.gh_installed = inst;
@@ -1587,7 +1715,7 @@ fn build_http_client(use_clean_dns: bool) -> Result<reqwest::Client> {
     let mut builder = reqwest::Client::builder()
         .tls_backend_preconfigured(tls_cfg)
         .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(8))
+        .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(240));
 
     if use_clean_dns {
@@ -1599,6 +1727,26 @@ fn build_http_client(use_clean_dns: bool) -> Result<reqwest::Client> {
 /// Performs an HTTP GET following up to 10 redirects while stripping `Authorization` and `Accept`
 /// headers whenever crossing host boundaries (e.g. `api.github.com` -> `objects.githubusercontent.com`).
 async fn do_github_get(
+    initial_url: &str,
+    token: Option<&str>,
+    accept: Option<&str>,
+) -> Result<reqwest::Response> {
+    let mut last_err = None;
+    for attempt in 1..=3u8 {
+        match do_github_get_once(initial_url, token, accept).await {
+            Ok(resp) => return Ok(resp),
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 3 {
+                    tokio::time::sleep(Duration::from_millis(500 * u64::from(attempt))).await;
+                }
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow!("GitHub请求失败")))
+}
+
+async fn do_github_get_once(
     initial_url: &str,
     token: Option<&str>,
     accept: Option<&str>,
@@ -1651,6 +1799,297 @@ async fn do_github_get(
     }
 
     bail!("HTTP 重定向次数过多")
+}
+
+/// Fallback public GitHub Release discovery via `github.com/{repo}/releases.atom` and
+/// `github.com/{repo}/releases/expanded_assets/{tag}` when `api.github.com` hits 60/hr IP rate limits.
+async fn fetch_public_github_web_releases(repo: &str) -> Result<Vec<GhReleaseItem>> {
+    let atom_url = format!("https://github.com/{repo}/releases.atom");
+    let atom_resp = do_github_get(&atom_url, None, Some("application/atom+xml")).await?;
+    if !atom_resp.status().is_success() {
+        bail!("releases.atom HTTP {}", atom_resp.status().as_u16());
+    }
+    let atom_xml = String::from_utf8_lossy(&atom_resp.bytes().await?).into_owned();
+    let mut items = parse_github_releases_atom(&atom_xml, repo);
+    if items.is_empty() {
+        return Ok(items);
+    }
+
+    let mut tasks = Vec::with_capacity(items.len());
+    for (idx, item) in items.iter().enumerate() {
+        let assets_url = format!(
+            "https://github.com/{repo}/releases/expanded_assets/{}",
+            item.tag_name
+        );
+        tasks.push(tokio::spawn(async move {
+            let assets = match do_github_get(&assets_url, None, Some("text/html")).await {
+                Ok(resp) if resp.status().is_success() => match resp.bytes().await {
+                    Ok(b) => parse_github_expanded_assets_html(&String::from_utf8_lossy(&b)),
+                    Err(_) => Vec::new(),
+                },
+                _ => Vec::new(),
+            };
+            (idx, assets)
+        }));
+    }
+
+    for task in tasks {
+        if let Ok((idx, assets)) = task.await
+            && let Some(slot) = items.get_mut(idx)
+        {
+            slot.assets = assets;
+        }
+    }
+
+    Ok(items)
+}
+
+fn parse_github_releases_atom(atom_xml: &str, repo: &str) -> Vec<GhReleaseItem> {
+    let mut out = Vec::new();
+    let mut rest = atom_xml;
+
+    while let Some(start) = rest.find("<entry>") {
+        let after_start = &rest[start + "<entry>".len()..];
+        let Some(end) = after_start.find("</entry>") else {
+            break;
+        };
+        let entry = &after_start[..end];
+        rest = &after_start[end + "</entry>".len()..];
+
+        let mut html_url = String::new();
+        let mut tag_name = String::new();
+        if let Some(href_pos) = entry.find("href=\"") {
+            let after_href = &entry[href_pos + "href=\"".len()..];
+            if let Some(q_end) = after_href.find('"') {
+                html_url = xml_unescape(&after_href[..q_end]);
+                if let Some(t_pos) = html_url.find("/releases/tag/") {
+                    tag_name = html_url[t_pos + "/releases/tag/".len()..]
+                        .trim_matches('/')
+                        .to_string();
+                }
+            }
+        }
+        if tag_name.is_empty()
+            && let Some(id_txt) = extract_xml_tag_text(entry, "id")
+            && let Some((_, tail)) = id_txt.rsplit_once('/')
+        {
+            tag_name = tail.trim().to_string();
+        }
+        if tag_name.is_empty() || parse_strict_semver(&tag_name).is_none() {
+            continue;
+        }
+        if html_url.is_empty() {
+            html_url = format!("https://github.com/{repo}/releases/tag/{tag_name}");
+        }
+
+        let name = extract_xml_tag_text(entry, "title")
+            .map(|s| xml_unescape(&s))
+            .unwrap_or_else(|| tag_name.clone());
+        let published_at = extract_xml_tag_text(entry, "updated").map(|s| s.trim().to_string());
+        let body = extract_xml_tag_text(entry, "content")
+            .map(|raw| atom_html_to_markdown(&xml_unescape(&raw)))
+            .filter(|s| !s.is_empty());
+
+        out.push(GhReleaseItem {
+            tag_name,
+            name,
+            body,
+            draft: false,
+            prerelease: false,
+            published_at,
+            html_url,
+            assets: Vec::new(),
+        });
+        if out.len() >= 12 {
+            break;
+        }
+    }
+
+    out
+}
+
+fn parse_github_expanded_assets_html(html: &str) -> Vec<GhReleaseAsset> {
+    let mut assets = Vec::new();
+    let mut seen = HashSet::new();
+    let mut rest = html;
+    let mut next_id = 1u64;
+
+    while let Some(li_pos) = rest.find("<li") {
+        let after_li = &rest[li_pos + "<li".len()..];
+        let Some(li_end) = after_li.find("</li>") else {
+            break;
+        };
+        let block = &after_li[..li_end];
+        rest = &after_li[li_end + "</li>".len()..];
+
+        let Some(href_pos) = block.find("href=\"") else {
+            continue;
+        };
+        let after_href = &block[href_pos + "href=\"".len()..];
+        let Some(q_end) = after_href.find('"') else {
+            continue;
+        };
+        let raw_href = xml_unescape(&after_href[..q_end]);
+        if !raw_href.contains("/releases/download/") {
+            continue;
+        }
+        let Some((_, file_name)) = raw_href.rsplit_once('/') else {
+            continue;
+        };
+        let name = file_name.trim().to_string();
+        if name.is_empty() || !seen.insert(name.clone()) {
+            continue;
+        }
+
+        let browser_download_url = if raw_href.starts_with("http://") || raw_href.starts_with("https://") {
+            raw_href
+        } else if raw_href.starts_with('/') {
+            format!("https://github.com{raw_href}")
+        } else {
+            format!("https://github.com/{raw_href}")
+        };
+
+        let mut digest = None;
+        if let Some(sha_pos) = block.find("sha256:") {
+            let after_sha = &block[sha_pos + "sha256:".len()..];
+            if after_sha
+                .as_bytes()
+                .get(..64)
+                .is_some_and(|b| b.iter().all(|c| c.is_ascii_hexdigit()))
+            {
+                digest = Some(format!("sha256:{}", after_sha[..64].to_ascii_lowercase()));
+            }
+        }
+
+        let size = parse_asset_size_from_li(block);
+        assets.push(GhReleaseAsset {
+            id: next_id,
+            name,
+            url: String::new(),
+            browser_download_url,
+            size,
+            digest,
+        });
+        next_id += 1;
+    }
+
+    assets
+}
+
+fn parse_asset_size_from_li(block: &str) -> u64 {
+    let mut scan = block;
+    while let Some(gt) = scan.find('>') {
+        let after_gt = &scan[gt + 1..];
+        let Some(lt) = after_gt.find('<') else {
+            break;
+        };
+        let text = after_gt[..lt].trim();
+        if let Some(bytes) = parse_human_byte_size(text) {
+            return bytes;
+        }
+        scan = &after_gt[lt + 1..];
+    }
+    0
+}
+
+fn parse_human_byte_size(text: &str) -> Option<u64> {
+    let mut parts = text.split_whitespace();
+    let num_str = parts.next()?;
+    let unit = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let val: f64 = num_str.parse().ok()?;
+    if !val.is_finite() || val < 0.0 {
+        return None;
+    }
+    let mult: f64 = match unit.to_ascii_uppercase().as_str() {
+        "B" | "BYTE" | "BYTES" => 1.0,
+        "KB" | "KIB" => 1024.0,
+        "MB" | "MIB" => 1024.0 * 1024.0,
+        "GB" | "GIB" => 1024.0 * 1024.0 * 1024.0,
+        _ => return None,
+    };
+    Some((val * mult).round() as u64)
+}
+
+fn extract_xml_tag_text<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
+    let open_prefix = format!("<{tag}");
+    let close_tag = format!("</{tag}>");
+    let start = xml.find(&open_prefix)?;
+    let after_open = &xml[start + open_prefix.len()..];
+    let gt = after_open.find('>')?;
+    let content_start = &after_open[gt + 1..];
+    let end = content_start.find(&close_tag)?;
+    Some(&content_start[..end])
+}
+
+fn xml_unescape(raw: &str) -> String {
+    raw.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+fn atom_html_to_markdown(html: &str) -> String {
+    let mut s = html
+        .replace("\r\n", "\n")
+        .replace("<h1>", "\n# ")
+        .replace("<h2>", "\n## ")
+        .replace("<h3>", "\n### ")
+        .replace("<h4>", "\n#### ")
+        .replace("</h1>", "\n")
+        .replace("</h2>", "\n")
+        .replace("</h3>", "\n")
+        .replace("</h4>", "\n")
+        .replace("<li>", "\n- ")
+        .replace("</li>", "")
+        .replace("<ul>", "\n")
+        .replace("</ul>", "\n")
+        .replace("<ol>", "\n")
+        .replace("</ol>", "\n")
+        .replace("<p>", "\n")
+        .replace("</p>", "\n")
+        .replace("<br>", "\n")
+        .replace("<br/>", "\n")
+        .replace("<br />", "\n")
+        .replace("<strong>", "**")
+        .replace("</strong>", "**")
+        .replace("<b>", "**")
+        .replace("</b>", "**")
+        .replace("<code>", "`")
+        .replace("</code>", "`");
+
+    // Strip any remaining HTML tags
+    let mut out = String::with_capacity(s.len());
+    let mut in_tag = false;
+    for ch in s.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    s = xml_unescape(&out);
+
+    let mut clean_lines = Vec::new();
+    let mut prev_blank = true;
+    for line in s.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            if !prev_blank {
+                clean_lines.push(String::new());
+                prev_blank = true;
+            }
+        } else {
+            clean_lines.push(trimmed.to_string());
+            prev_blank = false;
+        }
+    }
+    clean_lines.join("\n").trim().to_string()
 }
 
 fn user_home_dir() -> Option<PathBuf> {
@@ -1728,11 +2167,51 @@ async fn query_gh_cli_token(gh_bin: &Path) -> Option<String> {
         .await
         .ok()?
         .ok()?;
-    if !out.status.success() {
-        return None;
+    if out.status.success() {
+        let tok = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !tok.is_empty() {
+            return Some(tok);
+        }
     }
-    let tok = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if tok.is_empty() { None } else { Some(tok) }
+
+    //macOS以root身份运行LaunchDaemon时，切回当前桌面登录用户的Keychain上下文读取gh登录态
+    #[cfg(target_os = "macos")]
+    if unsafe { libc::geteuid() } == 0 {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(meta) = fs::metadata("/dev/console") {
+            let uid = meta.uid();
+            if uid > 0 {
+                let mut asuser = TokioCommand::new("/bin/launchctl");
+                asuser
+                    .args([
+                        "asuser",
+                        &uid.to_string(),
+                        "/usr/bin/sudo",
+                        "-u",
+                        &format!("#{uid}"),
+                        "-H",
+                    ])
+                    .arg(gh_bin)
+                    .args(["auth", "token", "--hostname", "github.com"])
+                    .env("NO_COLOR", "1")
+                    .env("GH_PROMPT_DISABLED", "1")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null());
+                if let Ok(Ok(u_out)) =
+                    tokio::time::timeout(Duration::from_millis(2500), asuser.output()).await
+                    && u_out.status.success()
+                {
+                    let tok = String::from_utf8_lossy(&u_out.stdout).trim().to_string();
+                    if !tok.is_empty() {
+                        return Some(tok);
+                    }
+                }
+            }
+        }
+    }
+
+    None
 }
 
 fn read_gh_hosts_yml_token() -> Option<String> {
@@ -2646,6 +3125,7 @@ mod tests {
 
         let checked = updater.check_for_updates().await.unwrap();
         assert!(checked.has_update);
+        assert_eq!(checked.auth_source, "public");
         assert_eq!(checked.latest_version, "0.1.2");
         assert_eq!(checked.behind_count, 1);
 
@@ -2662,5 +3142,141 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn private_repo_404_falls_back_to_configured_token() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let srv_addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut req_buf = vec![0u8; 4096];
+                    let n = sock.read(&mut req_buf).await.unwrap_or(0);
+                    let req_txt = String::from_utf8_lossy(&req_buf[..n]).to_ascii_lowercase();
+                    if req_txt.contains("authorization: bearer valid-private-pat") {
+                        let json = serde_json::json!([
+                            {
+                                "tag_name": "v0.1.4",
+                                "name": "Xlink v0.1.4",
+                                "body": "- 私有分支发布",
+                                "draft": false,
+                                "prerelease": false,
+                                "published_at": "2026-12-30T07:10:00Z",
+                                "html_url": "https://github.com/acme/xlink-private/releases/tag/v0.1.4",
+                                "assets": [
+                                    {
+                                        "id": 201,
+                                        "name": "xlink-macos-arm64.tar.gz",
+                                        "url": format!("http://{srv_addr}/assets/201"),
+                                        "browser_download_url": "",
+                                        "size": 1024,
+                                        "digest": "sha256:6bd1332b333279b4e13299b7f1ead5d13e5f16319b8540451caa04f84feafab3"
+                                    },
+                                    {
+                                        "id": 202,
+                                        "name": "xlink-windows-x64-portable.zip",
+                                        "url": format!("http://{srv_addr}/assets/202"),
+                                        "browser_download_url": "",
+                                        "size": 1024,
+                                        "digest": "sha256:3898d2acdca5ef2c52f9d235345e8b948a114feb691262266e3f206a0c19771e"
+                                    },
+                                    {
+                                        "id": 203,
+                                        "name": "xlink-linux-x64.tar.gz",
+                                        "url": format!("http://{srv_addr}/assets/203"),
+                                        "browser_download_url": "",
+                                        "size": 1024,
+                                        "digest": "sha256:3898d2acdca5ef2c52f9d235345e8b948a114feb691262266e3f206a0c19771e"
+                                    }
+                                ]
+                            }
+                        ])
+                        .to_string();
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            json.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(json.as_bytes()).await;
+                    } else {
+                        let body = r#"{"message":"Not Found"}"#;
+                        let hdr = format!(
+                            "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(body.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let tmp = std::env::temp_dir().join(format!("xlink-priv-upd-{}", std::process::id()));
+        // Without token: anonymous 404 sets auth_source = "none" and surfaces clear error
+        let mut ucfg_no_tok = UpdateSection::default();
+        ucfg_no_tok.repo = "acme/xlink-private".to_string();
+        let upd_no_tok = XlinkUpdater::new(ucfg_no_tok);
+        upd_no_tok.configure_for_test(format!("http://{srv_addr}"), tmp.clone(), "0.1.3");
+        let failed = upd_no_tok.check_for_updates().await.unwrap();
+        assert_eq!(failed.auth_source, "none");
+        assert!(failed.error.contains("404"));
+
+        // With token: anonymous 404 falls back to custom_token and succeeds
+        let mut ucfg_tok = UpdateSection::default();
+        ucfg_tok.repo = "acme/xlink-private".to_string();
+        ucfg_tok.github_token = Some("valid-private-pat".to_string());
+        let upd_tok = XlinkUpdater::new(ucfg_tok);
+        upd_tok.configure_for_test(format!("http://{srv_addr}"), tmp, "0.1.3");
+        let ok = upd_tok.check_for_updates().await.unwrap();
+        assert!(ok.error.is_empty());
+        assert_eq!(ok.auth_source, "custom_token");
+        assert_eq!(ok.latest_version, "0.1.4");
+        assert!(ok.has_update);
+    }
+
+    #[test]
+    fn github_atom_and_expanded_assets_parsers_extract_metadata() {
+        let atom = r#"<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <id>tag:github.com,2008:Repository/1/v0.1.4</id>
+    <updated>2026-12-30T07:10:34Z</updated>
+    <link rel="alternate" type="text/html" href="https://github.com/Xy718/xlink/releases/tag/v0.1.4"/>
+    <title>Xlink v0.1.4</title>
+    <content type="html">&lt;h3&gt;体验加固&lt;/h3&gt;&lt;ul&gt;&lt;li&gt;&lt;strong&gt;零弹窗&lt;/strong&gt;：支持 &lt;code&gt;--daemon&lt;/code&gt;&lt;/li&gt;&lt;/ul&gt;</content>
+  </entry>
+</feed>"#;
+        let entries = parse_github_releases_atom(atom, "Xy718/xlink");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].tag_name, "v0.1.4");
+        let body = entries[0].body.as_deref().unwrap();
+        assert!(body.contains("### 体验加固"));
+        assert!(body.contains("- **零弹窗**：支持 `--daemon`"));
+
+        let assets_html = r#"
+<ul>
+  <li class="Box-row">
+    <a href="/Xy718/xlink/releases/download/v0.1.4/xlink-macos-arm64.tar.gz"><span>xlink-macos-arm64.tar.gz</span></a>
+    <span>sha256:b3a214b3591f7afa53b99c4ec95ed67c9d64db3d7208ac38da776fe07cc8eb36</span>
+    <span>21.5 MB</span>
+  </li>
+  <li class="Box-row">
+    <a href="/Xy718/xlink/archive/refs/tags/v0.1.4.zip"><span>Source code</span> (zip)</a>
+  </li>
+</ul>"#;
+        let assets = parse_github_expanded_assets_html(assets_html);
+        assert_eq!(assets.len(), 1);
+        assert_eq!(assets[0].name, "xlink-macos-arm64.tar.gz");
+        assert_eq!(
+            assets[0].browser_download_url,
+            "https://github.com/Xy718/xlink/releases/download/v0.1.4/xlink-macos-arm64.tar.gz"
+        );
+        assert_eq!(
+            assets[0].digest.as_deref(),
+            Some("sha256:b3a214b3591f7afa53b99c4ec95ed67c9d64db3d7208ac38da776fe07cc8eb36")
+        );
+        assert!(assets[0].size > 20 * 1024 * 1024);
     }
 }

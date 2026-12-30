@@ -13,7 +13,7 @@
 
   //全局前端状态快照
   const appState = {
-    version: "0.1.4",
+    version: "0.1.5",
     mode: "stopped",
     daemonPid: null,
     configPath: "",
@@ -58,6 +58,7 @@
         sync_hosts: true,
         install_system_resolver: true,
       },
+      networks: {},
       peers: {},
     },
     status: null,
@@ -67,10 +68,15 @@
     prevGhLoginPhase: "idle",
     authFoldAutoOpened: false,
     lastError: null,
+    selectedNetworkId: "__all__",
+    selectedTopoTarget: null,
+    editingNetworkId: null,
+    quickPeerEditingAlias: null,
     editingPeerAlias: null,
     mappingDirection: "forward",
     logFilter: "all",
     servicePlatform: "macos",
+    topoObserverReady: false,
     stopStatusPoll: null,
     stopFastUpdatePoll: null,
     stopBgUpdatePoll: null,
@@ -371,6 +377,9 @@
     document.querySelectorAll(".view-panel").forEach((panel) => {
       panel.classList.toggle("is-active", panel.id === `view-${viewName}`);
     });
+    if (viewName === "overview") {
+      requestAnimationFrame(drawTopologySvgLinks);
+    }
   }
 
   //将后端bootstrap完整快照同步至界面
@@ -457,42 +466,162 @@
     }
   }
 
+  function normalizeNetworkId(raw) {
+    const clean = String(raw || "")
+      .trim()
+      .toLowerCase()
+      .replace(/[_\s]+/g, "-")
+      .replace(/[^a-z0-9-]/g, "")
+      .replace(/^-+|-+$/g, "");
+    return clean || "default";
+  }
+
+  function formatAuthModeLabel(authMode) {
+    if (authMode === "group_psk") return ["独立PSK", "tag-ok"];
+    if (authMode === "global_psk") return ["全局PSK", ""];
+    return ["开放无密钥", "tag-warn"];
+  }
+
+  //聚合后端运行态overlay_networks与静态config，引擎未启动时亦可完整渲染多网络组拓扑
+  function buildOverlayNetworksViewModel(cfg, st) {
+    if (st?.overlay_networks && st.overlay_networks.length > 0) {
+      return st.overlay_networks;
+    }
+
+    const netMap = new Map();
+    Object.entries(cfg.networks || {}).forEach(([rawId, ncfg]) => {
+      const id = normalizeNetworkId(rawId);
+      netMap.set(id, {
+        id,
+        name: ncfg.name || id,
+        enabled: ncfg.enabled !== false,
+        ula_subnet: ncfg.ula_subnet || "启动引擎后派生RFC 4193 /64",
+        local_ula: "-",
+        dns_zone: id === "default" ? "*.xlink" : `*.${id}.xlink`,
+        auth_mode: ncfg.token ? "group_psk" : cfg.security?.token ? "global_psk" : "open",
+        members: [],
+      });
+    });
+
+    if (!netMap.has("default")) {
+      netMap.set("default", {
+        id: "default",
+        name: "默认Overlay网络",
+        enabled: true,
+        ula_subnet: cfg.virtual_dns?.ula_prefix || "启动引擎后派生RFC 4193 /64",
+        local_ula: "-",
+        dns_zone: "*.xlink",
+        auth_mode: cfg.security?.token ? "global_psk" : "open",
+        members: [],
+      });
+    }
+
+    Object.entries(cfg.peers || {}).forEach(([alias, pcfg]) => {
+      const nid = normalizeNetworkId(pcfg.network || "default");
+      if (!netMap.has(nid)) {
+        netMap.set(nid, {
+          id: nid,
+          name: nid,
+          enabled: true,
+          ula_subnet: "启动引擎后派生RFC 4193 /64",
+          local_ula: "-",
+          dns_zone: `*.${nid}.xlink`,
+          auth_mode: cfg.security?.token ? "global_psk" : "open",
+          members: [],
+        });
+      }
+      const lower = alias.toLowerCase();
+      netMap.get(nid).members.push({
+        alias,
+        peer_id: pcfg.id || (pcfg.ticket ? "xlk1离线凭证" : "-"),
+        network_id: nid,
+        role: "configured",
+        via_peer: null,
+        ticket: pcfg.ticket || null,
+        domain: `${lower}.xlink`,
+        network_domain: `${lower}.${nid}.xlink`,
+        ula_ipv6: null,
+        connected: false,
+        path_kind: "IDLE",
+        selected_addr: pcfg.direct_addrs?.[0] || null,
+        rtt_ms: null,
+        max_datagram_mtu: null,
+        tx_mbps: 0,
+        rx_mbps: 0,
+        forward_count: (pcfg.forwards?.length || 0) + (pcfg.reverse_forwards?.length || 0),
+        route_count: pcfg.routes?.length || 0,
+      });
+    });
+
+    const list = Array.from(netMap.values()).map((n) => ({
+      ...n,
+      total_members: 1 + n.members.length,
+      online_peers: 0,
+      configured_peers: n.members.length,
+      discovered_peers: 0,
+    }));
+    list.sort((a, b) => {
+      const ad = a.id === "default" ? 1 : 0;
+      const bd = b.id === "default" ? 1 : 0;
+      return bd - ad || a.id.localeCompare(b.id);
+    });
+    return list;
+  }
+
+  function populateNetworkSelectOptions(selectEl, preferredId) {
+    if (!selectEl) return;
+    const nets = buildOverlayNetworksViewModel(appState.config, appState.status);
+    selectEl.innerHTML = nets
+      .map(
+        (n) =>
+          `<option value="${escapeHtml(n.id)}">${escapeHtml(n.name)} (${escapeHtml(n.id)})</option>`
+      )
+      .join("");
+    const target = preferredId && nets.some((n) => n.id === preferredId)
+      ? preferredId
+      : nets[0]?.id || "default";
+    selectEl.value = target;
+  }
+
   function renderOverview() {
     const st = appState.status;
     const cfg = appState.config;
 
-    $("ov-node-name").textContent = st?.node_name || cfg.node?.name || "未启动";
-    $("ov-node-id").textContent = st ? shortId(st.node_id) : "-";
+    const localName = st?.node_name || cfg.node?.name || "未命名端点";
+    $("ov-node-name").textContent = localName;
+    $("ov-node-id").textContent = st ? shortId(st.node_id) : "未启动";
     $("ov-node-id").title = st?.node_id || "";
     const boundList = st?.bound_addrs || [];
-    $("ov-bind-addrs").textContent = boundList.length
-      ? boundList[0]
-      : `UDP ${cfg.node?.bind_port ?? 19820}`;
+    const bindText = boundList.length ? boundList[0] : `UDP:${cfg.node?.bind_port ?? 19820}`;
+    $("ov-bind-addrs").textContent = bindText;
     $("ov-bind-addrs").title = boundList.join(", ");
 
     const nic = st?.physical_nic;
     const inv = appState.networkInventory;
     const nicName = nic?.interface_name || inv.physical_candidates?.[0]?.name || "默认接口";
+    const nicV4 = nic?.ipv4 || inv.physical_candidates?.[0]?.ipv4 || "无IPv4";
+    const nicV6 = nic?.ipv6 || inv.physical_candidates?.[0]?.ipv6 || "";
     $("ov-nic-name").textContent = nicName;
-    $("ov-nic-v4").textContent = nic?.ipv4 || inv.physical_candidates?.[0]?.ipv4 || "无";
-    $("ov-nic-v6").textContent = nic?.ipv6 || inv.physical_candidates?.[0]?.ipv6 || "无";
+    $("ov-nic-v4").textContent = nicV4;
+    $("ov-nic-v6").textContent = nicV6;
+    $("ov-nic-v6").classList.toggle("hidden", !nicV6);
 
     const skipped = nic?.skipped_virtual_interfaces || inv.skipped_virtual_interfaces || [];
     const nicBadge = $("ov-nic-badge");
     if (cfg.node?.bypass_vpn) {
       nicBadge.className = "tag tag-ok";
-      nicBadge.textContent = skipped.length ? `已绕过${skipped.length}个虚拟接口` : "物理直绑";
+      nicBadge.textContent = skipped.length ? `已隔离${skipped.length}个TUN` : "Underlay直绑";
     } else {
       nicBadge.className = "tag";
-      nicBadge.textContent = "未开启隔离";
+      nicBadge.textContent = "未隔离TUN";
     }
 
     const chipWrap = $("ov-skipped-nics");
     chipWrap.innerHTML = "";
-    skipped.slice(0, 4).forEach((item) => {
+    skipped.slice(0, 3).forEach((item) => {
       const span = document.createElement("span");
       span.className = "mini-chip";
-      span.textContent = `跳过 ${item.split(" ")[0]}`;
+      span.textContent = `避让 ${item.split(" ")[0]}`;
       span.title = item;
       chipWrap.appendChild(span);
     });
@@ -502,11 +631,11 @@
     const natBadge = $("ov-nat-badge");
     natBadge.className = `tag ${natClass}`;
     natBadge.textContent = natLabel;
-    $("ov-nat-ext").textContent = nat?.external_v4 || (nic?.ipv6 ? "IPv6公网直通" : "暂无外网映射");
+    $("ov-nat-ext").textContent = nat?.external_v4 || (nicV6 ? "IPv6公网直通" : "待STUN探测");
     $("ov-nat-kind").textContent = natLabel;
     $("ov-relay-mode").textContent = formatRelayMode(cfg.node?.relay_mode);
 
-    const s5Addr = st?.socks5_listen || cfg.socks5?.listen || "已关闭";
+    const s5Addr = st?.socks5_listen || cfg.socks5?.listen || "网关已关闭";
     $("ov-socks5-addr").textContent = s5Addr;
 
     const vd = st?.virtual_dns;
@@ -514,126 +643,437 @@
     if (vdnsBadge) {
       if (vd?.active) {
         vdnsBadge.className = "tag tag-ok";
-        vdnsBadge.textContent = `原生直通 (${vd.interface_name || "IPv6"})`;
-        vdnsBadge.title = `纯IPv6 ULA子网 ${vd.ula_subnet || ""}，任意软件可直接访问 <别名>.xlink:端口`;
+        vdnsBadge.textContent = `ULA直通 (${vd.interface_name || "TUN"})`;
+        vdnsBadge.title = `RFC 4193纯IPv6虚拟网卡已激活，全系统支持 <节点>.xlink:任意端口 原生直连`;
       } else if (vd?.enabled && vd?.privilege_required) {
         vdnsBadge.className = "tag tag-warn";
-        vdnsBadge.textContent = "待授权直通";
-        vdnsBadge.title = "请在服务与设置页点击授权启用直通，当前仍可通过网关访问";
+        vdnsBadge.textContent = "ULA待提权";
+        vdnsBadge.title = "请在服务与设置页点击授权启用直通";
       } else {
         vdnsBadge.className = "tag";
-        vdnsBadge.textContent = "*.xlink 网关";
-        vdnsBadge.title = "通过上方本地SOCKS5/HTTP网关访问 <别名>.xlink，或在设置中开启系统原生直通";
+        vdnsBadge.textContent = "SOCKS5/HTTP网关";
+        vdnsBadge.title = "可在服务与设置页开启纯IPv6 ULA系统原生域名直通";
       }
-    }
-
-    const ulaByAlias = new Map();
-    if (vd?.peer_mappings) {
-      vd.peer_mappings.forEach((m) => ulaByAlias.set(m.alias, m.ula_ipv6));
     }
 
     const totalMappings = countTotalConfigMappings(cfg);
-    $("btn-goto-mappings").textContent = `${totalMappings}条映射`;
+    $("btn-goto-mappings").textContent = `${totalMappings}条端口转发`;
 
-    //渲染对等节点实时状态表
-    const peersList = buildMergedPeerRows(cfg, st);
-    const emptyEl = $("ov-peers-empty");
-    const tableWrap = $("ov-peers-table-wrap");
-    const tbody = $("ov-peers-tbody");
+    //构建并渲染Overlay网络组列表与交互式拓扑画布
+    const networks = buildOverlayNetworksViewModel(cfg, st);
+    renderTopologyWorkspace(networks, localName, nicName, nicV4, bindText, vd);
+  }
 
-    if (peersList.length === 0) {
-      emptyEl.classList.remove("hidden");
-      tableWrap.classList.add("hidden");
-      tbody.innerHTML = "";
-      return;
+  function renderTopologyWorkspace(networks, localName, nicName, nicV4, bindText, vd) {
+    $("ov-net-count").textContent = String(networks.length);
+
+    if (
+      appState.selectedNetworkId !== "__all__" &&
+      !networks.some((n) => n.id === appState.selectedNetworkId)
+    ) {
+      appState.selectedNetworkId = "__all__";
     }
 
-    emptyEl.classList.add("hidden");
-    tableWrap.classList.remove("hidden");
-    tbody.innerHTML = peersList
-      .map((p) => {
-        const domain = `${p.alias}.xlink`;
-        const ulaIp = ulaByAlias.get(p.alias.toLowerCase());
-        const domainTitle = ulaIp
-          ? `点击复制虚拟域名 (原生IPv6 ULA: ${ulaIp})`
-          : "点击复制虚拟域名";
-        const addrInfo = formatTransportAddr(p.selected_addr);
-        const addrHtml = addrInfo.isEmpty
-          ? `<span class="addr-code addr-muted">-</span>`
-          : `<code class="addr-code" title="${escapeHtml(addrInfo.full)}">${escapeHtml(addrInfo.display)}</code>`;
-        const rttHtml =
-          p.rtt_ms != null
-            ? `<span class="metric-inline"><span class="metric-num">${p.rtt_ms.toFixed(1)}</span><span class="metric-unit">ms</span></span>`
-            : `<span class="addr-muted">-</span>`;
-        const mtuHtml =
-          p.max_datagram_mtu != null
-            ? `<span class="metric-inline"><span class="metric-num">${p.max_datagram_mtu}</span><span class="metric-unit">B</span></span>`
-            : `<span class="addr-muted">-</span>`;
-        const rateHtml = p.connected
-          ? `<span class="rate-inline"><span class="rate-dir">↑</span><span class="metric-num">${p.tx_mbps.toFixed(2)}</span><span class="rate-sep">/</span><span class="rate-dir">↓</span><span class="metric-num">${p.rx_mbps.toFixed(2)}</span><span class="metric-unit">Mbps</span></span>`
-          : `<span class="addr-muted">-</span>`;
+    const totalPeers = networks.reduce((acc, n) => acc + n.members.length, 0);
+    const totalOnline = networks.reduce((acc, n) => acc + n.online_peers, 0);
+
+    //1.渲染左侧Overlay网络组目录
+    const listEl = $("ov-network-list");
+    const allCardHtml = `
+      <div class="net-group-card ${appState.selectedNetworkId === "__all__" ? "is-selected" : ""}" data-select-net="__all__">
+        <div class="net-card-top">
+          <span class="net-card-title">全部Overlay拓扑视图</span>
+          <span class="tag">${networks.length}个组</span>
+        </div>
+        <div class="net-card-stats">
+          <span>加入网络组 ${networks.length}</span>
+          <span>在线对端 ${totalOnline} / ${totalPeers}</span>
+        </div>
+      </div>
+    `;
+
+    const cardsHtml = networks
+      .map((net) => {
+        const isSel = appState.selectedNetworkId === net.id;
+        const [authLabel, authCls] = formatAuthModeLabel(net.auth_mode);
+        const stateBadge = !net.enabled
+          ? `<span class="tag tag-warn">已停用</span>`
+          : `<span class="tag ${authCls}">${authLabel}</span>`;
+        const discText = net.discovered_peers > 0 ? ` (含发现${net.discovered_peers})` : "";
         return `
-          <tr>
-            <td>
-              <div class="peer-cell">
-                <strong class="peer-alias">${escapeHtml(p.alias)}</strong>
-                <span class="peer-subid" title="${escapeHtml(p.peer_id)}">${escapeHtml(shortId(p.peer_id))}</span>
-              </div>
-            </td>
-            <td>
-              <button type="button" class="domain-chip" data-copy-domain="${escapeHtml(domain)}" title="${escapeHtml(domainTitle)}">${escapeHtml(domain)}</button>
-            </td>
-            <td>${formatPathBadge(p.path_kind, p.connected)}</td>
-            <td>${addrHtml}</td>
-            <td>${rttHtml}</td>
-            <td>${mtuHtml}</td>
-            <td>${rateHtml}</td>
-            <td class="col-right">
-              <div class="inline-actions" style="justify-content:flex-end">
-                <button type="button" class="btn btn-secondary btn-xs" data-quick-ping="${escapeHtml(p.alias)}">测延迟</button>
-                <button type="button" class="btn btn-secondary btn-xs" data-quick-bench="${escapeHtml(p.alias)}">跑带宽</button>
-              </div>
-            </td>
-          </tr>
+          <div class="net-group-card ${isSel ? "is-selected" : ""}" data-select-net="${escapeHtml(net.id)}">
+            <div class="net-card-top">
+              <span class="net-card-title" title="${escapeHtml(net.name)}">${escapeHtml(net.name)}</span>
+              ${stateBadge}
+            </div>
+            <div class="net-card-addr" title="Network ID与虚拟ULA子网">ID: ${escapeHtml(net.id)} | ${escapeHtml(net.ula_subnet)}</div>
+            <div class="net-card-stats">
+              <code>${escapeHtml(net.dns_zone)}</code>
+              <span>在线 ${net.online_peers}/${net.members.length} 对端${escapeHtml(discText)}</span>
+            </div>
+            <div class="net-card-actions">
+              <button type="button" class="btn btn-secondary btn-xs" data-net-add-peer="${escapeHtml(net.id)}">+加节点</button>
+              <button type="button" class="btn btn-secondary btn-xs" data-net-invite="${escapeHtml(net.id)}">邀请码</button>
+              <button type="button" class="btn btn-secondary btn-xs" data-net-edit="${escapeHtml(net.id)}">配置组</button>
+            </div>
+          </div>
         `;
       })
       .join("");
+
+    listEl.innerHTML = allCardHtml + cardsHtml;
+
+    //2.更新主舞台顶栏作用域信息
+    const visibleNets =
+      appState.selectedNetworkId === "__all__"
+        ? networks
+        : networks.filter((n) => n.id === appState.selectedNetworkId);
+    const activeSingleNet = visibleNets.length === 1 ? visibleNets[0] : networks[0];
+
+    if (appState.selectedNetworkId === "__all__") {
+      $("topo-scope-title").textContent = `全部Overlay网络拓扑 (${networks.length}个网络组)`;
+      const firstSub = networks[0]?.ula_subnet || "fd00::/48";
+      const umbrella = firstSub.includes("::")
+        ? `${firstSub.split(":").slice(0, 3).join(":")}::/48`
+        : firstSub;
+      $("topo-scope-subnet").textContent = `ULA地址池: ${umbrella}`;
+      $("topo-scope-dns").textContent = "DNS根域: *.xlink";
+    } else if (activeSingleNet) {
+      $("topo-scope-title").textContent = `${activeSingleNet.name} [${activeSingleNet.id}]`;
+      $("topo-scope-subnet").textContent = `ULA子网: ${activeSingleNet.ula_subnet}`;
+      $("topo-scope-dns").textContent = `DNS域: ${activeSingleNet.dns_zone}`;
+    }
+
+    //校准当前选中拓扑节点默认目标
+    const allVisibleMembers = [];
+    visibleNets.forEach((n) => {
+      n.members.forEach((m) => allVisibleMembers.push({ net: n, member: m }));
+    });
+    if (!appState.selectedTopoTarget) {
+      if (allVisibleMembers.length > 0) {
+        appState.selectedTopoTarget = {
+          kind: "peer",
+          alias: allVisibleMembers[0].member.alias,
+          networkId: allVisibleMembers[0].net.id,
+        };
+      } else {
+        appState.selectedTopoTarget = { kind: "local" };
+      }
+    } else if (appState.selectedTopoTarget.kind === "peer") {
+      const stillVisible = allVisibleMembers.some(
+        (x) =>
+          x.member.alias === appState.selectedTopoTarget.alias &&
+          x.net.id === appState.selectedTopoTarget.networkId
+      );
+      if (!stillVisible) {
+        appState.selectedTopoTarget =
+          allVisibleMembers.length > 0
+            ? {
+                kind: "peer",
+                alias: allVisibleMembers[0].member.alias,
+                networkId: allVisibleMembers[0].net.id,
+              }
+            : { kind: "local" };
+      }
+    }
+
+    //3.渲染三列混合SVG+DOM网络拓扑图(左:本机端点Hub -> 中:SVG动态贝塞尔隧道 -> 右:Overlay网络组容器与对等节点)
+    const isLocalSelected = appState.selectedTopoTarget?.kind === "local";
+    const localUlaDisplay = activeSingleNet?.local_ula || vd?.local_ula || "未激活ULA";
+    const ingressMode = vd?.active
+      ? `${vd.interface_name} (纯IPv6 ULA直通)`
+      : `SOCKS5 ${appState.status?.socks5_listen || appState.config.socks5?.listen || "已关闭"}`;
+
+    const hubHtml = `
+      <div class="topo-hub-col">
+        <article id="topo-local-hub" class="topo-local-card ${isLocalSelected ? "is-selected" : ""}" data-select-local="1">
+          <div class="topo-peer-head">
+            <span class="topo-node-role">本机端点 / LOCAL ENDPOINT</span>
+            <span class="tag ${appState.mode === "stopped" ? "tag-warn" : "tag-ok"}">${appState.mode === "stopped" ? "离线" : "在线"}</span>
+          </div>
+          <div class="topo-node-title" title="${escapeHtml(localName)}">${escapeHtml(localName)}</div>
+          <div class="topo-node-kv">
+            <span title="物理出口接口与监听端点">Underlay: ${escapeHtml(nicName)} (${escapeHtml(nicV4)})</span>
+            <span>Listen: ${escapeHtml(bindText)}</span>
+            <span title="${escapeHtml(localUlaDisplay)}">ULA: ${escapeHtml(localUlaDisplay)}</span>
+            <span>Ingress: ${escapeHtml(ingressMode)}</span>
+          </div>
+          <span id="topo-hub-port" class="topo-port-dot topo-port-right ${totalOnline > 0 ? "is-direct" : "is-idle"}"></span>
+        </article>
+      </div>
+    `;
+
+    const groupsHtml = visibleNets
+      .map((net) => {
+        const [authLabel, authCls] = formatAuthModeLabel(net.auth_mode);
+        const peersHtml = net.members
+          .map((m) => {
+            const isPeerSel =
+              appState.selectedTopoTarget?.kind === "peer" &&
+              appState.selectedTopoTarget.alias === m.alias &&
+              appState.selectedTopoTarget.networkId === net.id;
+            const portCls =
+              m.connected && m.path_kind.startsWith("DIRECT")
+                ? "is-direct"
+                : m.connected && m.path_kind === "RELAY"
+                ? "is-relay"
+                : "is-idle";
+
+            let roleTag = `<span class="mini-chip">Peer</span>`;
+            if (m.role === "inbound") {
+              roleTag = `<span class="mini-chip" title="对端主动连入并经MeshSync上报身份">入站对端</span>`;
+            } else if (m.role === "discovered") {
+              roleTag = `<span class="tag tag-warn" title="经由同组节点MeshSync自动发现">同组发现</span>`;
+            }
+
+            const pathBadge =
+              m.role === "discovered"
+                ? `<span class="tag tag-warn">经 ${escapeHtml(m.via_peer || "同组节点")} 发现</span>`
+                : formatPathBadge(m.path_kind, m.connected);
+
+            const addrInfo = formatTransportAddr(m.selected_addr);
+            const underlayText = m.role === "discovered"
+              ? `尚未直连 (可一键固化入组)`
+              : addrInfo.isEmpty
+              ? `PubKey: ${shortId(m.peer_id)}`
+              : `Underlay: ${addrInfo.display}`;
+            const metricText = m.connected
+              ? `RTT ${m.rtt_ms != null ? `${m.rtt_ms.toFixed(1)}ms` : "-"} | ↑${m.tx_mbps.toFixed(2)} ↓${m.rx_mbps.toFixed(2)} Mbps`
+              : m.forward_count || m.route_count
+              ? `转发${m.forward_count} | 路由${m.route_count}`
+              : `ID ${shortId(m.peer_id)}`;
+
+            return `
+              <article class="topo-peer-card ${isPeerSel ? "is-selected" : ""}"
+                data-topo-peer="${escapeHtml(m.alias)}"
+                data-topo-net="${escapeHtml(net.id)}">
+                <span class="topo-port-dot topo-port-left ${portCls}"
+                  data-peer-port="${escapeHtml(net.id)}::${escapeHtml(m.alias)}"
+                  data-link-connected="${m.connected ? "1" : "0"}"
+                  data-link-kind="${escapeHtml(m.path_kind)}"
+                  data-link-rtt="${m.rtt_ms != null ? m.rtt_ms.toFixed(1) : ""}"></span>
+                <div class="topo-peer-head">
+                  <div class="topo-peer-name-group">
+                    <strong class="topo-peer-alias">${escapeHtml(m.alias)}</strong>
+                    ${roleTag}
+                  </div>
+                  ${pathBadge}
+                </div>
+                <div class="topo-peer-addrs">
+                  <button type="button" class="domain-chip" data-copy-domain="${escapeHtml(m.domain)}" title="点击复制虚拟FQDN">${escapeHtml(m.domain)}</button>
+                  ${
+                    m.ula_ipv6
+                      ? `<code class="mini-chip mono-chip" title="RFC 4193虚拟IPv6地址">${escapeHtml(m.ula_ipv6)}</code>`
+                      : ""
+                  }
+                </div>
+                <div class="topo-peer-foot">
+                  <span title="${escapeHtml(addrInfo.full || m.peer_id)}">${escapeHtml(underlayText)}</span>
+                  <span>${escapeHtml(metricText)}</span>
+                </div>
+              </article>
+            `;
+          })
+          .join("");
+
+        return `
+          <section class="topo-group-zone ${!net.enabled ? "is-disabled" : ""}">
+            <div class="topo-zone-head">
+              <div class="topo-zone-title-wrap">
+                <span class="topo-zone-name">${escapeHtml(net.name)}</span>
+                <code class="mini-chip mono-chip">${escapeHtml(net.id)}</code>
+                <code class="mini-chip mono-chip" title="该Overlay网络组独立RFC 4193 ULA /64子网">${escapeHtml(net.ula_subnet)}</code>
+                <code class="mini-chip mono-chip">${escapeHtml(net.dns_zone)}</code>
+                <span class="tag ${authCls}">${authLabel}</span>
+              </div>
+              <div class="inline-actions">
+                <button type="button" class="chip-btn" data-net-invite="${escapeHtml(net.id)}">复制邀请码</button>
+                <button type="button" class="chip-btn" data-net-edit="${escapeHtml(net.id)}">配置组</button>
+              </div>
+            </div>
+            <div class="topo-zone-peers">
+              ${peersHtml}
+              <button type="button" class="topo-add-slot" data-zone-add-peer="${escapeHtml(net.id)}">+ 添加对等节点至 [${escapeHtml(net.name)}]</button>
+            </div>
+          </section>
+        `;
+      })
+      .join("");
+
+    $("topo-nodes-layer").innerHTML =
+      hubHtml + `<div class="topo-spacer-col"></div><div class="topo-groups-col">${groupsHtml}</div>`;
+
+    renderTopologyInspector(networks, localName, bindText, vd);
+    ensureTopologyResizeObserver();
+    requestAnimationFrame(drawTopologySvgLinks);
   }
 
-  function buildMergedPeerRows(cfg, st) {
-    const liveByAlias = new Map();
-    if (st?.peers) {
-      st.peers.forEach((p) => liveByAlias.set(p.alias, p));
+  function renderTopologyInspector(networks, localName, bindText, vd) {
+    const bar = $("topo-inspector-bar");
+    if (!bar) return;
+
+    const sel = appState.selectedTopoTarget;
+    if (!sel || sel.kind === "local") {
+      const nodeId = appState.status?.node_id || "";
+      bar.innerHTML = `
+        <div class="inspector-meta">
+          <span class="inspector-title">已选本机端点: ${escapeHtml(localName)}</span>
+          <code class="mini-chip mono-chip" title="${escapeHtml(nodeId)}">Ed25519: ${escapeHtml(shortId(nodeId))}</code>
+          <code class="mini-chip mono-chip">${escapeHtml(bindText)}</code>
+          ${
+            vd?.active
+              ? `<span class="tag tag-ok">纯IPv6 ULA直通已激活 (${escapeHtml(vd.interface_name || "TUN")})</span>`
+              : `<span class="tag">纯用户态网关模式</span>`
+          }
+        </div>
+        <div class="inline-actions">
+          <button type="button" class="btn btn-secondary btn-xs" data-insp-copy-ticket="1">复制本机凭证</button>
+          <button type="button" class="btn btn-secondary btn-xs" data-insp-open-create-net="1">+ 创建Overlay网络组</button>
+          <button type="button" class="btn btn-secondary btn-xs" data-insp-goto-settings="1">编辑本机网络与ULA设置</button>
+        </div>
+      `;
+      return;
     }
-    const rows = [];
-    const seen = new Set();
-    Object.entries(cfg.peers || {}).forEach(([alias, pcfg]) => {
-      seen.add(alias);
-      const live = liveByAlias.get(alias);
-      if (live) {
-        rows.push(live);
-      } else {
-        rows.push({
-          alias,
-          peer_id: pcfg.id || (pcfg.ticket ? "凭证节点" : "-"),
-          connected: false,
-          path_kind: "IDLE",
-          selected_addr: null,
-          rtt_ms: null,
-          max_datagram_mtu: null,
-          tx_mbps: 0,
-          rx_mbps: 0,
-        });
-      }
-    });
-    if (st?.peers) {
-      st.peers.forEach((p) => {
-        if (!seen.has(p.alias)) {
-          rows.push(p);
+
+    const net = networks.find((n) => n.id === sel.networkId) || networks[0];
+    const member = net?.members.find((m) => m.alias === sel.alias);
+    if (!net || !member) {
+      appState.selectedTopoTarget = { kind: "local" };
+      renderTopologyInspector(networks, localName, bindText, vd);
+      return;
+    }
+
+    if (member.role === "discovered" || member.role === "inbound") {
+      const roleDesc = member.role === "discovered" ? "同组MeshSync发现节点" : "入站连接对端";
+      bar.innerHTML = `
+        <div class="inspector-meta">
+          <span class="inspector-title">${escapeHtml(roleDesc)}: ${escapeHtml(member.alias)}</span>
+          <span class="tag">所属组: ${escapeHtml(net.name)} (${escapeHtml(net.id)})</span>
+          <code class="mini-chip mono-chip">${escapeHtml(shortId(member.peer_id))}</code>
+        </div>
+        <div class="inline-actions">
+          ${
+            member.connected
+              ? `<button type="button" class="btn btn-secondary btn-xs" data-quick-ping="${escapeHtml(member.peer_id)}">测延迟</button>`
+              : ""
+          }
+          <button type="button" class="btn btn-primary btn-xs"
+            data-adopt-alias="${escapeHtml(member.alias)}"
+            data-adopt-id="${escapeHtml(member.ticket || member.peer_id)}"
+            data-adopt-net="${escapeHtml(net.id)}">固化至 [${escapeHtml(net.name)}] 通讯录</button>
+        </div>
+      `;
+      return;
+    }
+
+    bar.innerHTML = `
+      <div class="inspector-meta">
+        <span class="inspector-title">对等节点: ${escapeHtml(member.alias)}</span>
+        <span class="tag">组: ${escapeHtml(net.name)} (${escapeHtml(net.id)})</span>
+        <button type="button" class="domain-chip" data-copy-domain="${escapeHtml(member.domain)}">${escapeHtml(member.domain)}</button>
+        ${
+          member.ula_ipv6
+            ? `<button type="button" class="chip-btn mono-chip" data-copy-ula="${escapeHtml(member.ula_ipv6)}" title="点击复制节点ULA IPv6地址">${escapeHtml(member.ula_ipv6)}</button>`
+            : ""
         }
-      });
+        <span class="meta-note">MTU ${member.max_datagram_mtu ?? "-"} B | 端口转发 ${member.forward_count} 条 | 子网路由 ${member.route_count} 条</span>
+      </div>
+      <div class="inline-actions">
+        <button type="button" class="btn btn-secondary btn-xs" data-quick-ping="${escapeHtml(member.alias)}">测延迟</button>
+        <button type="button" class="btn btn-secondary btn-xs" data-quick-bench="${escapeHtml(member.alias)}">带宽压测</button>
+        <button type="button" class="btn btn-secondary btn-xs" data-insp-port-fwd="${escapeHtml(member.alias)}">端口转发</button>
+        <button type="button" class="btn btn-secondary btn-xs" data-qp-edit="${escapeHtml(member.alias)}">编辑节点</button>
+        <button type="button" class="btn btn-danger-outline btn-xs" data-qp-delete="${escapeHtml(member.alias)}">移除</button>
+      </div>
+    `;
+  }
+
+  function ensureTopologyResizeObserver() {
+    if (appState.topoObserverReady) return;
+    appState.topoObserverReady = true;
+    window.addEventListener("resize", () => requestAnimationFrame(drawTopologySvgLinks));
+    const scrollBox = $("topo-canvas-scroll");
+    if (scrollBox) {
+      scrollBox.addEventListener("scroll", () => requestAnimationFrame(drawTopologySvgLinks));
     }
-    return rows;
+    if (typeof ResizeObserver === "function" && $("topo-stage-inner")) {
+      const ro = new ResizeObserver(() => requestAnimationFrame(drawTopologySvgLinks));
+      ro.observe($("topo-stage-inner"));
+    }
+  }
+
+  //根据本机端点与各Overlay网络组内对等节点的实时DOM锚点坐标绘制三次贝塞尔拓扑连线与链路指标胶囊
+  function drawTopologySvgLinks() {
+    const svg = $("topo-svg-layer");
+    const stage = $("topo-stage-inner");
+    const hubPort = $("topo-hub-port");
+    if (!svg || !stage || !hubPort) return;
+
+    const stageRect = stage.getBoundingClientRect();
+    if (stageRect.width <= 0 || stageRect.height <= 0) return;
+
+    svg.setAttribute("viewBox", `0 0 ${stageRect.width} ${stageRect.height}`);
+    svg.setAttribute("width", String(stageRect.width));
+    svg.setAttribute("height", String(stageRect.height));
+
+    const hubRect = hubPort.getBoundingClientRect();
+    const x1 = hubRect.left + hubRect.width / 2 - stageRect.left;
+    const y1 = hubRect.top + hubRect.height / 2 - stageRect.top;
+
+    const peerPorts = stage.querySelectorAll("[data-peer-port]");
+    if (peerPorts.length === 0) {
+      svg.innerHTML = "";
+      return;
+    }
+
+    const parts = [];
+    peerPorts.forEach((portEl) => {
+      const pr = portEl.getBoundingClientRect();
+      const x2 = pr.left + pr.width / 2 - stageRect.left;
+      const y2 = pr.top + pr.height / 2 - stageRect.top;
+      const dx = Math.max(54, (x2 - x1) * 0.48);
+      const cx1 = x1 + dx;
+      const cx2 = x2 - dx;
+      const d = `M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${cx1.toFixed(1)} ${y1.toFixed(1)}, ${cx2.toFixed(1)} ${y2.toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}`;
+
+      const connected = portEl.dataset.linkConnected === "1";
+      const kind = portEl.dataset.linkKind || "IDLE";
+      const rtt = portEl.dataset.linkRtt || "";
+
+      let pathCls = "topo-link-idle";
+      let pillCls = "";
+      let labelText = kind === "DISCOVERED" ? "同组发现" : "IDLE";
+
+      if (connected && kind.startsWith("DIRECT")) {
+        pathCls = "topo-link-direct";
+        pillCls = "is-direct";
+        const vTag = kind === "DIRECT_IPV6" ? "QUIC v6" : "QUIC v4";
+        labelText = rtt ? `${vTag} ${rtt}ms` : vTag;
+      } else if (connected && kind === "RELAY") {
+        pathCls = "topo-link-relay";
+        pillCls = "is-relay";
+        labelText = rtt ? `RELAY ${rtt}ms` : "RELAY";
+      }
+
+      parts.push(`<path class="topo-link-path ${pathCls}" d="${d}" />`);
+      if (connected && pathCls === "topo-link-direct") {
+        parts.push(`<path class="topo-link-pulse" d="${d}" />`);
+      }
+
+      //三次贝塞尔中点(t=0.5)放置水平链路状态与RTT胶囊
+      const mx = 0.125 * x1 + 0.375 * cx1 + 0.375 * cx2 + 0.125 * x2;
+      const my = 0.125 * y1 + 0.375 * y1 + 0.375 * y2 + 0.125 * y2;
+      const pillW = Math.max(66, labelText.length * 6.7 + 16);
+      const pillH = 19;
+      parts.push(
+        `<g transform="translate(${mx.toFixed(1)}, ${my.toFixed(1)})">` +
+          `<rect class="topo-link-pill-bg ${pillCls}" x="${(-pillW / 2).toFixed(1)}" y="${(-pillH / 2).toFixed(1)}" width="${pillW.toFixed(1)}" height="${pillH}" />` +
+          `<text class="topo-link-pill-text ${pillCls}" x="0" y="0">${escapeHtml(labelText)}</text>` +
+        `</g>`
+      );
+    });
+
+    svg.innerHTML = parts.join("");
   }
 
   function countTotalConfigMappings(cfg) {
@@ -649,6 +1089,13 @@
     const entries = Object.entries(peersObj);
     $("peer-count-badge").textContent = String(entries.length);
 
+    populateNetworkSelectOptions(
+      $("select-peer-network"),
+      $("select-peer-network")?.value || "default"
+    );
+    const nets = buildOverlayNetworksViewModel(appState.config, appState.status);
+    const netNameMap = new Map(nets.map((n) => [n.id, n.name]));
+
     const bookEl = $("peer-book-list");
     if (entries.length === 0) {
       bookEl.innerHTML = `<div class="empty-box"><p class="empty-title">尚未添加对等节点，请在右侧填写别名与连接凭证</p></div>`;
@@ -656,6 +1103,8 @@
       bookEl.innerHTML = entries
         .map(([alias, pcfg]) => {
           const idSource = pcfg.ticket ? "xlk1连接凭证" : shortId(pcfg.id || "");
+          const nid = normalizeNetworkId(pcfg.network || "default");
+          const netLabel = netNameMap.get(nid) || nid;
           const routeCount = pcfg.routes?.length || 0;
           const fwdCount = (pcfg.forwards?.length || 0) + (pcfg.reverse_forwards?.length || 0);
           return `
@@ -664,8 +1113,9 @@
                 <div class="list-row-title">
                   <span>${escapeHtml(alias)}</span>
                   <span class="tag">${escapeHtml(alias)}.xlink</span>
+                  <span class="mini-chip">组: ${escapeHtml(netLabel)}</span>
                 </div>
-                <div class="list-row-sub">${escapeHtml(idSource)} | 子网路由${routeCount}条 | 端口映射${fwdCount}条</div>
+                <div class="list-row-sub">${escapeHtml(idSource)} | 子网路由${routeCount}条 | 端口转发${fwdCount}条</div>
               </div>
               <div class="inline-actions">
                 <button type="button" class="btn btn-secondary btn-xs" data-edit-peer="${escapeHtml(alias)}">编辑</button>
@@ -1078,7 +1528,7 @@
       behind_count: 0,
       releases: [],
       repo: appState.config?.update?.repo || "Xy718/xlink",
-      auth_source: "none",
+      auth_source: "public",
       has_custom_token: false,
       gh_installed: false,
       gh_login_phase: "idle",
@@ -1227,7 +1677,7 @@
       errBox.classList.add("hidden");
     }
 
-    //GitHub更新源鉴权状态折叠面板
+    //GitHub更新源鉴权状态折叠面板(公开仓库正常拉取时隐藏，仅在私有仓库或鉴权/限流异常时按需显示)
     const authBadge = $("upd-auth-badge");
     const authMap = {
       gh_cli: ["GitHub CLI已授权", "tag tag-ok"],
@@ -1241,11 +1691,20 @@
     authBadge.textContent = authLabel;
 
     const authFold = $("upd-auth-fold");
-    if (
-      !appState.authFoldAutoOpened &&
-      combinedErr &&
-      (u.auth_source === "none" || u.auth_source === "public" || combinedErr.includes("401") || combinedErr.includes("404"))
-    ) {
+    const isAuthOrRateError =
+      Boolean(u.gh_login_error) ||
+      /401|403|404|429|私有仓库|访问凭证|访问令牌|限流|权限不足/i.test(combinedErr);
+    const isPrivateAuthed =
+      u.auth_source === "custom_token" ||
+      u.auth_source === "env_token" ||
+      u.auth_source === "gh_cli";
+    const ghLoginActive = Boolean(u.gh_login_phase && u.gh_login_phase !== "idle");
+    const showAuthFold = Boolean(isAuthOrRateError || isPrivateAuthed || ghLoginActive);
+
+    authFold.classList.toggle("hidden", !showAuthFold);
+    if (!showAuthFold) {
+      authFold.open = false;
+    } else if (!appState.authFoldAutoOpened && isAuthOrRateError) {
       authFold.open = true;
       appState.authFoldAutoOpened = true;
     }
@@ -1631,12 +2090,10 @@
       switchMainView("peers");
       document.querySelector('[data-subview="port-mappings"]').click();
     });
-    $("btn-ov-add-peer").addEventListener("click", () => {
-      switchMainView("peers");
-      document.querySelector('[data-subview="peers-book"]').click();
-      $("input-peer-alias").focus();
+    $("btn-ov-edit-local").addEventListener("click", () => {
+      switchMainView("settings");
+      $("set-node-name").focus();
     });
-    $("btn-empty-add-peer").addEventListener("click", () => $("btn-ov-add-peer").click());
     $("btn-ov-doctor").addEventListener("click", () => {
       switchMainView("diagnostics");
       $("btn-run-doctor").click();
@@ -1675,27 +2132,527 @@
       }
     });
 
-    //总览表格事件代理(复制虚拟域名/快捷Ping/快捷压测)
-    $("ov-peers-tbody").addEventListener("click", (e) => {
+    //Overlay网络组弹窗与首页直达节点管理辅助函数
+    function switchNetModalTab(tabMode) {
+      document.querySelectorAll("[data-net-tab]").forEach((b) =>
+        b.classList.toggle("is-active", b.dataset.netTab === tabMode)
+      );
+      $("form-network-group").classList.toggle("hidden", tabMode !== "create");
+      $("form-join-network").classList.toggle("hidden", tabMode !== "join");
+    }
+
+    function openNetworkModal(mode, networkIdToEdit = null) {
+      $("modal-network").classList.remove("hidden");
+      if (mode === "join") {
+        $("modal-network-title").textContent = "凭邀请码加入Overlay网络组";
+        $("net-modal-tabs").classList.remove("hidden");
+        switchNetModalTab("join");
+        $("input-net-invite").value = "";
+        $("hint-net-invite-preview").className = "field-feedback";
+        $("hint-net-invite-preview").textContent = "自动导入网络组名称、PSK鉴权密钥与引导对等节点";
+        $("input-net-invite").focus();
+        return;
+      }
+
+      switchNetModalTab("create");
+      if (networkIdToEdit) {
+        const nid = normalizeNetworkId(networkIdToEdit);
+        appState.editingNetworkId = nid;
+        const nets = buildOverlayNetworksViewModel(appState.config, appState.status);
+        const live = nets.find((n) => n.id === nid);
+        const rawCfg = appState.config.networks?.[nid] || {};
+        $("modal-network-title").textContent = `配置Overlay网络组 [${nid}]`;
+        $("net-modal-tabs").classList.add("hidden");
+        $("input-net-id").value = nid;
+        $("input-net-id").disabled = true;
+        $("input-net-name").value = rawCfg.name || live?.name || (nid === "default" ? "默认Overlay网络" : nid);
+        $("input-net-ula").value = rawCfg.ula_subnet || "";
+        $("input-net-token").value = rawCfg.token || "";
+        $("input-net-token").type = "password";
+        $("btn-toggle-net-tok-vis").textContent = "显示";
+        $("input-net-enabled").checked = rawCfg.enabled !== false;
+        $("btn-delete-net").classList.toggle("hidden", nid === "default");
+      } else {
+        appState.editingNetworkId = null;
+        $("modal-network-title").textContent = "创建Overlay网络组";
+        $("net-modal-tabs").classList.remove("hidden");
+        $("form-network-group").reset();
+        $("input-net-id").disabled = false;
+        $("input-net-enabled").checked = true;
+        $("input-net-token").type = "password";
+        $("btn-toggle-net-tok-vis").textContent = "显示";
+        $("btn-delete-net").classList.add("hidden");
+        $("input-net-id").focus();
+      }
+      $("input-net-id").dispatchEvent(new Event("input"));
+    }
+
+    function closeNetworkModal() {
+      $("modal-network").classList.add("hidden");
+    }
+
+    function openQuickPeerModal(opts = {}) {
+      const editAlias = opts.editAlias || null;
+      const defaultNet =
+        opts.networkId && opts.networkId !== "__all__"
+          ? opts.networkId
+          : appState.selectedNetworkId !== "__all__"
+          ? appState.selectedNetworkId
+          : "default";
+
+      appState.quickPeerEditingAlias = editAlias;
+      $("modal-quick-peer").classList.remove("hidden");
+      populateNetworkSelectOptions($("qp-network"), defaultNet);
+
+      if (editAlias && appState.config.peers?.[editAlias]) {
+        const pcfg = appState.config.peers[editAlias];
+        $("modal-qp-title").textContent = `编辑对等节点 [${editAlias}]`;
+        $("qp-alias").value = editAlias;
+        $("qp-network").value = normalizeNetworkId(pcfg.network || "default");
+        $("qp-id").value = pcfg.ticket || pcfg.id || "";
+        $("qp-routes").value = (pcfg.routes || []).join(", ");
+        $("qp-addrs").value = (pcfg.direct_addrs || []).join(", ");
+        $("qp-id").dispatchEvent(new Event("input"));
+        $("qp-alias").dispatchEvent(new Event("input"));
+      } else {
+        $("modal-qp-title").textContent = opts.prefillId
+          ? `固化同组节点至通讯录`
+          : "添加对等节点";
+        $("form-quick-peer").reset();
+        populateNetworkSelectOptions($("qp-network"), defaultNet);
+        $("qp-alias").value = opts.prefillAlias || "";
+        $("qp-id").value = opts.prefillId || "";
+        $("qp-domain-hint").className = "field-feedback";
+        $("qp-domain-hint").textContent = "保存后可通过 <别名>.xlink 直接访问该节点";
+        $("qp-ticket-hint").className = "field-feedback";
+        $("qp-ticket-hint").textContent = "支持纯公钥无中心DHT/Pkarr寻址或带Underlay坐标的离线凭证";
+        if (opts.prefillAlias) $("qp-alias").dispatchEvent(new Event("input"));
+        if (opts.prefillId) $("qp-id").dispatchEvent(new Event("input"));
+        $("qp-alias").focus();
+      }
+    }
+
+    function closeQuickPeerModal() {
+      $("modal-quick-peer").classList.add("hidden");
+    }
+
+    async function copyNetworkInviteCode(networkId) {
+      const nid = networkId && networkId !== "__all__" ? networkId : "default";
+      try {
+        const code = await invokeCmd("gui_export_network_invite", { networkId: nid });
+        await copyText(code, `网络组 [${nid}] 入组邀请凭证`);
+      } catch (err) {
+        showToast(String(err));
+      }
+    }
+
+    async function deletePeerByAlias(alias) {
+      const nextCfg = structuredClone(appState.config);
+      if (!nextCfg.peers?.[alias]) return;
+      delete nextCfg.peers[alias];
+      if (nextCfg.socks5?.default_peer === alias) {
+        nextCfg.socks5.default_peer = null;
+      }
+      try {
+        const payload = await invokeCmd("gui_apply_config", { config: nextCfg });
+        applyBootstrapPayload(payload);
+        showToast(`已移除对等节点 [${alias}]`);
+      } catch (err) {
+        showToast(String(err));
+      }
+    }
+
+    function jumpToQuickDiagAction(peerKey, actionBtnId) {
+      switchMainView("diagnostics");
+      const sel = $("select-diag-peer");
+      const hasOption = Array.from(sel.options).some((o) => o.value === peerKey);
+      if (hasOption) {
+        sel.value = peerKey;
+        $("input-diag-adhoc").classList.add("hidden");
+      } else {
+        sel.value = "__adhoc__";
+        $("input-diag-adhoc").classList.remove("hidden");
+        $("input-diag-adhoc").value = peerKey;
+      }
+      $(actionBtnId).click();
+    }
+
+    //首页左栏Overlay网络组列表事件代理
+    $("ov-network-list").addEventListener("click", (e) => {
+      const addBtn = e.target.closest("[data-net-add-peer]");
+      if (addBtn) {
+        e.stopPropagation();
+        openQuickPeerModal({ networkId: addBtn.dataset.netAddPeer });
+        return;
+      }
+      const invBtn = e.target.closest("[data-net-invite]");
+      if (invBtn) {
+        e.stopPropagation();
+        copyNetworkInviteCode(invBtn.dataset.netInvite);
+        return;
+      }
+      const editBtn = e.target.closest("[data-net-edit]");
+      if (editBtn) {
+        e.stopPropagation();
+        openNetworkModal("create", editBtn.dataset.netEdit);
+        return;
+      }
+      const card = e.target.closest("[data-select-net]");
+      if (card) {
+        appState.selectedNetworkId = card.dataset.selectNet;
+        renderOverview();
+      }
+    });
+
+    //首页顶栏按钮
+    $("btn-open-create-net").addEventListener("click", () => openNetworkModal("create"));
+    $("btn-open-join-net").addEventListener("click", () => openNetworkModal("join"));
+    $("btn-topo-add-peer").addEventListener("click", () => openQuickPeerModal());
+    $("btn-topo-copy-invite").addEventListener("click", () => {
+      const targetNet =
+        appState.selectedNetworkId !== "__all__"
+          ? appState.selectedNetworkId
+          : appState.selectedTopoTarget?.networkId || "default";
+      copyNetworkInviteCode(targetNet);
+    });
+    $("btn-topo-edit-net").addEventListener("click", () => {
+      const targetNet =
+        appState.selectedNetworkId !== "__all__"
+          ? appState.selectedNetworkId
+          : appState.selectedTopoTarget?.networkId || "default";
+      openNetworkModal("create", targetNet);
+    });
+
+    //首页拓扑画布与底栏检查器事件代理
+    $("topo-nodes-layer").addEventListener("click", (e) => {
       const domainBtn = e.target.closest("[data-copy-domain]");
       if (domainBtn) {
-        copyText(domainBtn.dataset.copyDomain, "虚拟域名");
+        e.stopPropagation();
+        copyText(domainBtn.dataset.copyDomain, "虚拟FQDN域名");
+        return;
+      }
+      const invBtn = e.target.closest("[data-net-invite]");
+      if (invBtn) {
+        e.stopPropagation();
+        copyNetworkInviteCode(invBtn.dataset.netInvite);
+        return;
+      }
+      const editNetBtn = e.target.closest("[data-net-edit]");
+      if (editNetBtn) {
+        e.stopPropagation();
+        openNetworkModal("create", editNetBtn.dataset.netEdit);
+        return;
+      }
+      const zoneAddBtn = e.target.closest("[data-zone-add-peer]");
+      if (zoneAddBtn) {
+        openQuickPeerModal({ networkId: zoneAddBtn.dataset.zoneAddPeer });
+        return;
+      }
+      const peerCard = e.target.closest("[data-topo-peer]");
+      if (peerCard) {
+        appState.selectedTopoTarget = {
+          kind: "peer",
+          alias: peerCard.dataset.topoPeer,
+          networkId: peerCard.dataset.topoNet,
+        };
+        renderOverview();
+        return;
+      }
+      const localCard = e.target.closest("[data-select-local]");
+      if (localCard) {
+        appState.selectedTopoTarget = { kind: "local" };
+        renderOverview();
+      }
+    });
+
+    $("topo-inspector-bar").addEventListener("click", (e) => {
+      const domainBtn = e.target.closest("[data-copy-domain]");
+      if (domainBtn) {
+        copyText(domainBtn.dataset.copyDomain, "虚拟FQDN域名");
+        return;
+      }
+      const ulaBtn = e.target.closest("[data-copy-ula]");
+      if (ulaBtn) {
+        copyText(ulaBtn.dataset.copyUla, "节点ULA IPv6地址");
+        return;
+      }
+      if (e.target.closest("[data-insp-copy-ticket]")) {
+        copyText(appState.status?.ticket, "本机连接凭证");
+        return;
+      }
+      if (e.target.closest("[data-insp-open-create-net]")) {
+        openNetworkModal("create");
+        return;
+      }
+      if (e.target.closest("[data-insp-goto-settings]")) {
+        switchMainView("settings");
+        return;
+      }
+      const adoptBtn = e.target.closest("[data-adopt-alias]");
+      if (adoptBtn) {
+        openQuickPeerModal({
+          networkId: adoptBtn.dataset.adoptNet,
+          prefillAlias: adoptBtn.dataset.adoptAlias,
+          prefillId: adoptBtn.dataset.adoptId,
+        });
         return;
       }
       const pingBtn = e.target.closest("[data-quick-ping]");
       if (pingBtn) {
-        switchMainView("diagnostics");
-        $("select-diag-peer").value = pingBtn.dataset.quickPing;
-        $("input-diag-adhoc").classList.add("hidden");
-        $("btn-run-ping").click();
+        jumpToQuickDiagAction(pingBtn.dataset.quickPing, "btn-run-ping");
         return;
       }
       const benchBtn = e.target.closest("[data-quick-bench]");
       if (benchBtn) {
-        switchMainView("diagnostics");
-        $("select-diag-peer").value = benchBtn.dataset.quickBench;
-        $("input-diag-adhoc").classList.add("hidden");
-        $("btn-run-bench").click();
+        jumpToQuickDiagAction(benchBtn.dataset.quickBench, "btn-run-bench");
+        return;
+      }
+      const fwdBtn = e.target.closest("[data-insp-port-fwd]");
+      if (fwdBtn) {
+        switchMainView("peers");
+        document.querySelector('[data-subview="port-mappings"]').click();
+        $("select-map-peer").value = fwdBtn.dataset.inspPortFwd;
+        $("input-map-listen").focus();
+        return;
+      }
+      const editPeerBtn = e.target.closest("[data-qp-edit]");
+      if (editPeerBtn) {
+        openQuickPeerModal({ editAlias: editPeerBtn.dataset.qpEdit });
+        return;
+      }
+      const delPeerBtn = e.target.closest("[data-qp-delete]");
+      if (delPeerBtn) {
+        deletePeerByAlias(delPeerBtn.dataset.qpDelete);
+      }
+    });
+
+    //Overlay网络组弹窗交互
+    document.querySelectorAll("[data-net-tab]").forEach((btn) => {
+      btn.addEventListener("click", () => switchNetModalTab(btn.dataset.netTab));
+    });
+    $("btn-close-net-x").addEventListener("click", closeNetworkModal);
+    $("btn-cancel-net").addEventListener("click", closeNetworkModal);
+    $("btn-cancel-join-net").addEventListener("click", closeNetworkModal);
+    $("modal-network").addEventListener("click", (e) => {
+      if (e.target === $("modal-network")) closeNetworkModal();
+    });
+
+    $("input-net-id").addEventListener("input", () => {
+      const slug = normalizeNetworkId($("input-net-id").value);
+      const zone = slug === "default" ? "*.xlink" : `*.${slug}.xlink`;
+      $("hint-net-dns-preview").textContent = `组专属DNS域: ${zone} (组内节点同时兼容 <别名>.xlink)`;
+    });
+
+    $("btn-gen-net-ula").addEventListener("click", async () => {
+      try {
+        const sub = await invokeCmd("gui_generate_ula_subnet");
+        $("input-net-ula").value = sub;
+      } catch (err) {
+        showToast(String(err));
+      }
+    });
+
+    $("btn-toggle-net-tok-vis").addEventListener("click", () => {
+      const inp = $("input-net-token");
+      const isPwd = inp.type === "password";
+      inp.type = isPwd ? "text" : "password";
+      $("btn-toggle-net-tok-vis").textContent = isPwd ? "隐藏" : "显示";
+    });
+
+    $("btn-gen-net-token").addEventListener("click", async () => {
+      const tok = await invokeCmd("gui_generate_token");
+      $("input-net-token").value = tok;
+      $("input-net-token").type = "text";
+      $("btn-toggle-net-tok-vis").textContent = "隐藏";
+    });
+
+    $("form-network-group").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const nid = normalizeNetworkId(appState.editingNetworkId || $("input-net-id").value);
+      const dispName = $("input-net-name").value.trim() || nid;
+      const ulaVal = $("input-net-ula").value.trim();
+      const tokVal = $("input-net-token").value.trim();
+      const enabled = $("input-net-enabled").checked;
+
+      const nextCfg = structuredClone(appState.config);
+      nextCfg.networks = nextCfg.networks || {};
+      nextCfg.networks[nid] = {
+        name: dispName,
+        ula_subnet: ulaVal || null,
+        token: tokVal || null,
+        enabled,
+      };
+
+      const btn = $("btn-save-net");
+      btn.disabled = true;
+      try {
+        const payload = await invokeCmd("gui_apply_config", { config: nextCfg });
+        appState.selectedNetworkId = nid;
+        applyBootstrapPayload(payload);
+        closeNetworkModal();
+        showToast(`Overlay网络组 [${dispName}] 已保存生效`);
+      } catch (err) {
+        showToast(String(err));
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    $("btn-delete-net").addEventListener("click", async () => {
+      const nid = appState.editingNetworkId;
+      if (!nid || nid === "default") return;
+      const nextCfg = structuredClone(appState.config);
+      if (nextCfg.networks) {
+        delete nextCfg.networks[nid];
+      }
+      //将该网络组下的已配置节点平滑迁回default网络组，避免误删节点凭证
+      Object.values(nextCfg.peers || {}).forEach((p) => {
+        if (normalizeNetworkId(p.network || "default") === nid) {
+          p.network = "default";
+        }
+      });
+      try {
+        const payload = await invokeCmd("gui_apply_config", { config: nextCfg });
+        appState.selectedNetworkId = "__all__";
+        applyBootstrapPayload(payload);
+        closeNetworkModal();
+        showToast(`已移除网络组 [${nid}]，组内节点已迁回默认网络组`);
+      } catch (err) {
+        showToast(String(err));
+      }
+    });
+
+    $("input-net-invite").addEventListener("input", async () => {
+      const raw = $("input-net-invite").value.trim();
+      const hint = $("hint-net-invite-preview");
+      if (!raw) {
+        hint.className = "field-feedback";
+        hint.textContent = "自动导入网络组名称、PSK鉴权密钥与引导对等节点";
+        return;
+      }
+      try {
+        const prev = await invokeCmd("gui_inspect_network_invite", { invite: raw });
+        hint.className = "field-feedback is-ok";
+        hint.textContent = `已解析网络组 [${prev.network_name}] (${prev.network_id})，引导节点 ${prev.bootstrap_alias} (${prev.bootstrap_short_id})${prev.has_token ? "，包含PSK密钥" : ""}`;
+      } catch (err) {
+        hint.className = "field-feedback is-err";
+        hint.textContent = String(err);
+      }
+    });
+
+    $("form-join-network").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const raw = $("input-net-invite").value.trim();
+      if (!raw) return;
+      const btn = $("btn-submit-join-net");
+      btn.disabled = true;
+      try {
+        const payload = await invokeCmd("gui_join_network_invite", { invite: raw });
+        applyBootstrapPayload(payload);
+        closeNetworkModal();
+        showToast("已导入并加入Overlay网络组");
+      } catch (err) {
+        showToast(String(err));
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    //首页直达快速节点添加/编辑弹窗交互
+    $("btn-close-qp-x").addEventListener("click", closeQuickPeerModal);
+    $("btn-cancel-qp").addEventListener("click", closeQuickPeerModal);
+    $("modal-quick-peer").addEventListener("click", (e) => {
+      if (e.target === $("modal-quick-peer")) closeQuickPeerModal();
+    });
+
+    $("qp-alias").addEventListener("input", () => {
+      const val = $("qp-alias").value.trim().toLowerCase();
+      const nid = $("qp-network").value || "default";
+      const hint = $("qp-domain-hint");
+      if (!val) {
+        hint.className = "field-feedback";
+        hint.textContent = "保存后可通过 <别名>.xlink 直接访问该节点";
+      } else if (!/^[a-z0-9_-]+$/.test(val)) {
+        hint.className = "field-feedback is-err";
+        hint.textContent = "节点别名仅建议使用字母、数字、连字符或下划线";
+      } else {
+        hint.className = "field-feedback is-ok";
+        hint.textContent =
+          nid === "default"
+            ? `虚拟FQDN: ${val}.xlink`
+            : `虚拟FQDN: ${val}.xlink 与 ${val}.${nid}.xlink`;
+      }
+    });
+    $("qp-network").addEventListener("change", () =>
+      $("qp-alias").dispatchEvent(new Event("input"))
+    );
+
+    $("qp-id").addEventListener("input", async () => {
+      const raw = $("qp-id").value.trim();
+      const hint = $("qp-ticket-hint");
+      if (!raw) {
+        hint.className = "field-feedback";
+        hint.textContent = "支持纯公钥无中心DHT/Pkarr寻址或带Underlay坐标的离线凭证";
+        return;
+      }
+      try {
+        const res = await invokeCmd("gui_inspect_peer_input", { input: raw });
+        hint.className = "field-feedback is-ok";
+        hint.textContent = res.is_ticket
+          ? `有效xlk1凭证: 公钥短码 ${res.short_id}，含${res.direct_addrs.length}个Underlay端点`
+          : `有效Ed25519公钥 (短码 ${res.short_id})，将通过DHT与Pkarr寻址`;
+      } catch (err) {
+        hint.className = "field-feedback is-err";
+        hint.textContent = String(err);
+      }
+    });
+
+    $("form-quick-peer").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const alias = $("qp-alias").value.trim();
+      const rawId = $("qp-id").value.trim();
+      const nid = normalizeNetworkId($("qp-network").value || "default");
+      if (!alias || !rawId) return;
+
+      const nextCfg = structuredClone(appState.config);
+      nextCfg.peers = nextCfg.peers || {};
+      if (appState.quickPeerEditingAlias && appState.quickPeerEditingAlias !== alias) {
+        delete nextCfg.peers[appState.quickPeerEditingAlias];
+      }
+      const existing = nextCfg.peers[alias] || {
+        id: null,
+        ticket: null,
+        network: nid,
+        direct_addrs: [],
+        relay_url: null,
+        routes: [],
+        forwards: [],
+        reverse_forwards: [],
+      };
+      existing.network = nid;
+      if (rawId.startsWith("xlk1:")) {
+        existing.ticket = rawId;
+        existing.id = null;
+      } else {
+        existing.id = rawId;
+        existing.ticket = null;
+      }
+      existing.routes = splitCsvOrLines($("qp-routes").value);
+      existing.direct_addrs = splitCsvOrLines($("qp-addrs").value);
+      nextCfg.peers[alias] = existing;
+
+      const btn = $("btn-save-qp");
+      btn.disabled = true;
+      try {
+        const payload = await invokeCmd("gui_apply_config", { config: nextCfg });
+        appState.selectedTopoTarget = { kind: "peer", alias, networkId: nid };
+        applyBootstrapPayload(payload);
+        closeQuickPeerModal();
+        showToast(`节点 [${alias}] 已保存至网络组 [${nid}]`);
+      } catch (err) {
+        showToast(String(err));
+      } finally {
+        btn.disabled = false;
       }
     });
 
@@ -1784,6 +2741,8 @@
         existing.id = rawId;
         existing.ticket = null;
       }
+      const nid = normalizeNetworkId($("select-peer-network").value || "default");
+      existing.network = nid;
       existing.routes = splitCsvOrLines($("input-peer-routes").value);
       existing.direct_addrs = splitCsvOrLines($("input-peer-addrs").value);
       nextCfg.peers[alias] = existing;
@@ -1811,6 +2770,10 @@
         appState.editingPeerAlias = alias;
         $("peer-form-title").textContent = `编辑节点 [${alias}]`;
         $("input-peer-alias").value = alias;
+        populateNetworkSelectOptions(
+          $("select-peer-network"),
+          normalizeNetworkId(pcfg.network || "default")
+        );
         $("input-peer-id").value = pcfg.ticket || pcfg.id || "";
         $("input-peer-routes").value = (pcfg.routes || []).join(", ");
         $("input-peer-addrs").value = (pcfg.direct_addrs || []).join(", ");
@@ -2172,8 +3135,10 @@
       }
     });
     document.addEventListener("keydown", (e) => {
-      if (e.key === "Escape" && appState.updateModalOpen) {
-        closeUpdateModal();
+      if (e.key === "Escape") {
+        if (appState.updateModalOpen) closeUpdateModal();
+        if (!$("modal-network").classList.contains("hidden")) closeNetworkModal();
+        if (!$("modal-quick-peer").classList.contains("hidden")) closeQuickPeerModal();
       }
     });
 

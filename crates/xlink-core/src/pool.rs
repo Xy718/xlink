@@ -2,7 +2,7 @@ use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{
-        Arc, RwLock,
+        Arc, RwLock, Weak,
         atomic::{AtomicU16, AtomicU32, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -23,13 +23,16 @@ use tokio::{
 use tracing::{debug, info, warn};
 
 use crate::{
-    config::{AclPolicy, XLINK_ALPN, XlinkTicket, compute_auth_proof},
+    config::{
+        AclPolicy, DEFAULT_NETWORK_ID, OverlayNetworkConfig, PeerConfig, VIRTUAL_DOMAIN_SUFFIX,
+        XLINK_ALPN, XlinkTicket, compute_auth_proof, normalize_network_id,
+    },
     endpoint::BoundXlinkEndpoint,
-    ingress::ula_dns::PeerDomainMapping,
+    ingress::ula_dns::{PeerDomainMapping, UlaPlan},
     net_bypass::{HIGH_BANDWIDTH_UDP_BUF_BYTES, PhysicalInterfaceProfile, bind_udp_on_physical_nic},
     protocol::{
-        DatagramBenchStats, OpenRequest, OpenResponse, ResponseStatus, StreamCommand,
-        StreamPriority, UdpReassembler, encode_udp_datagram_frames,
+        DatagramBenchStats, MeshMemberBrief, MeshSyncPayload, OpenRequest, OpenResponse,
+        ResponseStatus, StreamCommand, StreamPriority, UdpReassembler, encode_udp_datagram_frames,
     },
     stun::NatProfile,
 };
@@ -118,6 +121,48 @@ pub struct VirtualDnsStatus {
     pub error: Option<String>,
 }
 
+///Overlay网络组成员节点实时拓扑视图(同时涵盖已配置节点、入站连接节点与MeshSync同组自动发现节点)
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OverlayMemberReport {
+    pub alias: String,
+    pub peer_id: String,
+    pub network_id: String,
+    /// "configured" | "inbound" | "discovered"
+    pub role: String,
+    pub via_peer: Option<String>,
+    pub ticket: Option<String>,
+    pub domain: String,
+    pub network_domain: String,
+    pub ula_ipv6: Option<String>,
+    pub connected: bool,
+    pub path_kind: String,
+    pub selected_addr: Option<String>,
+    pub rtt_ms: Option<f64>,
+    pub max_datagram_mtu: Option<usize>,
+    pub tx_mbps: f64,
+    pub rx_mbps: f64,
+    pub forward_count: usize,
+    pub route_count: usize,
+}
+
+///单个Overlay网络组(Mesh Group)的地址空间、鉴权隔离级别与组内节点拓扑快照
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OverlayNetworkReport {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub ula_subnet: String,
+    pub local_ula: String,
+    pub dns_zone: String,
+    /// "group_psk" | "global_psk" | "open"
+    pub auth_mode: String,
+    pub total_members: usize,
+    pub online_peers: usize,
+    pub configured_peers: usize,
+    pub discovered_peers: usize,
+    pub members: Vec<OverlayMemberReport>,
+}
+
 /// Live status report serialized over local IPC for `xlink status` and Desktop GUI.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeStatusReport {
@@ -133,6 +178,8 @@ pub struct NodeStatusReport {
     #[serde(default)]
     pub virtual_dns: VirtualDnsStatus,
     pub active_forwards: Vec<String>,
+    #[serde(default)]
+    pub overlay_networks: Vec<OverlayNetworkReport>,
     pub peers: Vec<PeerLinkTelemetry>,
     #[serde(default)]
     pub recent_events: Vec<DiagEvent>,
@@ -208,6 +255,7 @@ pub struct ConnectionMux {
     conn: Connection,
     acl: Arc<AclPolicy>,
     events: DiagEventLog,
+    pool_weak: Option<Weak<PeerPool>>,
     datagram_sessions: Arc<RwLock<HashMap<u16, mpsc::Sender<Bytes>>>>,
     reverse_acceptors: Arc<RwLock<HashMap<u16, mpsc::Sender<(SendStream, RecvStream)>>>>,
     next_session_id: AtomicU16,
@@ -221,12 +269,23 @@ impl ConnectionMux {
         acl: Arc<AclPolicy>,
         events: DiagEventLog,
     ) -> Arc<Self> {
+        Self::spawn_with_pool(local_id, conn, acl, events, None)
+    }
+
+    pub fn spawn_with_pool(
+        local_id: EndpointId,
+        conn: Connection,
+        acl: Arc<AclPolicy>,
+        events: DiagEventLog,
+        pool_weak: Option<Weak<PeerPool>>,
+    ) -> Arc<Self> {
         let stats = conn.stats();
         let mux = Arc::new(Self {
             local_id,
             conn,
             acl,
             events,
+            pool_weak,
             datagram_sessions: Arc::new(RwLock::new(HashMap::new())),
             reverse_acceptors: Arc::new(RwLock::new(HashMap::new())),
             next_session_id: AtomicU16::new(1),
@@ -372,6 +431,37 @@ impl ConnectionMux {
             _control_recv: recv,
             seq: AtomicU32::new(0),
         })
+    }
+
+    ///双向交换同Overlay网络组成员视图，使对端识别本机真实名称与同组其他成员节点
+    pub async fn exchange_mesh_sync(
+        &self,
+        payload: &MeshSyncPayload,
+        token: Option<&str>,
+    ) -> Result<MeshSyncPayload> {
+        let (mut send, mut recv) = self
+            .conn
+            .open_bi()
+            .await
+            .context("Failed to open MeshSync stream")?;
+        let req = self.build_auth_request(
+            StreamCommand::MeshSync,
+            0,
+            &payload.network_id,
+            0,
+            token,
+        );
+        req.write_to(&mut send).await?;
+        let resp = OpenResponse::read_from(&mut recv).await?;
+        if resp.status != ResponseStatus::Ok {
+            bail!("Remote rejected MeshSync ({:?}): {}", resp.status, resp.message);
+        }
+        let encoded = serde_json::to_vec(payload)?;
+        send.write_all(&encoded).await?;
+        send.finish()?;
+        let raw_reply = recv.read_to_end(64 * 1024).await?;
+        let parsed: MeshSyncPayload = serde_json::from_slice(&raw_reply)?;
+        Ok(parsed)
     }
 
     /// Opens a length-prefixed reliable UDP session over a QUIC bi-stream.
@@ -672,7 +762,7 @@ impl ConnectionMux {
         }
     }
 
-    fn verify_incoming_request(&self, req: &OpenRequest) -> Result<(), OpenResponse> {
+    fn verify_incoming_request(&self, req: &OpenRequest) -> Result<String, OpenResponse> {
         let remote_id = self.conn.remote_id();
         if !self.acl.is_peer_allowed(&remote_id) {
             return Err(OpenResponse::err(
@@ -682,19 +772,18 @@ impl ConnectionMux {
         }
 
         let ctx = OpenRequest::auth_context(req.command, &req.target_host, req.target_port);
-        let expected = compute_auth_proof(
-            self.acl.token.as_deref(),
+        let Some(matched_net) = self.acl.verify_auth_proof(
+            &req.auth_proof,
             remote_id.as_bytes(),
             self.local_id.as_bytes(),
             &ctx,
-        );
-        if req.auth_proof != expected {
+        ) else {
             return Err(OpenResponse::err(
                 ResponseStatus::AuthFailed,
                 "Invalid security token proof",
             ));
-        }
-        Ok(())
+        };
+        Ok(matched_net)
     }
 
     fn spawn_datagram_demux_loop(mux: Arc<Self>) {
@@ -755,26 +844,29 @@ impl ConnectionMux {
             return Ok(());
         }
 
-        if let Err(err_resp) = self.verify_incoming_request(&req) {
-            warn!(
-                remote = %self.conn.remote_id().fmt_short(),
-                cmd = ?req.command,
-                "Rejected unauthorized stream request"
-            );
-            self.events.push(
-                "warn",
-                "auth",
-                format!(
-                    "拒绝对端 {} 的 {:?} 请求: {}",
-                    self.conn.remote_id().fmt_short(),
-                    req.command,
-                    err_resp.message
-                ),
-            );
-            err_resp.write_to(&mut send).await?;
-            let _ = send.finish();
-            return Ok(());
-        }
+        let matched_net_id = match self.verify_incoming_request(&req) {
+            Ok(nid) => nid,
+            Err(err_resp) => {
+                warn!(
+                    remote = %self.conn.remote_id().fmt_short(),
+                    cmd = ?req.command,
+                    "Rejected unauthorized stream request"
+                );
+                self.events.push(
+                    "warn",
+                    "auth",
+                    format!(
+                        "拒绝对端 {} 的 {:?} 请求: {}",
+                        self.conn.remote_id().fmt_short(),
+                        req.command,
+                        err_resp.message
+                    ),
+                );
+                err_resp.write_to(&mut send).await?;
+                let _ = send.finish();
+                return Ok(());
+            }
+        };
 
         match req.command {
             StreamCommand::Ping => {
@@ -1123,6 +1215,26 @@ impl ConnectionMux {
                 }
             }
             StreamCommand::ReverseTcpAccept => {}
+            StreamCommand::MeshSync => {
+                let _ = send.set_priority(StreamPriority::Normal as i32);
+                OpenResponse::ok().write_to(&mut send).await?;
+                let raw_in = recv.read_to_end(64 * 1024).await?;
+                let incoming: MeshSyncPayload = serde_json::from_slice(&raw_in)?;
+                let reply = if let Some(ref weak) = self.pool_weak
+                    && let Some(pool) = weak.upgrade()
+                {
+                    pool.ingest_mesh_sync_and_build_reply(
+                        self.conn.remote_id(),
+                        &matched_net_id,
+                        incoming,
+                    )
+                } else {
+                    MeshSyncPayload::default()
+                };
+                let out = serde_json::to_vec(&reply)?;
+                send.write_all(&out).await?;
+                send.finish()?;
+            }
         }
 
         Ok(())
@@ -1179,9 +1291,30 @@ pub async fn pump_reliable_udp_stream(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InboundPeerMeta {
+    node_name: String,
+    network_id: String,
+    ticket: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct DiscoveredPeerMeta {
+    alias: String,
+    peer_id: String,
+    network_id: String,
+    via_alias: String,
+    ticket: Option<String>,
+    last_seen: Instant,
+}
+
 /// Per-peer Singleflight connection slot preventing concurrent handshake storms.
 struct PeerSlot {
     alias: String,
+    network_id: String,
+    custom_token: Option<String>,
+    forward_count: usize,
+    route_count: usize,
     addr: RwLock<EndpointAddr>,
     mux_lock: Mutex<Option<Arc<ConnectionMux>>>,
 }
@@ -1195,10 +1328,14 @@ pub struct PeerPool {
     ticket: XlinkTicket,
     acl: Arc<AclPolicy>,
     outbound_token: Option<String>,
+    networks: BTreeMap<String, OverlayNetworkConfig>,
+    ula_plan: Arc<UlaPlan>,
     events: DiagEventLog,
     slots: RwLock<HashMap<EndpointId, Arc<PeerSlot>>>,
     alias_to_id: RwLock<BTreeMap<String, EndpointId>>,
     inbound_muxes: Arc<RwLock<HashMap<EndpointId, Arc<ConnectionMux>>>>,
+    inbound_meta: RwLock<HashMap<EndpointId, InboundPeerMeta>>,
+    discovered_members: RwLock<HashMap<(String, EndpointId), DiscoveredPeerMeta>>,
 }
 
 impl PeerPool {
@@ -1209,15 +1346,64 @@ impl PeerPool {
         outbound_token: Option<String>,
         configured_peers: BTreeMap<String, EndpointAddr>,
     ) -> Arc<Self> {
+        let mut default_nets = BTreeMap::new();
+        default_nets.insert(
+            DEFAULT_NETWORK_ID.to_string(),
+            OverlayNetworkConfig::default(),
+        );
+        let ula_plan = Arc::new(
+            UlaPlan::build(bound.endpoint.id(), &node_name, None, &configured_peers)
+                .expect("valid default ULA plan"),
+        );
+        Self::new_with_networks(
+            node_name,
+            bound,
+            acl,
+            outbound_token,
+            default_nets,
+            &BTreeMap::new(),
+            configured_peers,
+            ula_plan,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_networks(
+        node_name: String,
+        bound: BoundXlinkEndpoint,
+        acl: AclPolicy,
+        outbound_token: Option<String>,
+        networks: BTreeMap<String, OverlayNetworkConfig>,
+        peer_configs: &BTreeMap<String, PeerConfig>,
+        configured_peers: BTreeMap<String, EndpointAddr>,
+        ula_plan: Arc<UlaPlan>,
+    ) -> Arc<Self> {
         let mut slots = HashMap::new();
         let mut alias_to_id = BTreeMap::new();
 
         for (alias, addr) in configured_peers {
             alias_to_id.insert(alias.to_ascii_lowercase(), addr.id);
+            let pcfg = peer_configs.get(&alias);
+            let net_id = pcfg
+                .map(PeerConfig::effective_network_id)
+                .unwrap_or_else(|| DEFAULT_NETWORK_ID.to_string());
+            let custom_token = networks
+                .get(&net_id)
+                .and_then(|n| n.token.clone())
+                .filter(|t| !t.trim().is_empty());
+            let forward_count = pcfg
+                .map(|p| p.forwards.len() + p.reverse_forwards.len())
+                .unwrap_or(0);
+            let route_count = pcfg.map(|p| p.routes.len()).unwrap_or(0);
+
             slots.insert(
                 addr.id,
                 Arc::new(PeerSlot {
                     alias,
+                    network_id: net_id,
+                    custom_token,
+                    forward_count,
+                    route_count,
                     addr: RwLock::new(addr),
                     mux_lock: Mutex::new(None),
                 }),
@@ -1246,10 +1432,14 @@ impl PeerPool {
             ticket: bound.ticket,
             acl: Arc::new(acl),
             outbound_token,
+            networks,
+            ula_plan,
             events,
             slots: RwLock::new(slots),
             alias_to_id: RwLock::new(alias_to_id),
             inbound_muxes: Arc::new(RwLock::new(HashMap::new())),
+            inbound_meta: RwLock::new(HashMap::new()),
+            discovered_members: RwLock::new(HashMap::new()),
         });
 
         Self::spawn_inbound_acceptor(pool.clone());
@@ -1326,6 +1516,279 @@ impl PeerPool {
         self.outbound_token.as_deref()
     }
 
+    ///查询发往指定对等节点的有效PSK密钥(优先取该节点所属Overlay网络组独立PSK，否则回退全局PSK)
+    pub fn outbound_token_for_peer(&self, peer_id: EndpointId) -> Option<String> {
+        if let Some(slot) = self.slots.read().expect("rwlock poisoned").get(&peer_id)
+            && let Some(ref ct) = slot.custom_token
+        {
+            return Some(ct.clone());
+        }
+        self.outbound_token.clone()
+    }
+
+    pub fn ula_plan(&self) -> &Arc<UlaPlan> {
+        &self.ula_plan
+    }
+
+    fn build_local_mesh_payload(&self, network_id: &str) -> MeshSyncPayload {
+        let nid = normalize_network_id(network_id);
+        let net_name = self
+            .networks
+            .get(&nid)
+            .map(|n| n.name.clone())
+            .unwrap_or_else(|| nid.clone());
+
+        let mut members = Vec::new();
+        let slots: Vec<Arc<PeerSlot>> = self
+            .slots
+            .read()
+            .expect("rwlock poisoned")
+            .values()
+            .filter(|s| s.network_id == nid)
+            .cloned()
+            .collect();
+        let inbound_guard = self.inbound_muxes.read().expect("rwlock poisoned");
+
+        for slot in slots {
+            let addr = slot.addr.read().expect("rwlock poisoned").clone();
+            let ticket = XlinkTicket::from_endpoint_addr(&addr).encode().ok();
+            let connected = inbound_guard.get(&addr.id).is_some_and(|m| m.is_alive())
+                || slot
+                    .mux_lock
+                    .try_lock()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|m| m.is_alive()))
+                    .unwrap_or(false);
+            members.push(MeshMemberBrief {
+                alias: slot.alias.clone(),
+                peer_id: addr.id.to_string(),
+                ticket,
+                connected,
+            });
+        }
+
+        //同时把已通过MeshSync连入同网络组的入站对等节点广播给其他同组成员，实现星型引导下的全组节点可见
+        let in_meta = self.inbound_meta.read().expect("rwlock poisoned");
+        for (in_id, meta) in in_meta.iter() {
+            if meta.network_id == nid
+                && !members.iter().any(|m| m.peer_id == in_id.to_string())
+                && inbound_guard.get(in_id).is_some_and(|m| m.is_alive())
+            {
+                members.push(MeshMemberBrief {
+                    alias: meta.node_name.clone(),
+                    peer_id: in_id.to_string(),
+                    ticket: meta.ticket.clone(),
+                    connected: true,
+                });
+            }
+        }
+
+        MeshSyncPayload {
+            node_id: self.endpoint.id().to_string(),
+            node_name: self.node_name.clone(),
+            network_id: nid,
+            network_name: net_name,
+            ticket: self.ticket.encode().ok(),
+            members,
+        }
+    }
+
+    pub fn ingest_mesh_sync_and_build_reply(
+        self: &Arc<Self>,
+        remote_id: EndpointId,
+        authenticated_net_id: &str,
+        incoming: MeshSyncPayload,
+    ) -> MeshSyncPayload {
+        let effective_net = if !incoming.network_id.trim().is_empty()
+            && self
+                .networks
+                .contains_key(&normalize_network_id(&incoming.network_id))
+        {
+            normalize_network_id(&incoming.network_id)
+        } else {
+            normalize_network_id(authenticated_net_id)
+        };
+
+        let inbound_changed = self.record_remote_mesh_payload(remote_id, &effective_net, incoming);
+        let reply = self.build_local_mesh_payload(&effective_net);
+
+        //星型拓扑实时收敛:当有新入站成员首次注册或变更元数据且不在静态slots中时，向同网络组其余已连入节点主动广播一次最新成员表
+        let is_unconfigured_inbound = !self
+            .slots
+            .read()
+            .expect("rwlock poisoned")
+            .contains_key(&remote_id);
+        if inbound_changed && is_unconfigured_inbound {
+            self.fanout_mesh_update_to_group(&effective_net, remote_id, reply.clone());
+        }
+
+        reply
+    }
+
+    fn fanout_mesh_update_to_group(
+        self: &Arc<Self>,
+        net_id: &str,
+        exclude_peer: EndpointId,
+        payload: MeshSyncPayload,
+    ) {
+        let group_token = self
+            .networks
+            .get(net_id)
+            .and_then(|n| n.token.clone())
+            .filter(|t| !t.trim().is_empty())
+            .or_else(|| self.outbound_token.clone());
+
+        let mut targets: Vec<(EndpointId, Arc<ConnectionMux>)> = Vec::new();
+        {
+            let in_meta = self.inbound_meta.read().expect("rwlock poisoned");
+            let in_muxes = self.inbound_muxes.read().expect("rwlock poisoned");
+            for (pid, mux) in in_muxes.iter() {
+                if *pid == exclude_peer || !mux.is_alive() {
+                    continue;
+                }
+                let in_same_net = in_meta
+                    .get(pid)
+                    .is_some_and(|m| m.network_id == net_id)
+                    || self
+                        .slots
+                        .read()
+                        .expect("rwlock poisoned")
+                        .get(pid)
+                        .is_some_and(|s| s.network_id == net_id);
+                if in_same_net {
+                    targets.push((*pid, mux.clone()));
+                }
+            }
+        }
+
+        for (pid, mux) in targets {
+            let pool_c = self.clone();
+            let pay_c = payload.clone();
+            let tok_c = group_token.clone();
+            let nid_c = net_id.to_string();
+            tokio::spawn(async move {
+                if let Ok(Ok(rep)) = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    mux.exchange_mesh_sync(&pay_c, tok_c.as_deref()),
+                )
+                .await
+                {
+                    pool_c.record_remote_mesh_payload(pid, &nid_c, rep);
+                }
+            });
+        }
+    }
+
+    fn record_remote_mesh_payload(
+        &self,
+        remote_id: EndpointId,
+        effective_net: &str,
+        incoming: MeshSyncPayload,
+    ) -> bool {
+        let clean_name = if incoming.node_name.trim().is_empty() {
+            format!("peer-{}", remote_id.fmt_short())
+        } else {
+            incoming.node_name.trim().to_string()
+        };
+
+        let next_meta = InboundPeerMeta {
+            node_name: clean_name.clone(),
+            network_id: effective_net.to_string(),
+            ticket: incoming.ticket.clone(),
+        };
+        let prev_meta = self
+            .inbound_meta
+            .write()
+            .expect("rwlock poisoned")
+            .insert(remote_id, next_meta.clone());
+        let changed = prev_meta.as_ref() != Some(&next_meta);
+
+        let self_id_str = self.endpoint.id().to_string();
+        let configured_ids: std::collections::HashSet<String> = self
+            .slots
+            .read()
+            .expect("rwlock poisoned")
+            .keys()
+            .map(ToString::to_string)
+            .collect();
+
+        let mut disc = self.discovered_members.write().expect("rwlock poisoned");
+        for m in incoming.members {
+            if m.peer_id == self_id_str || configured_ids.contains(&m.peer_id) {
+                continue;
+            }
+            let Ok(parsed_id) = m.peer_id.parse::<EndpointId>() else {
+                continue;
+            };
+            disc.insert(
+                (effective_net.to_string(), parsed_id),
+                DiscoveredPeerMeta {
+                    alias: if m.alias.trim().is_empty() {
+                        format!("peer-{}", parsed_id.fmt_short())
+                    } else {
+                        m.alias.trim().to_string()
+                    },
+                    peer_id: m.peer_id,
+                    network_id: effective_net.to_string(),
+                    via_alias: clean_name.clone(),
+                    ticket: m.ticket,
+                    last_seen: Instant::now(),
+                },
+            );
+        }
+        changed
+    }
+
+    pub async fn sync_all_connected_peers(self: &Arc<Self>) {
+        let peers = self.configured_peers();
+        for (_alias, peer_id) in peers {
+            let Ok(mux) = self.get_or_connect(peer_id).await else {
+                continue;
+            };
+            let net_id = self
+                .slots
+                .read()
+                .expect("rwlock poisoned")
+                .get(&peer_id)
+                .map(|s| s.network_id.clone())
+                .unwrap_or_else(|| DEFAULT_NETWORK_ID.to_string());
+            let token = self.outbound_token_for_peer(peer_id);
+            let payload = self.build_local_mesh_payload(&net_id);
+            if let Ok(Ok(reply)) = tokio::time::timeout(
+                Duration::from_secs(4),
+                mux.exchange_mesh_sync(&payload, token.as_deref()),
+            )
+            .await
+            {
+                self.record_remote_mesh_payload(peer_id, &net_id, reply);
+            }
+        }
+    }
+
+    pub fn spawn_background_mesh_sync(self: &Arc<Self>, peer_id: EndpointId, mux: Arc<ConnectionMux>) {
+        let net_id = self
+            .slots
+            .read()
+            .expect("rwlock poisoned")
+            .get(&peer_id)
+            .map(|s| s.network_id.clone())
+            .unwrap_or_else(|| DEFAULT_NETWORK_ID.to_string());
+        let token = self.outbound_token_for_peer(peer_id);
+        let payload = self.build_local_mesh_payload(&net_id);
+        let pool_c = self.clone();
+
+        tokio::spawn(async move {
+            if let Ok(Ok(reply)) = tokio::time::timeout(
+                Duration::from_secs(4),
+                mux.exchange_mesh_sync(&payload, token.as_deref()),
+            )
+            .await
+            {
+                pool_c.record_remote_mesh_payload(peer_id, &net_id, reply);
+            }
+        });
+    }
+
     pub fn update_physical_nic_snapshot(&self, next: PhysicalInterfaceProfile) {
         self.events.push(
             "info",
@@ -1350,6 +1813,15 @@ impl PeerPool {
             .read()
             .expect("rwlock poisoned")
             .get(stripped)
+        {
+            return Ok(id);
+        }
+        if let Some((alias_part, _net_part)) = stripped.rsplit_once('.')
+            && let Some(&id) = self
+                .alias_to_id
+                .read()
+                .expect("rwlock poisoned")
+                .get(alias_part)
         {
             return Ok(id);
         }
@@ -1387,6 +1859,10 @@ impl PeerPool {
                 id,
                 Arc::new(PeerSlot {
                     alias,
+                    network_id: DEFAULT_NETWORK_ID.to_string(),
+                    custom_token: None,
+                    forward_count: 0,
+                    route_count: 0,
                     addr: RwLock::new(addr),
                     mux_lock: Mutex::new(None),
                 }),
@@ -1396,7 +1872,7 @@ impl PeerPool {
 
     /// Singleflight connection acquisition: returns an alive `ConnectionMux` or establishes a new
     /// P2P QUIC connection while coalescing concurrent callers for the same peer.
-    pub async fn get_or_connect(&self, peer_id: EndpointId) -> Result<Arc<ConnectionMux>> {
+    pub async fn get_or_connect(self: &Arc<Self>, peer_id: EndpointId) -> Result<Arc<ConnectionMux>> {
         // Check if an active inbound connection from this peer already exists and is healthy
         if let Some(in_mux) = self
             .inbound_muxes
@@ -1457,11 +1933,12 @@ impl PeerPool {
             }
         };
 
-        let mux = ConnectionMux::spawn(
+        let mux = ConnectionMux::spawn_with_pool(
             self.endpoint.id(),
             conn,
             self.acl.clone(),
             self.events.clone(),
+            Some(Arc::downgrade(self)),
         );
         let (path_kind, sel_addr, rtt, mtu) = mux.inspect_path_summary();
         info!(
@@ -1486,6 +1963,7 @@ impl PeerPool {
         );
 
         *guard = Some(mux.clone());
+        self.spawn_background_mesh_sync(peer_id, mux.clone());
         Ok(mux)
     }
 
@@ -1505,6 +1983,7 @@ impl PeerPool {
 
         let mut peers = Vec::new();
         let mut seen_ids = Vec::new();
+        let mut members_by_net: BTreeMap<String, Vec<OverlayMemberReport>> = BTreeMap::new();
 
         for slot in slots {
             let addr = slot.addr.read().expect("rwlock poisoned").clone();
@@ -1517,12 +1996,12 @@ impl PeerPool {
                     .cloned()
             });
 
-            if let Some(mux) = maybe_mux
+            let telem = if let Some(mux) = maybe_mux
                 && mux.is_alive()
             {
-                peers.push(mux.collect_telemetry(&slot.alias).await);
+                mux.collect_telemetry(&slot.alias).await
             } else {
-                peers.push(PeerLinkTelemetry {
+                PeerLinkTelemetry {
                     alias: slot.alias.clone(),
                     peer_id: addr.id.to_string(),
                     connected: false,
@@ -1534,11 +2013,43 @@ impl PeerPool {
                     rx_bytes: 0,
                     tx_mbps: 0.0,
                     rx_mbps: 0.0,
+                }
+            };
+
+            let lower_alias = slot.alias.to_ascii_lowercase();
+            let ula_entry = self.ula_plan.by_alias.get(&lower_alias);
+            let domain = format!("{lower_alias}{VIRTUAL_DOMAIN_SUFFIX}");
+            let network_domain = format!("{lower_alias}.{}{VIRTUAL_DOMAIN_SUFFIX}", slot.network_id);
+            let ticket = XlinkTicket::from_endpoint_addr(&addr).encode().ok();
+
+            members_by_net
+                .entry(slot.network_id.clone())
+                .or_default()
+                .push(OverlayMemberReport {
+                    alias: slot.alias.clone(),
+                    peer_id: telem.peer_id.clone(),
+                    network_id: slot.network_id.clone(),
+                    role: "configured".to_string(),
+                    via_peer: None,
+                    ticket,
+                    domain,
+                    network_domain,
+                    ula_ipv6: ula_entry.map(|u| u.ula_ip.to_string()),
+                    connected: telem.connected,
+                    path_kind: telem.path_kind.clone(),
+                    selected_addr: telem.selected_addr.clone(),
+                    rtt_ms: telem.rtt_ms,
+                    max_datagram_mtu: telem.max_datagram_mtu,
+                    tx_mbps: telem.tx_mbps,
+                    rx_mbps: telem.rx_mbps,
+                    forward_count: slot.forward_count,
+                    route_count: slot.route_count,
                 });
-            }
+
+            peers.push(telem);
         }
 
-        // Include any active inbound peers not pre-listed in slots
+        // Include any active inbound peers not pre-listed in slots (resolved to human-readable node_name via MeshSync)
         let inbound_snapshot: Vec<(EndpointId, Arc<ConnectionMux>)> = self
             .inbound_muxes
             .read()
@@ -1546,11 +2057,141 @@ impl PeerPool {
             .iter()
             .map(|(k, v)| (*k, v.clone()))
             .collect();
+        let inbound_meta_map = self.inbound_meta.read().expect("rwlock poisoned").clone();
+
         for (id, mux) in inbound_snapshot {
             if !seen_ids.contains(&id) && mux.is_alive() {
-                peers.push(mux.collect_telemetry(&format!("inbound-{}", id.fmt_short())).await);
+                seen_ids.push(id);
+                let meta = inbound_meta_map.get(&id);
+                let display_alias = meta
+                    .map(|m| m.node_name.clone())
+                    .unwrap_or_else(|| format!("inbound-{}", id.fmt_short()));
+                let net_id = meta
+                    .map(|m| m.network_id.clone())
+                    .unwrap_or_else(|| DEFAULT_NETWORK_ID.to_string());
+                let telem = mux.collect_telemetry(&display_alias).await;
+                let clean_slug = display_alias.to_ascii_lowercase();
+
+                members_by_net
+                    .entry(net_id.clone())
+                    .or_default()
+                    .push(OverlayMemberReport {
+                        alias: display_alias.clone(),
+                        peer_id: telem.peer_id.clone(),
+                        network_id: net_id.clone(),
+                        role: "inbound".to_string(),
+                        via_peer: None,
+                        ticket: meta.and_then(|m| m.ticket.clone()),
+                        domain: format!("{clean_slug}{VIRTUAL_DOMAIN_SUFFIX}"),
+                        network_domain: format!("{clean_slug}.{net_id}{VIRTUAL_DOMAIN_SUFFIX}"),
+                        ula_ipv6: None,
+                        connected: telem.connected,
+                        path_kind: telem.path_kind.clone(),
+                        selected_addr: telem.selected_addr.clone(),
+                        rtt_ms: telem.rtt_ms,
+                        max_datagram_mtu: telem.max_datagram_mtu,
+                        tx_mbps: telem.tx_mbps,
+                        rx_mbps: telem.rx_mbps,
+                        forward_count: 0,
+                        route_count: 0,
+                    });
+
+                peers.push(telem);
             }
         }
+
+        // Include transitive peers discovered via MeshSync within each Overlay Network Group
+        let seen_id_strings: std::collections::HashSet<String> =
+            seen_ids.iter().map(ToString::to_string).collect();
+        let disc_list: Vec<DiscoveredPeerMeta> = self
+            .discovered_members
+            .read()
+            .expect("rwlock poisoned")
+            .values()
+            .filter(|d| d.last_seen.elapsed() < Duration::from_secs(600))
+            .cloned()
+            .collect();
+
+        for d in disc_list {
+            if seen_id_strings.contains(&d.peer_id) {
+                continue;
+            }
+            let slug = d.alias.to_ascii_lowercase();
+            members_by_net
+                .entry(d.network_id.clone())
+                .or_default()
+                .push(OverlayMemberReport {
+                    alias: d.alias,
+                    peer_id: d.peer_id,
+                    network_id: d.network_id.clone(),
+                    role: "discovered".to_string(),
+                    via_peer: Some(d.via_alias),
+                    ticket: d.ticket,
+                    domain: format!("{slug}{VIRTUAL_DOMAIN_SUFFIX}"),
+                    network_domain: format!("{slug}.{}{VIRTUAL_DOMAIN_SUFFIX}", d.network_id),
+                    ula_ipv6: None,
+                    connected: false,
+                    path_kind: "DISCOVERED".to_string(),
+                    selected_addr: None,
+                    rtt_ms: None,
+                    max_datagram_mtu: None,
+                    tx_mbps: 0.0,
+                    rx_mbps: 0.0,
+                    forward_count: 0,
+                    route_count: 0,
+                });
+        }
+
+        let mut overlay_networks = Vec::new();
+        for (nid, ncfg) in &self.networks {
+            let slice = self.ula_plan.network_slices.get(nid);
+            let ula_subnet = slice
+                .map(|s| s.subnet_cidr.clone())
+                .or_else(|| ncfg.ula_subnet.clone())
+                .unwrap_or_else(|| self.ula_plan.subnet_cidr.clone());
+            let local_ula = slice
+                .map(|s| s.local_ula.to_string())
+                .unwrap_or_else(|| self.ula_plan.local_ula.to_string());
+            let dns_zone = slice
+                .map(|s| format!("*.{}", s.dns_zone))
+                .unwrap_or_else(|| "*.xlink".to_string());
+            let auth_mode = if ncfg.token.as_ref().is_some_and(|t| !t.trim().is_empty()) {
+                "group_psk".to_string()
+            } else if self.outbound_token.is_some() {
+                "global_psk".to_string()
+            } else {
+                "open".to_string()
+            };
+
+            let mut members = members_by_net.remove(nid).unwrap_or_default();
+            members.sort_by(|a, b| a.alias.cmp(&b.alias));
+            let online_peers = members.iter().filter(|m| m.connected).count();
+            let configured_peers = members.iter().filter(|m| m.role == "configured").count();
+            let discovered_peers = members.iter().filter(|m| m.role == "discovered").count();
+            let total_members = 1 + members.len();
+
+            overlay_networks.push(OverlayNetworkReport {
+                id: nid.clone(),
+                name: ncfg.name.clone(),
+                enabled: ncfg.enabled,
+                ula_subnet,
+                local_ula,
+                dns_zone,
+                auth_mode,
+                total_members,
+                online_peers,
+                configured_peers,
+                discovered_peers,
+                members,
+            });
+        }
+
+        // Put `default` first if present, then alphabetical by network ID
+        overlay_networks.sort_by(|a, b| {
+            let a_def = a.id == DEFAULT_NETWORK_ID;
+            let b_def = b.id == DEFAULT_NETWORK_ID;
+            b_def.cmp(&a_def).then_with(|| a.id.cmp(&b.id))
+        });
 
         NodeStatusReport {
             version: env!("CARGO_PKG_VERSION").to_string(),
@@ -1563,6 +2204,7 @@ impl PeerPool {
             socks5_listen,
             virtual_dns,
             active_forwards,
+            overlay_networks,
             peers,
             recent_events: self.events.snapshot(),
         }
@@ -1607,11 +2249,12 @@ impl PeerPool {
                                 remote = %remote_id.fmt_short(),
                                 "Accepted incoming P2P QUIC connection"
                             );
-                            let mux = ConnectionMux::spawn(
+                            let mux = ConnectionMux::spawn_with_pool(
                                 pool_clone.endpoint.id(),
                                 conn,
                                 pool_clone.acl.clone(),
                                 pool_clone.events.clone(),
+                                Some(Arc::downgrade(&pool_clone)),
                             );
                             let (path_kind, sel_addr, _, _) = mux.inspect_path_summary();
                             pool_clone.events.push(

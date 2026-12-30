@@ -533,10 +533,11 @@ pub async fn execute_ping(
 ) -> Result<(String, String, Vec<f64>)> {
     let peer_id = runtime.pool.resolve_or_register_peer(peer)?;
     let mux = runtime.pool.get_or_connect(peer_id).await?;
+    let tok = runtime.pool.outbound_token_for_peer(peer_id);
     let mut samples = Vec::new();
     let rounds = count.clamp(1, 50);
     for idx in 0..rounds {
-        let rtt = mux.ping(runtime.pool.outbound_token()).await?;
+        let rtt = mux.ping(tok.as_deref()).await?;
         samples.push(rtt.as_secs_f64() * 1000.0);
         if idx + 1 < rounds {
             tokio::time::sleep(Duration::from_millis(150)).await;
@@ -554,8 +555,9 @@ pub async fn execute_bench(
 ) -> Result<BenchmarkReport> {
     let peer_id = runtime.pool.resolve_or_register_peer(peer)?;
     let mux = runtime.pool.get_or_connect(peer_id).await?;
+    let tok = runtime.pool.outbound_token_for_peer(peer_id);
     mux.run_benchmark(
-        runtime.pool.outbound_token(),
+        tok.as_deref(),
         Duration::from_secs(duration_secs.clamp(1, 60)),
         udp_mbps.clamp(1, 5000),
     )

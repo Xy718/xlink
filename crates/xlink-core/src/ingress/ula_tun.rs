@@ -149,11 +149,16 @@ async fn run_ula_tun_loop(
         &mut device,
         smol_now(boot_epoch),
     );
-    //允许接管/64前缀内所有对等节点ULA地址的入站连接，无需逐个绑网卡别名
+    //允许接管/48伞形前缀及所有自定义Overlay网络组/64子网内的入站IPv6连接
     iface.set_any_ip(true);
     let local_smol_v6 = plan.local_ula;
     iface.update_ip_addrs(|addrs| {
-        let _ = addrs.push(IpCidr::new(IpAddress::Ipv6(local_smol_v6), 64));
+        let _ = addrs.push(IpCidr::new(IpAddress::Ipv6(local_smol_v6), 48));
+        for sl in plan.network_slices.values() {
+            if sl.local_ula.octets()[..6] != local_smol_v6.octets()[..6] {
+                let _ = addrs.push(IpCidr::new(IpAddress::Ipv6(sl.local_ula), 64));
+            }
+        }
     });
     let _ = iface.routes_mut().add_default_ipv6_route(local_smol_v6);
 
@@ -327,7 +332,7 @@ enum UlaRouteTarget {
 }
 
 fn resolve_ula_target(plan: &UlaPlan, dst_ip: Ipv6Addr) -> Option<UlaRouteTarget> {
-    if dst_ip == plan.local_ula {
+    if plan.is_local_ula(dst_ip) {
         return Some(UlaRouteTarget::LocalLoopback);
     }
     plan.by_ip
@@ -404,8 +409,9 @@ fn spawn_remote_tcp_relay(
                     }
                 };
                 let prio = StreamPriority::infer_for_port(dst_port);
+                let tok = pool.outbound_token_for_peer(peer_id);
                 let (mut send, mut recv) = match mux
-                    .open_tcp_stream("127.0.0.1", dst_port, pool.outbound_token(), prio)
+                    .open_tcp_stream("127.0.0.1", dst_port, tok.as_deref(), prio)
                     .await
                 {
                     Ok(pair) => pair,
@@ -643,7 +649,8 @@ async fn handle_icmpv6_packet(
                 else {
                     return;
                 };
-                if tokio::time::timeout(Duration::from_secs(4), mux.ping(pool_c.outbound_token()))
+                let tok = pool_c.outbound_token_for_peer(peer_id);
+                if tokio::time::timeout(Duration::from_secs(4), mux.ping(tok.as_deref()))
                     .await
                     .is_ok_and(|r| r.is_ok())
                 {
@@ -707,8 +714,9 @@ fn handle_udp_ipv6_packet(
                 return;
             }
         };
+        let tok = pool_c.outbound_token_for_peer(peer_id);
         let mut session = match mux
-            .open_udp_datagram_session("127.0.0.1", dst_port, pool_c.outbound_token())
+            .open_udp_datagram_session("127.0.0.1", dst_port, tok.as_deref())
             .await
         {
             Ok(s) => s,

@@ -70,11 +70,12 @@ async fn spawn_tcp_forward(
                         return;
                     }
                 };
+                let tok = pool_clone.outbound_token_for_peer(peer_id);
                 match mux
                     .open_tcp_stream(
                         &target_host,
                         target_port,
-                        pool_clone.outbound_token(),
+                        tok.as_deref(),
                         priority,
                     )
                     .await
@@ -158,11 +159,12 @@ fn spawn_udp_datagram_forward(
                                     return;
                                 }
                             };
+                            let tok = pool_c.outbound_token_for_peer(peer_id);
                             let mut session = match mux
                                 .open_udp_datagram_session(
                                     &target_host,
                                     target_port,
-                                    pool_c.outbound_token(),
+                                    tok.as_deref(),
                                 )
                                 .await
                             {
@@ -240,11 +242,12 @@ fn spawn_udp_reliable_forward(
                     continue;
                 }
             };
+            let tok = pool.outbound_token_for_peer(peer_id);
             match mux
                 .open_udp_reliable_stream(
                     &rule.target_host,
                     rule.target_port,
-                    pool.outbound_token(),
+                    tok.as_deref(),
                 )
                 .await
             {
@@ -283,8 +286,9 @@ pub fn spawn_reverse_tcp_forward(
                 }
             };
 
+            let tok = pool.outbound_token_for_peer(peer_id);
             let (_bind_id, _ctrl_send, mut ctrl_recv, mut accept_rx) = match mux
-                .open_reverse_tcp_bind(&remote_bind_ip, remote_bind_port, pool.outbound_token())
+                .open_reverse_tcp_bind(&remote_bind_ip, remote_bind_port, tok.as_deref())
                 .await
             {
                 Ok(res) => res,

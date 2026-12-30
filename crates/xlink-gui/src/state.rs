@@ -14,8 +14,9 @@ use tokio::{sync::Mutex, task::JoinHandle};
 use xlink_core::{
     XlinkRuntime,
     config::{
-        AclPolicy, ParsedPeerInput, PortMappingRule, XlinkConfig, candidate_ipc_addr_files,
-        default_config_file, default_ipc_addr_file, inspect_peer_input,
+        AclPolicy, DEFAULT_NETWORK_ID, OverlayInviteTicket, OverlayNetworkConfig, ParsedPeerInput,
+        PeerConfig, PortMappingRule, XlinkConfig, XlinkTicket, candidate_ipc_addr_files,
+        default_config_file, default_ipc_addr_file, inspect_peer_input, normalize_network_id,
     },
     doctor::{NetworkDoctorReport, export_diagnostic_snapshot, run_network_doctor},
     ipc::{
@@ -97,6 +98,15 @@ pub struct ValidatedMappingPayload {
     pub listen_addr: String,
     pub target_host: String,
     pub target_port: u16,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct NetworkInvitePreview {
+    pub network_id: String,
+    pub network_name: String,
+    pub bootstrap_alias: String,
+    pub bootstrap_short_id: String,
+    pub has_token: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -743,6 +753,80 @@ impl GuiAppState {
         *guard = boot_embedded_mode(config_path, next_cfg).await;
         build_bootstrap_payload(&mut guard, &self.standalone_updater).await
     }
+
+    pub async fn export_network_invite(&self, network_id: String) -> Result<String, String> {
+        let snap = self.bootstrap().await?;
+        let st = snap
+            .status
+            .ok_or_else(|| "引擎尚未启动，请先启动引擎后再生成入组邀请凭证".to_string())?;
+        if st.ticket.trim().is_empty() {
+            return Err("当前节点连接凭证尚未就绪".to_string());
+        }
+        let nid = normalize_network_id(&network_id);
+        let eff_nets = snap.config.effective_networks();
+        let net_cfg = eff_nets
+            .get(&nid)
+            .cloned()
+            .unwrap_or_else(OverlayNetworkConfig::default);
+        let raw_alias = normalize_network_id(&st.node_name);
+        let bootstrap_alias = if raw_alias == DEFAULT_NETWORK_ID {
+            format!("node-{}", &st.node_id[..8.min(st.node_id.len())])
+        } else {
+            raw_alias
+        };
+
+        let invite = OverlayInviteTicket {
+            network_id: nid.clone(),
+            network_name: net_cfg.name,
+            ula_subnet: None,
+            token: snap.config.effective_token_for_network(&nid),
+            bootstrap_alias,
+            bootstrap_ticket: st.ticket,
+        };
+        invite.encode().map_err(|e| format!("{e:#}"))
+    }
+
+    pub async fn join_network_invite(&self, invite_raw: String) -> Result<GuiBootstrapPayload, String> {
+        let inv = OverlayInviteTicket::decode(&invite_raw).map_err(|e| format!("{e:#}"))?;
+        let snap = self.bootstrap().await?;
+        let mut next_cfg = snap.config;
+
+        let nid = normalize_network_id(&inv.network_id);
+        let existing_net = next_cfg.networks.get(&nid).cloned();
+        next_cfg.networks.insert(
+            nid.clone(),
+            OverlayNetworkConfig {
+                name: if inv.network_name.trim().is_empty() {
+                    nid.clone()
+                } else {
+                    inv.network_name.trim().to_string()
+                },
+                ula_subnet: existing_net.and_then(|n| n.ula_subnet),
+                token: inv.token.or_else(|| next_cfg.security.token.clone()),
+                enabled: true,
+            },
+        );
+
+        let peer_alias = normalize_network_id(&inv.bootstrap_alias);
+        //若邀请码中的引导节点恰好就是本机自身公钥则仅导入网络组，不把本机自己加为对端
+        let is_self = snap
+            .status
+            .as_ref()
+            .and_then(|st| XlinkTicket::decode(&inv.bootstrap_ticket).ok().map(|t| t.id.to_string() == st.node_id))
+            .unwrap_or(false);
+
+        if !is_self {
+            let entry = next_cfg
+                .peers
+                .entry(peer_alias)
+                .or_insert_with(PeerConfig::default);
+            entry.ticket = Some(inv.bootstrap_ticket);
+            entry.id = None;
+            entry.network = Some(nid);
+        }
+
+        self.apply_config(next_cfg).await
+    }
 }
 
 fn install_and_start_privileged_service(
@@ -985,7 +1069,20 @@ fn start_windows_elevated_task_silent() -> bool {
 }
 
 fn validate_full_config(cfg: &XlinkConfig) -> Result<(), String> {
-    AclPolicy::from_security_section(&cfg.security).map_err(|e| format!("安全策略配置有误: {e:#}"))?;
+    let eff_nets = cfg.effective_networks();
+    AclPolicy::from_config_sections(&cfg.security, &eff_nets)
+        .map_err(|e| format!("安全策略配置有误: {e:#}"))?;
+    for (nid, ncfg) in &eff_nets {
+        if ncfg.name.trim().is_empty() {
+            return Err(format!("Overlay网络组 [{nid}] 名称不能为空"));
+        }
+        if let Some(ref sub) = ncfg.ula_subnet
+            && !sub.trim().is_empty()
+        {
+            xlink_core::ingress::ula_dns::validate_ula_prefix_str(sub.trim())
+                .map_err(|e| format!("网络组 [{nid}] ULA子网无效: {e:#}"))?;
+        }
+    }
     for (alias, pcfg) in &cfg.peers {
         if alias.trim().is_empty() {
             return Err("节点别名不能为空".to_string());
@@ -1415,6 +1512,45 @@ pub fn gui_open_external_url(url: String) -> Result<(), String> {
             .map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+#[tauri::command]
+pub fn gui_generate_ula_subnet() -> String {
+    let mut b = [0u8; 7];
+    rand::rng().fill(&mut b);
+    format!(
+        "fd{:02x}:{:02x}{:02x}:{:02x}{:02x}:{:02x}{:02x}::/64",
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6]
+    )
+}
+
+#[tauri::command]
+pub fn gui_inspect_network_invite(invite: String) -> Result<NetworkInvitePreview, String> {
+    let inv = OverlayInviteTicket::decode(&invite).map_err(|e| format!("{e:#}"))?;
+    let boot = XlinkTicket::decode(&inv.bootstrap_ticket).map_err(|e| format!("{e:#}"))?;
+    Ok(NetworkInvitePreview {
+        network_id: inv.network_id,
+        network_name: inv.network_name,
+        bootstrap_alias: inv.bootstrap_alias,
+        bootstrap_short_id: boot.id.fmt_short().to_string(),
+        has_token: inv.token.as_ref().is_some_and(|t| !t.trim().is_empty()),
+    })
+}
+
+#[tauri::command]
+pub async fn gui_export_network_invite(
+    state: tauri::State<'_, Arc<GuiAppState>>,
+    network_id: String,
+) -> Result<String, String> {
+    state.export_network_invite(network_id).await
+}
+
+#[tauri::command]
+pub async fn gui_join_network_invite(
+    state: tauri::State<'_, Arc<GuiAppState>>,
+    invite: String,
+) -> Result<GuiBootstrapPayload, String> {
+    state.join_network_invite(invite).await
 }
 
 #[tauri::command]

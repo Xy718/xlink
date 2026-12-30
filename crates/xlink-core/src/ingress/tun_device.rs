@@ -286,7 +286,7 @@ mod macos_impl {
             bail!("配置 {ifname} IPv6 ULA地址失败 (退出码: {status})");
         }
 
-        //幂等确保/64直连子网路由指向该utun接口(若ifconfig已自动生成直连路由则忽略已存在返回码)
+        //幂等挂载/48多网络组伞形纯IPv6路由及自定义/64子网路由至utun，不触碰任何IPv4路由
         let _ = Command::new("/sbin/route")
             .args([
                 "-q",
@@ -298,6 +298,22 @@ mod macos_impl {
                 &ifname,
             ])
             .status();
+        let _ = Command::new("/sbin/route")
+            .args([
+                "-q",
+                "-n",
+                "add",
+                "-inet6",
+                &plan.umbrella_cidr,
+                "-interface",
+                &ifname,
+            ])
+            .status();
+        for extra in &plan.extra_route_cidrs {
+            let _ = Command::new("/sbin/route")
+                .args(["-q", "-n", "add", "-inet6", extra, "-interface", &ifname])
+                .status();
+        }
 
         #[allow(deprecated)]
         let async_fd = Arc::new(AsyncFd::new(RawFdFile(owned)).context("注册utun AsyncFd失败")?);
@@ -526,6 +542,15 @@ mod linux_impl {
             .context("执行ip link set up失败")?;
         if !st2.success() {
             bail!("启用Linux虚拟网卡 {ifname} 失败");
+        }
+
+        let _ = Command::new("ip")
+            .args(["-6", "route", "replace", &plan.umbrella_cidr, "dev", &ifname])
+            .status();
+        for extra in &plan.extra_route_cidrs {
+            let _ = Command::new("ip")
+                .args(["-6", "route", "replace", extra, "dev", &ifname])
+                .status();
         }
 
         #[allow(deprecated)]
@@ -806,6 +831,33 @@ mod windows_impl {
             ])
             .creation_flags(0x0800_0000)
             .status();
+
+        let _ = Command::new("netsh.exe")
+            .args([
+                "interface",
+                "ipv6",
+                "add",
+                "route",
+                &format!("prefix={}", plan.umbrella_cidr),
+                &format!("interface={adapter_name}"),
+                "store=active",
+            ])
+            .creation_flags(0x0800_0000)
+            .status();
+        for extra in &plan.extra_route_cidrs {
+            let _ = Command::new("netsh.exe")
+                .args([
+                    "interface",
+                    "ipv6",
+                    "add",
+                    "route",
+                    &format!("prefix={extra}"),
+                    &format!("interface={adapter_name}"),
+                    "store=active",
+                ])
+                .creation_flags(0x0800_0000)
+                .status();
+        }
 
         let stop_flag = Arc::new(AtomicBool::new(false));
         let read_event = unsafe { (api.get_read_wait_event)(session) };

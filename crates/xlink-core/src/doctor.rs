@@ -329,11 +329,8 @@ async fn probe_single_peer(
     };
 
     let (path_kind, selected_addr, path_rtt, datagram_mtu) = mux.inspect_path_summary();
-    match tokio::time::timeout(
-        Duration::from_secs(4),
-        mux.ping(runtime.pool.outbound_token()),
-    )
-    .await
+    let tok = runtime.pool.outbound_token_for_peer(peer_id);
+    match tokio::time::timeout(Duration::from_secs(4), mux.ping(tok.as_deref())).await
     {
         Ok(Ok(app_rtt)) => PeerProbeResult {
             alias: alias.to_string(),

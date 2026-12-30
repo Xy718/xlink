@@ -73,12 +73,26 @@ impl XlinkRuntime {
         let bound = bind_xlink_endpoint(secret_key, &cfg.node).await?;
         let initial_nic = bound.physical_nic.clone();
 
+        let effective_nets = cfg.effective_networks();
         let mut resolved_peers = BTreeMap::new();
         for (alias, pcfg) in &cfg.peers {
+            let net_id = pcfg.effective_network_id();
+            if effective_nets.get(&net_id).is_some_and(|n| !n.enabled) {
+                continue;
+            }
             resolved_peers.insert(alias.clone(), pcfg.to_endpoint_addr()?);
         }
 
-        let acl = AclPolicy::from_security_section(&cfg.security)?;
+        let ula_plan = Arc::new(UlaPlan::build_multi_network(
+            bound.endpoint.id(),
+            &node_name,
+            cfg.virtual_dns.ula_prefix.as_deref(),
+            &effective_nets,
+            &resolved_peers,
+            &cfg.peers,
+        )?);
+
+        let acl = AclPolicy::from_config_sections(&cfg.security, &effective_nets)?;
         let router = Arc::new(PeerRouter::build(
             &resolved_peers,
             &cfg.peers,
@@ -87,12 +101,15 @@ impl XlinkRuntime {
                 .and_then(|s| s.default_peer.as_deref()),
         )?);
 
-        let pool = PeerPool::new(
+        let pool = PeerPool::new_with_networks(
             node_name.clone(),
             bound,
             acl,
             cfg.security.token.clone().filter(|s| !s.is_empty()),
+            effective_nets,
+            &cfg.peers,
             resolved_peers.clone(),
+            ula_plan.clone(),
         );
 
         let mut tasks = Vec::new();
@@ -152,6 +169,8 @@ impl XlinkRuntime {
                                 )
                                 .await;
                             });
+                        } else if let Ok(mux) = pool_auto.get_or_connect(peer_id).await {
+                            pool_auto.spawn_background_mesh_sync(peer_id, mux);
                         }
                     }
                 }
@@ -174,12 +193,15 @@ impl XlinkRuntime {
 
         // Start pure-IPv6 ULA (`fd00::/8`) + `.xlink` Split-DNS native access if enabled
         let (virtual_dns_status, virtual_dns_res) =
-            setup_virtual_dns_subsystem(&cfg, &node_name, &resolved_peers, &pool).await;
+            setup_virtual_dns_subsystem(&cfg, ula_plan, &pool).await;
 
         // Start static forward (-L) and reverse forward (-R) port mappings
         let mut bound_forwards = Vec::new();
         for (alias, pcfg) in &cfg.peers {
-            let peer_id = resolved_peers[alias].id;
+            let Some(resolved) = resolved_peers.get(alias) else {
+                continue;
+            };
+            let peer_id = resolved.id;
             for f_spec in &pcfg.forwards {
                 let rule = PortMappingRule::from_str(f_spec)?;
                 let (actual, handle) =
@@ -256,8 +278,7 @@ impl XlinkRuntime {
 
 async fn setup_virtual_dns_subsystem(
     cfg: &XlinkConfig,
-    node_name: &str,
-    resolved_peers: &BTreeMap<String, iroh::EndpointAddr>,
+    plan: Arc<UlaPlan>,
     pool: &Arc<PeerPool>,
 ) -> (VirtualDnsStatus, Option<VirtualDnsResources>) {
     if !cfg.virtual_dns.enabled {
@@ -266,27 +287,6 @@ async fn setup_virtual_dns_subsystem(
         }
         return (VirtualDnsStatus::default(), None);
     }
-
-    let plan = match UlaPlan::build(
-        pool.endpoint().id(),
-        node_name,
-        cfg.virtual_dns.ula_prefix.as_deref(),
-        resolved_peers,
-    ) {
-        Ok(p) => Arc::new(p),
-        Err(e) => {
-            let msg = format!("{e:#}");
-            pool.record_event("error", "ula_dns", format!("初始化IPv6 ULA地址规划失败: {msg}"));
-            return (
-                VirtualDnsStatus {
-                    enabled: true,
-                    error: Some(msg),
-                    ..Default::default()
-                },
-                None,
-            );
-        }
-    };
 
     let mappings = plan.peer_mappings_report();
     let (actual_dns_addr, mut vd_tasks) =

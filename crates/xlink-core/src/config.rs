@@ -17,6 +17,9 @@ pub const XLINK_ALPN: &[u8] = b"xlink/v1";
 /// Virtual domain suffix intercepted by the local SOCKS5/HTTP gateway.
 pub const VIRTUAL_DOMAIN_SUFFIX: &str = ".xlink";
 
+/// Default Overlay Network Group identifier when not explicitly specified on a peer.
+pub const DEFAULT_NETWORK_ID: &str = "default";
+
 /// Default GitHub repository used by the built-in self-updater.
 pub const DEFAULT_UPDATE_REPO: &str = "Xy718/xlink";
 
@@ -219,6 +222,8 @@ pub struct XlinkConfig {
     pub virtual_dns: VirtualDnsSection,
     pub socks5: Option<Socks5Section>,
     #[serde(default)]
+    pub networks: BTreeMap<String, OverlayNetworkConfig>,
+    #[serde(default)]
     pub peers: BTreeMap<String, PeerConfig>,
 }
 
@@ -274,7 +279,57 @@ impl XlinkConfig {
         {
             copy.update.github_token = Some("***redacted***".to_string());
         }
+        for net in copy.networks.values_mut() {
+            if net.token.as_ref().is_some_and(|t| !t.is_empty()) {
+                net.token = Some("***redacted***".to_string());
+            }
+        }
         copy
+    }
+
+    ///返回包含默认网络组与所有对等节点引用网络组在内的完整Overlay网络表(100%向后兼容旧配置)
+    pub fn effective_networks(&self) -> BTreeMap<String, OverlayNetworkConfig> {
+        let mut map = BTreeMap::new();
+        for (raw_id, cfg) in &self.networks {
+            let id = normalize_network_id(raw_id);
+            if !id.is_empty() {
+                map.insert(id, cfg.clone());
+            }
+        }
+        map.entry(DEFAULT_NETWORK_ID.to_string())
+            .or_insert_with(|| OverlayNetworkConfig {
+                name: "默认Overlay网络".to_string(),
+                ula_subnet: self.virtual_dns.ula_prefix.clone(),
+                token: None,
+                enabled: true,
+            });
+        for pcfg in self.peers.values() {
+            let nid = pcfg.effective_network_id();
+            map.entry(nid.clone())
+                .or_insert_with(|| OverlayNetworkConfig {
+                    name: nid,
+                    ula_subnet: None,
+                    token: None,
+                    enabled: true,
+                });
+        }
+        map
+    }
+
+    ///解析指定Overlay网络组的有效预共享密钥(优先使用组独立PSK，未设置时继承全局security.token)
+    pub fn effective_token_for_network(&self, network_id: &str) -> Option<String> {
+        let nid = normalize_network_id(network_id);
+        if let Some(net) = self.networks.get(&nid)
+            && let Some(ref t) = net.token
+            && !t.trim().is_empty()
+        {
+            return Some(t.trim().to_string());
+        }
+        self.security
+            .token
+            .as_ref()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
     }
 }
 
@@ -443,10 +498,49 @@ pub struct Socks5Section {
     pub default_peer: Option<String>,
 }
 
+/// Overlay Network Group (`[networks.<id>]`) isolating virtual IPv6 ULA subnet, DNS zone, and optional PSK.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OverlayNetworkConfig {
+    pub name: String,
+    pub ula_subnet: Option<String>,
+    pub token: Option<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl Default for OverlayNetworkConfig {
+    fn default() -> Self {
+        Self {
+            name: "默认Overlay网络".to_string(),
+            ula_subnet: None,
+            token: None,
+            enabled: true,
+        }
+    }
+}
+
+pub fn normalize_network_id(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' {
+            out.push(ch.to_ascii_lowercase());
+        } else if ch == '_' || ch == ' ' {
+            out.push('-');
+        }
+    }
+    let clean = out.trim_matches('-').to_string();
+    if clean.is_empty() {
+        DEFAULT_NETWORK_ID.to_string()
+    } else {
+        clean
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PeerConfig {
     pub id: Option<String>,
     pub ticket: Option<String>,
+    pub network: Option<String>,
     #[serde(default)]
     pub direct_addrs: Vec<SocketAddr>,
     pub relay_url: Option<String>,
@@ -459,6 +553,12 @@ pub struct PeerConfig {
 }
 
 impl PeerConfig {
+    pub fn effective_network_id(&self) -> String {
+        self.network
+            .as_deref()
+            .map(normalize_network_id)
+            .unwrap_or_else(|| DEFAULT_NETWORK_ID.to_string())
+    }
     /// Resolves this peer configuration into an Iroh `EndpointAddr`.
     pub fn to_endpoint_addr(&self) -> Result<EndpointAddr> {
         if let Some(ticket_str) = &self.ticket {
@@ -557,10 +657,50 @@ impl XlinkTicket {
     }
 }
 
+/// Shareable Overlay Network Group invitation credential (`xlknet1:<base64url>`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OverlayInviteTicket {
+    pub network_id: String,
+    pub network_name: String,
+    #[serde(default)]
+    pub ula_subnet: Option<String>,
+    #[serde(default)]
+    pub token: Option<String>,
+    pub bootstrap_alias: String,
+    pub bootstrap_ticket: String,
+}
+
+impl OverlayInviteTicket {
+    pub fn encode(&self) -> Result<String> {
+        let json = serde_json::to_vec(self)?;
+        Ok(format!(
+            "xlknet1:{}",
+            data_encoding::BASE64URL_NOPAD.encode(&json)
+        ))
+    }
+
+    pub fn decode(raw: &str) -> Result<Self> {
+        let body = raw
+            .trim()
+            .strip_prefix("xlknet1:")
+            .ok_or_else(|| anyhow!("无效的网络组邀请码前缀(应以 'xlknet1:' 开头)"))?;
+        let bytes = data_encoding::BASE64URL_NOPAD
+            .decode(body.as_bytes())
+            .context("网络组邀请码Base64解码失败")?;
+        let mut parsed: Self =
+            serde_json::from_slice(&bytes).context("网络组邀请码JSON载荷无效")?;
+        parsed.network_id = normalize_network_id(&parsed.network_id);
+        XlinkTicket::decode(&parsed.bootstrap_ticket)
+            .context("网络组邀请码内的引导节点Ticket无效")?;
+        Ok(parsed)
+    }
+}
+
 /// Inbound zero-trust access control policy enforced by every peer node.
 #[derive(Debug, Clone)]
 pub struct AclPolicy {
     pub token: Option<String>,
+    pub network_tokens: BTreeMap<String, Option<String>>,
     pub allowed_peers: Vec<EndpointId>,
     pub allowed_subnets: Vec<IpNet>,
     pub allow_remote_bind: bool,
@@ -568,6 +708,13 @@ pub struct AclPolicy {
 
 impl AclPolicy {
     pub fn from_security_section(sec: &SecuritySection) -> Result<Self> {
+        Self::from_config_sections(sec, &BTreeMap::new())
+    }
+
+    pub fn from_config_sections(
+        sec: &SecuritySection,
+        networks: &BTreeMap<String, OverlayNetworkConfig>,
+    ) -> Result<Self> {
         let mut allowed_peers = Vec::new();
         for p in &sec.allow_peers {
             let id: EndpointId = p
@@ -582,12 +729,52 @@ impl AclPolicy {
                 .with_context(|| format!("Invalid CIDR in allow_subnets: '{s}'"))?;
             allowed_subnets.push(net);
         }
+        let global_tok = sec.token.clone().filter(|t| !t.is_empty());
+        let mut network_tokens = BTreeMap::new();
+        for (raw_id, ncfg) in networks {
+            if !ncfg.enabled {
+                continue;
+            }
+            let nid = normalize_network_id(raw_id);
+            let eff = ncfg
+                .token
+                .clone()
+                .filter(|t| !t.trim().is_empty())
+                .or_else(|| global_tok.clone());
+            network_tokens.insert(nid, eff);
+        }
+        if network_tokens.is_empty() {
+            network_tokens.insert(DEFAULT_NETWORK_ID.to_string(), global_tok.clone());
+        }
         Ok(Self {
-            token: sec.token.clone().filter(|t| !t.is_empty()),
+            token: global_tok,
+            network_tokens,
             allowed_peers,
             allowed_subnets,
             allow_remote_bind: sec.allow_remote_bind,
         })
+    }
+
+    ///校验入站请求BLAKE3鉴权证明，支持全局PSK或任意已启用Overlay网络组的独立PSK，返回匹配的网络组ID
+    pub fn verify_auth_proof(
+        &self,
+        proof: &[u8; 32],
+        client_pubkey: &[u8; 32],
+        server_pubkey: &[u8; 32],
+        context: &str,
+    ) -> Option<String> {
+        let default_expected =
+            compute_auth_proof(self.token.as_deref(), client_pubkey, server_pubkey, context);
+        if &default_expected == proof {
+            return Some(DEFAULT_NETWORK_ID.to_string());
+        }
+        for (nid, tok) in &self.network_tokens {
+            let exp = compute_auth_proof(tok.as_deref(), client_pubkey, server_pubkey, context);
+            if &exp == proof {
+                return Some(nid.clone());
+            }
+        }
+        None
     }
 
     pub fn is_peer_allowed(&self, peer_id: &EndpointId) -> bool {
@@ -702,11 +889,21 @@ impl PeerRouter {
         let clean_host = strip_brackets(host);
         let lower = clean_host.to_ascii_lowercase();
 
-        // 1. `<alias>.xlink` virtual domain -> peer's 127.0.0.1
-        if let Some(alias) = lower.strip_suffix(VIRTUAL_DOMAIN_SUFFIX)
-            && let Some(&peer_id) = self.aliases.get(alias)
-        {
-            return Ok((peer_id, "127.0.0.1".to_string(), port));
+        // 1. `<alias>.xlink` or `<alias>.<network>.xlink` virtual domain -> peer's 127.0.0.1
+        if let Some(stem) = lower.strip_suffix(VIRTUAL_DOMAIN_SUFFIX) {
+            if let Some(&peer_id) = self.aliases.get(stem) {
+                return Ok((peer_id, "127.0.0.1".to_string(), port));
+            }
+            if let Some((first_part, _net_part)) = stem.rsplit_once('.') {
+                if let Some(&peer_id) = self.aliases.get(first_part) {
+                    return Ok((peer_id, "127.0.0.1".to_string(), port));
+                }
+                if let Some((_, root_alias)) = first_part.rsplit_once('.')
+                    && let Some(&peer_id) = self.aliases.get(root_alias)
+                {
+                    return Ok((peer_id, "127.0.0.1".to_string(), port));
+                }
+            }
         }
 
         // 2. Direct bare `<alias>` hostname -> peer's 127.0.0.1
@@ -906,5 +1103,92 @@ mod tests {
         let (pid3, host3, _) = router.resolve_route("git.corp.local", 443).unwrap();
         assert_eq!(pid3, sk.public());
         assert_eq!(host3, "git.corp.local");
+
+        //支持Overlay网络组作用域域名<alias>.<network>.xlink与子域名
+        let (pid4, host4, port4) = router
+            .resolve_route("office-mac.corp-rd.xlink", 8080)
+            .unwrap();
+        assert_eq!(pid4, sk.public());
+        assert_eq!(host4, "127.0.0.1");
+        assert_eq!(port4, 8080);
+
+        let (pid5, host5, _) = router
+            .resolve_route("api.office-mac.corp-rd.xlink", 9000)
+            .unwrap();
+        assert_eq!(pid5, sk.public());
+        assert_eq!(host5, "127.0.0.1");
+    }
+
+    #[test]
+    fn overlay_invite_ticket_roundtrip_and_group_psk_acl() {
+        let sk = SecretKey::generate();
+        let addr = EndpointAddr::new(sk.public())
+            .with_ip_addr("10.20.30.40:19820".parse().unwrap());
+        let boot_ticket = XlinkTicket::from_endpoint_addr(&addr).encode().unwrap();
+
+        let invite = OverlayInviteTicket {
+            network_id: "Corp_RD_Mesh".to_string(),
+            network_name: "研发内网组".to_string(),
+            ula_subnet: Some("fd91:2a44:88bc:1020::/64".to_string()),
+            token: Some("rd-mesh-psk-2026".to_string()),
+            bootstrap_alias: "office-mac".to_string(),
+            bootstrap_ticket: boot_ticket.clone(),
+        };
+        let encoded = invite.encode().unwrap();
+        assert!(encoded.starts_with("xlknet1:"));
+
+        let decoded = OverlayInviteTicket::decode(&encoded).unwrap();
+        assert_eq!(decoded.network_id, "corp-rd-mesh");
+        assert_eq!(decoded.network_name, "研发内网组");
+        assert_eq!(
+            decoded.ula_subnet.as_deref(),
+            Some("fd91:2a44:88bc:1020::/64")
+        );
+        assert_eq!(decoded.token.as_deref(), Some("rd-mesh-psk-2026"));
+        assert_eq!(decoded.bootstrap_alias, "office-mac");
+        assert_eq!(decoded.bootstrap_ticket, boot_ticket);
+
+        //校验多Overlay网络组独立PSK鉴权隔离
+        let sec = SecuritySection {
+            token: Some("global-default-psk".to_string()),
+            allow_peers: vec![],
+            allow_subnets: vec![],
+            allow_remote_bind: false,
+        };
+        let mut nets = BTreeMap::new();
+        nets.insert(
+            "corp-rd-mesh".to_string(),
+            OverlayNetworkConfig {
+                name: "研发内网组".to_string(),
+                ula_subnet: None,
+                token: Some("rd-mesh-psk-2026".to_string()),
+                enabled: true,
+            },
+        );
+        let acl = AclPolicy::from_config_sections(&sec, &nets).unwrap();
+        let cli_pk = [1u8; 32];
+        let srv_pk = [2u8; 32];
+        let ctx = "mesh-sync";
+
+        let group_proof =
+            compute_auth_proof(Some("rd-mesh-psk-2026"), &cli_pk, &srv_pk, ctx);
+        assert_eq!(
+            acl.verify_auth_proof(&group_proof, &cli_pk, &srv_pk, ctx)
+                .as_deref(),
+            Some("corp-rd-mesh")
+        );
+
+        let default_proof =
+            compute_auth_proof(Some("global-default-psk"), &cli_pk, &srv_pk, ctx);
+        assert_eq!(
+            acl.verify_auth_proof(&default_proof, &cli_pk, &srv_pk, ctx)
+                .as_deref(),
+            Some("default")
+        );
+
+        let wrong_proof = compute_auth_proof(Some("intruder-psk"), &cli_pk, &srv_pk, ctx);
+        assert!(acl
+            .verify_auth_proof(&wrong_proof, &cli_pk, &srv_pk, ctx)
+            .is_none());
     }
 }

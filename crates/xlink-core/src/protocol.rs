@@ -40,6 +40,7 @@ pub enum StreamCommand {
     Ping = 0x06,
     BenchStream = 0x07,
     BenchDatagram = 0x08,
+    MeshSync = 0x09,
 }
 
 impl TryFrom<u8> for StreamCommand {
@@ -55,6 +56,7 @@ impl TryFrom<u8> for StreamCommand {
             0x06 => Ok(Self::Ping),
             0x07 => Ok(Self::BenchStream),
             0x08 => Ok(Self::BenchDatagram),
+            0x09 => Ok(Self::MeshSync),
             other => bail!("Unknown XLK1 stream command: 0x{other:02x}"),
         }
     }
@@ -202,6 +204,30 @@ pub struct DatagramBenchStats {
     pub bytes_received: u64,
     pub out_of_order_packets: u64,
     pub jitter_ms: f64,
+}
+
+///同Overlay网络组内的节点拓扑摘要条目(用于MeshSync自动交换组内成员视图)
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MeshMemberBrief {
+    pub alias: String,
+    pub peer_id: String,
+    #[serde(default)]
+    pub ticket: Option<String>,
+    #[serde(default)]
+    pub connected: bool,
+}
+
+///连接建立后在同组对等节点间双向交换的Overlay拓扑声明载荷
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MeshSyncPayload {
+    pub node_id: String,
+    pub node_name: String,
+    pub network_id: String,
+    pub network_name: String,
+    #[serde(default)]
+    pub ticket: Option<String>,
+    #[serde(default)]
+    pub members: Vec<MeshMemberBrief>,
 }
 
 /// Encodes an application UDP packet into one or more QUIC RFC 9221 Datagram frames

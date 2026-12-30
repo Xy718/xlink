@@ -17,7 +17,10 @@ use tokio::{
 };
 use tracing::{debug, info};
 
-use crate::config::VIRTUAL_DOMAIN_SUFFIX;
+use crate::config::{
+    DEFAULT_NETWORK_ID, OverlayNetworkConfig, PeerConfig, VIRTUAL_DOMAIN_SUFFIX,
+    normalize_network_id,
+};
 
 const MANAGED_HOSTS_BEGIN: &str = "# >>> xlink-managed-hosts >>>";
 const MANAGED_HOSTS_END: &str = "# <<< xlink-managed-hosts <<<";
@@ -27,27 +30,54 @@ const DNS_TTL_SECS: u32 = 15;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerDomainMapping {
     pub alias: String,
+    #[serde(default = "default_net_id_str")]
+    pub network_id: String,
     pub domain: String,
+    #[serde(default)]
+    pub network_domain: String,
     pub ula_ipv6: String,
+}
+
+fn default_net_id_str() -> String {
+    DEFAULT_NETWORK_ID.to_string()
+}
+
+#[derive(Debug, Clone)]
+pub struct NetworkUlaSlice {
+    pub network_id: String,
+    pub network_name: String,
+    pub prefix_bytes: [u8; 8],
+    pub subnet_cidr: String,
+    pub local_ula: Ipv6Addr,
+    pub dns_zone: String,
 }
 
 #[derive(Debug, Clone)]
 pub struct PeerUlaEntry {
     pub alias: String,
+    pub network_id: String,
     pub domain: String,
+    pub network_domain: String,
     pub peer_id: EndpointId,
     pub ula_ip: Ipv6Addr,
 }
 
-///RFC 4193纯IPv6本地唯一地址(fd00::/8)规划表，零IPv4网段占用，彻底隔离云VPC与OpenVPN路由
+///RFC 4193纯IPv6多Overlay网络组地址规划表：
+///在同一48位Global ID伞形前缀下为每个Overlay网络组分配独立/64子网(支持自定义/64覆盖)，零IPv4网段占用
 #[derive(Debug, Clone)]
 pub struct UlaPlan {
     pub prefix_bytes: [u8; 8],
     pub subnet_cidr: String,
+    pub umbrella_cidr: String,
+    pub extra_route_cidrs: Vec<String>,
     pub local_alias: String,
     pub local_domain: String,
     pub local_ula: Ipv6Addr,
+    pub network_slices: BTreeMap<String, NetworkUlaSlice>,
+    active_prefixes: HashSet<[u8; 8]>,
+    local_ulas: HashSet<Ipv6Addr>,
     pub by_alias: BTreeMap<String, PeerUlaEntry>,
+    pub by_scoped_fqdn: HashMap<String, Ipv6Addr>,
     pub by_ip: HashMap<Ipv6Addr, PeerUlaEntry>,
 }
 
@@ -58,14 +88,66 @@ impl UlaPlan {
         custom_prefix: Option<&str>,
         peers: &BTreeMap<String, EndpointAddr>,
     ) -> Result<Self> {
-        let prefix_bytes = match custom_prefix.map(str::trim).filter(|s| !s.is_empty()) {
+        let mut default_nets = BTreeMap::new();
+        default_nets.insert(
+            DEFAULT_NETWORK_ID.to_string(),
+            OverlayNetworkConfig {
+                name: "默认Overlay网络".to_string(),
+                ula_subnet: custom_prefix.map(ToString::to_string),
+                token: None,
+                enabled: true,
+            },
+        );
+        Self::build_multi_network(
+            local_id,
+            local_name,
+            custom_prefix,
+            &default_nets,
+            peers,
+            &BTreeMap::new(),
+        )
+    }
+
+    pub fn build_multi_network(
+        local_id: EndpointId,
+        local_name: &str,
+        custom_default_prefix: Option<&str>,
+        networks: &BTreeMap<String, OverlayNetworkConfig>,
+        peers: &BTreeMap<String, EndpointAddr>,
+        peer_configs: &BTreeMap<String, PeerConfig>,
+    ) -> Result<Self> {
+        let default_prefix = match custom_default_prefix.map(str::trim).filter(|s| !s.is_empty()) {
             Some(raw) => parse_custom_ula_prefix(raw)?,
             None => derive_conflict_free_ula_prefix(local_id),
         };
 
-        let local_ula = build_ula_addr(prefix_bytes, [0, 0, 0, 0, 0, 0, 0, 1]);
-        let subnet_base = build_ula_addr(prefix_bytes, [0; 8]);
-        let subnet_cidr = format!("{subnet_base}/64");
+        let global_48: [u8; 6] = [
+            default_prefix[0],
+            default_prefix[1],
+            default_prefix[2],
+            default_prefix[3],
+            default_prefix[4],
+            default_prefix[5],
+        ];
+        let umbrella_base = Ipv6Addr::from([
+            global_48[0],
+            global_48[1],
+            global_48[2],
+            global_48[3],
+            global_48[4],
+            global_48[5],
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ]);
+        let umbrella_cidr = format!("{umbrella_base}/48");
 
         let clean_local = sanitize_dns_label(local_name);
         let local_alias = if clean_local.is_empty() {
@@ -75,23 +157,104 @@ impl UlaPlan {
         };
         let local_domain = format!("{local_alias}{VIRTUAL_DOMAIN_SUFFIX}");
 
-        let mut used_ips = HashSet::new();
-        used_ips.insert(subnet_base);
-        used_ips.insert(local_ula);
+        let mut active_prefixes = HashSet::new();
+        let mut local_ulas = HashSet::new();
+        let mut extra_route_cidrs = Vec::new();
+        let mut network_slices = BTreeMap::new();
+
+        //先注册默认网络组，保证default始终稳定使用default_prefix(兼容既有IP不变)
+        let mut ordered_nets: BTreeMap<String, OverlayNetworkConfig> = BTreeMap::new();
+        for (k, v) in networks {
+            ordered_nets.insert(normalize_network_id(k), v.clone());
+        }
+        ordered_nets
+            .entry(DEFAULT_NETWORK_ID.to_string())
+            .or_insert_with(|| OverlayNetworkConfig {
+                name: "默认Overlay网络".to_string(),
+                ula_subnet: custom_default_prefix.map(ToString::to_string),
+                token: None,
+                enabled: true,
+            });
+
+        for (nid, ncfg) in &ordered_nets {
+            let p_bytes = if let Some(raw_sub) =
+                ncfg.ula_subnet.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            {
+                parse_custom_ula_prefix(raw_sub)?
+            } else if nid == DEFAULT_NETWORK_ID {
+                default_prefix
+            } else {
+                derive_network_subnet_prefix(global_48, nid, &active_prefixes)
+            };
+
+            active_prefixes.insert(p_bytes);
+            let net_local_ula = build_ula_addr(p_bytes, [0, 0, 0, 0, 0, 0, 0, 1]);
+            local_ulas.insert(net_local_ula);
+            let net_base = build_ula_addr(p_bytes, [0; 8]);
+            let subnet_cidr = format!("{net_base}/64");
+            if p_bytes[..6] != global_48 {
+                extra_route_cidrs.push(subnet_cidr.clone());
+            }
+
+            let dns_zone = if nid == DEFAULT_NETWORK_ID {
+                "xlink".to_string()
+            } else {
+                format!("{nid}.xlink")
+            };
+
+            network_slices.insert(
+                nid.clone(),
+                NetworkUlaSlice {
+                    network_id: nid.clone(),
+                    network_name: ncfg.name.clone(),
+                    prefix_bytes: p_bytes,
+                    subnet_cidr,
+                    local_ula: net_local_ula,
+                    dns_zone,
+                },
+            );
+        }
+
+        let default_slice = network_slices[DEFAULT_NETWORK_ID].clone();
+        let local_ula = default_slice.local_ula;
+        let subnet_cidr = default_slice.subnet_cidr.clone();
+
+        let mut used_ips = local_ulas.clone();
+        for sl in network_slices.values() {
+            used_ips.insert(build_ula_addr(sl.prefix_bytes, [0; 8]));
+        }
 
         let mut by_alias = BTreeMap::new();
+        let mut by_scoped_fqdn = HashMap::new();
         let mut by_ip = HashMap::new();
+
+        for (nid, sl) in &network_slices {
+            by_scoped_fqdn.insert(format!("{local_alias}.{nid}.xlink"), sl.local_ula);
+        }
 
         for (alias, addr) in peers {
             let lower_alias = alias.trim().to_ascii_lowercase();
             if lower_alias.is_empty() {
                 continue;
             }
-            let ula_ip = derive_peer_ula_addr(prefix_bytes, addr.id, &mut used_ips);
+            let net_id = peer_configs
+                .get(alias)
+                .map(PeerConfig::effective_network_id)
+                .unwrap_or_else(|| DEFAULT_NETWORK_ID.to_string());
+            if ordered_nets.get(&net_id).is_some_and(|n| !n.enabled) {
+                continue;
+            }
+            let slice = network_slices.get(&net_id).unwrap_or(&default_slice);
+            let ula_ip = derive_peer_ula_addr(slice.prefix_bytes, addr.id, &mut used_ips);
             let domain = format!("{lower_alias}{VIRTUAL_DOMAIN_SUFFIX}");
+            let network_domain = format!("{lower_alias}.{net_id}{VIRTUAL_DOMAIN_SUFFIX}");
+            by_scoped_fqdn.insert(network_domain.clone(), ula_ip);
+
             let entry = PeerUlaEntry {
                 alias: lower_alias.clone(),
+                network_id: net_id,
                 domain,
+                network_domain,
                 peer_id: addr.id,
                 ula_ip,
             };
@@ -100,12 +263,18 @@ impl UlaPlan {
         }
 
         Ok(Self {
-            prefix_bytes,
+            prefix_bytes: default_slice.prefix_bytes,
             subnet_cidr,
+            umbrella_cidr,
+            extra_route_cidrs,
             local_alias,
             local_domain,
             local_ula,
+            network_slices,
+            active_prefixes,
+            local_ulas,
             by_alias,
+            by_scoped_fqdn,
             by_ip,
         })
     }
@@ -115,26 +284,39 @@ impl UlaPlan {
             .values()
             .map(|e| PeerDomainMapping {
                 alias: e.alias.clone(),
+                network_id: e.network_id.clone(),
                 domain: e.domain.clone(),
+                network_domain: e.network_domain.clone(),
                 ula_ipv6: e.ula_ip.to_string(),
             })
             .collect()
     }
 
     pub fn hosts_entries(&self) -> Vec<(Ipv6Addr, String)> {
-        let mut list = Vec::with_capacity(self.by_alias.len() + 1);
+        let mut list = Vec::with_capacity(self.by_alias.len() * 2 + 2);
         list.push((self.local_ula, self.local_domain.clone()));
         for entry in self.by_alias.values() {
             list.push((entry.ula_ip, entry.domain.clone()));
+            if entry.network_id != DEFAULT_NETWORK_ID {
+                list.push((entry.ula_ip, entry.network_domain.clone()));
+            }
         }
         list
     }
 
-    ///解析<alias>.xlink、*.<alias>.xlink以及Split-DNS搜索域下的相对主机名
+    pub fn is_local_ula(&self, ip: Ipv6Addr) -> bool {
+        self.local_ulas.contains(&ip)
+    }
+
+    ///解析<alias>.xlink、<alias>.<network>.xlink、子域名通配以及Split-DNS搜索域相对主机名
     pub fn resolve_domain(&self, raw_qname: &str) -> Option<Ipv6Addr> {
         let q = raw_qname.trim().trim_end_matches('.').to_ascii_lowercase();
         if q.is_empty() {
             return None;
+        }
+
+        if let Some(&exact_scoped) = self.by_scoped_fqdn.get(&q) {
+            return Some(exact_scoped);
         }
 
         let candidate = if let Some(stripped) = q.strip_suffix(VIRTUAL_DOMAIN_SUFFIX) {
@@ -154,11 +336,21 @@ impl UlaPlan {
         if let Some(peer) = self.by_alias.get(candidate) {
             return Some(peer.ula_ip);
         }
-        //支持子域名通配(如web.office-mac.xlink直接路由至office-mac并保留HTTP Host头)
-        if let Some((_, root_alias)) = candidate.rsplit_once('.')
-            && let Some(peer) = self.by_alias.get(root_alias)
-        {
-            return Some(peer.ula_ip);
+        //支持*.<alias>.<network>.xlink与*.<alias>.xlink两级通配
+        if let Some((prefix_part, tail)) = candidate.rsplit_once('.') {
+            if let Some(peer) = self.by_alias.get(tail) {
+                return Some(peer.ula_ip);
+            }
+            let scoped_try = format!("{prefix_part}.{tail}.xlink");
+            if let Some(&ip) = self.by_scoped_fqdn.get(&scoped_try) {
+                return Some(ip);
+            }
+            if let Some((_, sub_alias)) = prefix_part.rsplit_once('.') {
+                let sub_scoped = format!("{sub_alias}.{tail}.xlink");
+                if let Some(&ip) = self.by_scoped_fqdn.get(&sub_scoped) {
+                    return Some(ip);
+                }
+            }
         }
         None
     }
@@ -166,14 +358,16 @@ impl UlaPlan {
     ///解析ip6.arpa反向PTR查询，使ping6与traceroute6直接回显节点.xlink域名
     pub fn resolve_ptr(&self, raw_qname: &str) -> Option<String> {
         let ip = parse_ip6_arpa_qname(raw_qname)?;
-        if ip == self.local_ula {
+        if self.is_local_ula(ip) {
             return Some(format!("{}.", self.local_domain));
         }
         self.by_ip.get(&ip).map(|e| format!("{}.", e.domain))
     }
 
     pub fn contains_ula_ip(&self, ip: Ipv6Addr) -> bool {
-        ip.octets()[..8] == self.prefix_bytes
+        let mut p = [0u8; 8];
+        p.copy_from_slice(&ip.octets()[..8]);
+        self.active_prefixes.contains(&p)
     }
 }
 
@@ -187,6 +381,10 @@ fn sanitize_dns_label(raw: &str) -> String {
         }
     }
     out.trim_matches('-').to_string()
+}
+
+pub fn validate_ula_prefix_str(raw: &str) -> Result<()> {
+    parse_custom_ula_prefix(raw).map(|_| ())
 }
 
 fn parse_custom_ula_prefix(raw: &str) -> Result<[u8; 8]> {
@@ -233,6 +431,42 @@ fn derive_conflict_free_ula_prefix(local_id: EndpointId) -> [u8; 8] {
         prefix[7] = s1;
     }
     prefix
+}
+
+fn derive_network_subnet_prefix(
+    global_48: [u8; 6],
+    network_id: &str,
+    taken: &HashSet<[u8; 8]>,
+) -> [u8; 8] {
+    let h = blake3::derive_key("xlink-ula-net-subnet-v1", network_id.as_bytes());
+    let base_sub = u16::from_be_bytes([h[0], h[1]]);
+    for step in 0..=u16::MAX {
+        let sub = base_sub.wrapping_add(step);
+        let [s0, s1] = sub.to_be_bytes();
+        let cand = [
+            global_48[0],
+            global_48[1],
+            global_48[2],
+            global_48[3],
+            global_48[4],
+            global_48[5],
+            s0,
+            s1,
+        ];
+        if !taken.contains(&cand) {
+            return cand;
+        }
+    }
+    [
+        global_48[0],
+        global_48[1],
+        global_48[2],
+        global_48[3],
+        global_48[4],
+        global_48[5],
+        h[0],
+        h[1],
+    ]
 }
 
 fn derive_peer_ula_addr(
@@ -954,5 +1188,111 @@ mod tests {
         //清理后精确还原至原始hosts
         let stripped = strip_managed_hosts_content(&updated);
         assert_eq!(stripped, orig);
+    }
+
+    #[test]
+    fn multi_overlay_network_ula_plan_isolates_subnets_and_preserves_default_ip() {
+        let local_sk = SecretKey::from_bytes(&[7u8; 32]);
+        let office_sk = SecretKey::from_bytes(&[9u8; 32]);
+        let home_sk = SecretKey::from_bytes(&[11u8; 32]);
+        let lab_sk = SecretKey::from_bytes(&[13u8; 32]);
+
+        let (legacy_plan, legacy_office_ip) = make_test_plan();
+
+        let mut nets = BTreeMap::new();
+        nets.insert(
+            "default".to_string(),
+            OverlayNetworkConfig {
+                name: "默认Overlay网络".to_string(),
+                ula_subnet: None,
+                token: None,
+                enabled: true,
+            },
+        );
+        nets.insert(
+            "corp-rd".to_string(),
+            OverlayNetworkConfig {
+                name: "研发组网".to_string(),
+                ula_subnet: None,
+                token: Some("rd-token".to_string()),
+                enabled: true,
+            },
+        );
+        nets.insert(
+            "ext-lab".to_string(),
+            OverlayNetworkConfig {
+                name: "外部实验室".to_string(),
+                ula_subnet: Some("fd88:1122:3344:5566::/64".to_string()),
+                token: None,
+                enabled: true,
+            },
+        );
+
+        let mut peers = BTreeMap::new();
+        peers.insert("office-mac".to_string(), EndpointAddr::new(office_sk.public()));
+        peers.insert("rd-build".to_string(), EndpointAddr::new(home_sk.public()));
+        peers.insert("lab-gpu".to_string(), EndpointAddr::new(lab_sk.public()));
+
+        let mut pcfgs = BTreeMap::new();
+        pcfgs.insert(
+            "office-mac".to_string(),
+            PeerConfig {
+                network: Some("default".to_string()),
+                ..Default::default()
+            },
+        );
+        pcfgs.insert(
+            "rd-build".to_string(),
+            PeerConfig {
+                network: Some("corp-rd".to_string()),
+                ..Default::default()
+            },
+        );
+        pcfgs.insert(
+            "lab-gpu".to_string(),
+            PeerConfig {
+                network: Some("ext-lab".to_string()),
+                ..Default::default()
+            },
+        );
+
+        let multi = UlaPlan::build_multi_network(
+            local_sk.public(),
+            "macbook-pro",
+            None,
+            &nets,
+            &peers,
+            &pcfgs,
+        )
+        .expect("build multi-network ULA plan");
+
+        //1.default组本机与对等节点ULA地址与v0.1.3单网络保持100%字节级一致
+        assert_eq!(multi.local_ula, legacy_plan.local_ula);
+        assert_eq!(multi.by_alias["office-mac"].ula_ip, legacy_office_ip);
+
+        //2.自动派生的corp-rd位于本机同一/48伞形前缀下但拥有独立/64子网ID
+        let def_slice = &multi.network_slices["default"];
+        let rd_slice = &multi.network_slices["corp-rd"];
+        assert_eq!(def_slice.prefix_bytes[..6], rd_slice.prefix_bytes[..6]);
+        assert_ne!(def_slice.prefix_bytes[6..8], rd_slice.prefix_bytes[6..8]);
+
+        //3.外部自定义/64前缀自动登记到extra_route_cidrs供虚拟网卡路由下发
+        assert_eq!(multi.extra_route_cidrs, vec!["fd88:1122:3344:5566::/64"]);
+        let lab_ip = multi.by_alias["lab-gpu"].ula_ip;
+        assert_eq!(
+            &lab_ip.octets()[..8],
+            &[0xfd, 0x88, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66]
+        );
+
+        //4.短域名<alias>.xlink与组作用域域名<alias>.<network>.xlink均可解析至对应组ULA地址
+        let rd_ip = multi.by_alias["rd-build"].ula_ip;
+        assert_eq!(multi.resolve_domain("rd-build.xlink"), Some(rd_ip));
+        assert_eq!(multi.resolve_domain("rd-build.corp-rd.xlink"), Some(rd_ip));
+        assert_eq!(multi.resolve_domain("svc.rd-build.corp-rd.xlink"), Some(rd_ip));
+        assert_eq!(multi.resolve_domain("lab-gpu.ext-lab.xlink"), Some(lab_ip));
+        assert_eq!(
+            multi.resolve_domain("macbook-pro.corp-rd.xlink"),
+            Some(rd_slice.local_ula)
+        );
     }
 }

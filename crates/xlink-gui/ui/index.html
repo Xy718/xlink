@@ -13,14 +13,14 @@
       <div class="brand-group">
         <div class="brand-mark" aria-hidden="true">X</div>
         <span class="brand-title">Xlink</span>
-        <button type="button" id="btn-open-update" class="version-badge" title="查看版本与检查更新">v0.1.4</button>
+        <button type="button" id="btn-open-update" class="version-badge" title="查看版本与检查更新">v0.1.5</button>
         <span id="mode-badge" class="status-pill pill-neutral">初始化中</span>
       </div>
 
       <nav class="nav-segmented" role="tablist" aria-label="主视图切换">
-        <button type="button" class="nav-tab is-active" data-view="overview">总览</button>
-        <button type="button" class="nav-tab" data-view="peers">节点与映射</button>
-        <button type="button" class="nav-tab" data-view="diagnostics">网络诊断</button>
+        <button type="button" class="nav-tab is-active" data-view="overview">Overlay拓扑</button>
+        <button type="button" class="nav-tab" data-view="peers">节点与端口转发</button>
+        <button type="button" class="nav-tab" data-view="diagnostics">链路诊断</button>
         <button type="button" class="nav-tab" data-view="settings">服务与设置</button>
       </nav>
 
@@ -40,95 +40,115 @@
     </div>
 
     <main class="main-stage">
-      <!--视图1:总览-->
+      <!--视图1:Overlay网络组与交互式实时拓扑工作台-->
       <section id="view-overview" class="view-panel is-active">
-        <div class="metrics-grid">
-          <article class="card metric-card">
-            <div class="card-head">
-              <span class="card-label">本机节点</span>
+        <!--顶部紧凑Underlay物理链路与本机端点状态条-->
+        <section class="card underlay-strip" aria-label="本机端点与Underlay链路摘要">
+          <div class="underlay-seg">
+            <div class="underlay-seg-top">
+              <span class="card-label">本机端点 (Local Endpoint)</span>
               <div class="inline-actions">
                 <button type="button" id="btn-copy-nodeid" class="btn btn-ghost btn-xs">复制公钥</button>
+                <button type="button" id="btn-ov-edit-local" class="btn btn-ghost btn-xs">修改本机</button>
               </div>
             </div>
-            <div id="ov-node-name" class="metric-primary">-</div>
-            <div class="kv-list">
-              <div class="kv-row"><span>公钥标识</span><code id="ov-node-id">-</code></div>
-              <div class="kv-row"><span>监听端口</span><code id="ov-bind-addrs">-</code></div>
+            <div class="underlay-seg-main">
+              <strong id="ov-node-name">-</strong>
+              <code id="ov-node-id" class="addr-code addr-muted">-</code>
+              <code id="ov-bind-addrs" class="addr-code addr-muted">-</code>
             </div>
-          </article>
+          </div>
 
-          <article class="card metric-card">
-            <div class="card-head">
-              <span class="card-label">物理网卡与代理隔离</span>
+          <div class="underlay-seg">
+            <div class="underlay-seg-top">
+              <span class="card-label">物理出口 (Underlay NIC)</span>
               <span id="ov-nic-badge" class="tag">检测中</span>
             </div>
-            <div id="ov-nic-name" class="metric-primary">-</div>
-            <div class="kv-list">
-              <div class="kv-row"><span>物理IPv4</span><code id="ov-nic-v4">-</code></div>
-              <div class="kv-row"><span>全局IPv6</span><code id="ov-nic-v6">-</code></div>
+            <div class="underlay-seg-main">
+              <strong id="ov-nic-name">-</strong>
+              <code id="ov-nic-v4" class="addr-code">-</code>
+              <code id="ov-nic-v6" class="addr-code addr-muted hidden">-</code>
+              <div id="ov-skipped-nics" class="chip-wrap-inline"></div>
             </div>
-            <div id="ov-skipped-nics" class="chip-wrap"></div>
-          </article>
+          </div>
 
-          <article class="card metric-card">
-            <div class="card-head">
-              <span class="card-label">NAT类型与公网映射</span>
+          <div class="underlay-seg">
+            <div class="underlay-seg-top">
+              <span class="card-label">NAT映射与信令策略</span>
               <span id="ov-nat-badge" class="tag">待探测</span>
             </div>
-            <div id="ov-nat-ext" class="metric-primary">-</div>
-            <div class="kv-list">
-              <div class="kv-row"><span>NAT判定</span><span id="ov-nat-kind">-</span></div>
-              <div class="kv-row"><span>中继策略</span><span id="ov-relay-mode">-</span></div>
-            </div>
-          </article>
-
-          <article class="card metric-card">
-            <div class="card-head">
-              <span class="card-label">本地接入网关</span>
-              <div class="inline-actions">
-                <button type="button" id="btn-copy-socks5" class="btn btn-ghost btn-xs">复制地址</button>
-              </div>
-            </div>
-            <div id="ov-socks5-addr" class="metric-primary">-</div>
-            <div class="kv-list">
-              <div class="kv-row"><span>虚拟域名</span><span id="ov-vdns-badge" class="tag">*.xlink 网关</span></div>
-              <div class="kv-row"><span>端口映射</span><button type="button" id="btn-goto-mappings" class="btn btn-ghost btn-xs">0条规则</button></div>
-            </div>
-          </article>
-        </div>
-
-        <section class="card table-card">
-          <div class="section-bar">
-            <h2 class="section-title">对等节点实时链路</h2>
-            <div class="toolbar-group">
-              <button type="button" id="btn-ov-add-peer" class="btn btn-secondary btn-sm">添加节点</button>
-              <button type="button" id="btn-ov-doctor" class="btn btn-secondary btn-sm">连通性自检</button>
+            <div class="underlay-seg-main">
+              <code id="ov-nat-ext" class="addr-code">-</code>
+              <span id="ov-nat-kind" class="hidden">-</span>
+              <span id="ov-relay-mode" class="meta-note">-</span>
             </div>
           </div>
 
-          <div id="ov-peers-empty" class="empty-box hidden">
-            <p class="empty-title">暂无已配置的对等节点</p>
-            <button type="button" id="btn-empty-add-peer" class="btn btn-primary btn-sm">添加首个对等节点</button>
-          </div>
-
-          <div id="ov-peers-table-wrap" class="table-scroll">
-            <table class="data-table">
-              <thead>
-                <tr>
-                  <th>节点别名</th>
-                  <th>虚拟域名</th>
-                  <th>链路状态</th>
-                  <th>对端传输地址</th>
-                  <th>延迟</th>
-                  <th>数据报MTU</th>
-                  <th>实时速率(上/下行)</th>
-                  <th class="col-right">操作</th>
-                </tr>
-              </thead>
-              <tbody id="ov-peers-tbody"></tbody>
-            </table>
+          <div class="underlay-seg">
+            <div class="underlay-seg-top">
+              <span class="card-label">本地接入平面 (Ingress)</span>
+              <span id="ov-vdns-badge" class="tag">*.xlink 网关</span>
+            </div>
+            <div class="underlay-seg-main">
+              <code id="ov-socks5-addr" class="addr-code">-</code>
+              <button type="button" id="btn-copy-socks5" class="btn btn-ghost btn-xs">复制网关</button>
+              <button type="button" id="btn-goto-mappings" class="btn btn-ghost btn-xs">0条转发</button>
+            </div>
           </div>
         </section>
+
+        <!--下方左栏(Overlay网络组目录) + 右侧主画布(交互式SVG拓扑图与选中节点操作栏)-->
+        <div class="topo-workspace">
+          <!--左栏:Overlay网络组列表与创建/入组入口-->
+          <aside class="card topo-sidebar" aria-label="Overlay网络组目录">
+            <div class="topo-sidebar-head">
+              <div class="section-title-row">
+                <h2 class="section-title">Overlay网络组</h2>
+                <span id="ov-net-count" class="count-pill">1</span>
+              </div>
+              <div class="topo-sidebar-actions">
+                <button type="button" id="btn-open-create-net" class="btn btn-primary btn-sm">+ 创建网络组</button>
+                <button type="button" id="btn-open-join-net" class="btn btn-secondary btn-sm">凭邀请码入组</button>
+              </div>
+            </div>
+
+            <div id="ov-network-list" class="net-group-list"></div>
+          </aside>
+
+          <!--主舞台:Overlay实时拓扑画布 + 底部选中节点/网络组快捷检查器-->
+          <section class="card topo-stage-card">
+            <div class="topo-stage-bar">
+              <div class="topo-scope-meta">
+                <h2 id="topo-scope-title" class="section-title">全部Overlay网络拓扑</h2>
+                <code id="topo-scope-subnet" class="mini-chip mono-chip">fd00::/48</code>
+                <code id="topo-scope-dns" class="mini-chip mono-chip">*.xlink</code>
+              </div>
+              <div class="toolbar-group">
+                <button type="button" id="btn-topo-add-peer" class="btn btn-primary btn-sm">+ 添加对等节点</button>
+                <button type="button" id="btn-topo-copy-invite" class="btn btn-secondary btn-sm">复制入组邀请码</button>
+                <button type="button" id="btn-topo-edit-net" class="btn btn-secondary btn-sm">配置当前网络组</button>
+                <button type="button" id="btn-ov-doctor" class="btn btn-secondary btn-sm">连通性自检</button>
+              </div>
+            </div>
+
+            <!--拓扑图例与交互画布-->
+            <div id="topo-canvas-scroll" class="topo-canvas-scroll">
+              <div class="topo-legend-bar">
+                <span class="legend-item"><i class="legend-line is-direct"></i>QUIC P2P直连 (DIRECT)</span>
+                <span class="legend-item"><i class="legend-line is-relay"></i>中继转发隧道 (RELAY)</span>
+                <span class="legend-item"><i class="legend-line is-idle"></i>待握手 / 同组发现 (IDLE / DISCOVERED)</span>
+              </div>
+
+              <div id="topo-stage-inner" class="topo-stage-inner">
+                <svg id="topo-svg-layer" class="topo-svg-layer" aria-hidden="true"></svg>
+                <div id="topo-nodes-layer" class="topo-nodes-layer"></div>
+              </div>
+            </div>
+
+            <!--选中对象属性与高频操作底栏-->
+            <footer id="topo-inspector-bar" class="topo-inspector-bar"></footer>
+          </section>
+        </div>
       </section>
 
       <!--视图2:节点与映射(使用分段控件拆分节点通讯录与端口映射两套工作流)-->
@@ -156,11 +176,17 @@
                 <h2 id="peer-form-title" class="section-title">添加对等节点</h2>
               </div>
               <form id="form-peer" class="clean-form" autocomplete="off">
-                <div class="field">
-                  <label for="input-peer-alias">节点别名</label>
-                  <input id="input-peer-alias" type="text" placeholder="office-mac" required />
-                  <div id="hint-peer-domain" class="field-feedback">保存后可通过SOCKS5/HTTP直接访问对应的.xlink域名</div>
+                <div class="field-row">
+                  <div class="field">
+                    <label for="input-peer-alias">对等节点别名 (Peer Alias)</label>
+                    <input id="input-peer-alias" type="text" placeholder="office-mac" required />
+                  </div>
+                  <div class="field">
+                    <label for="select-peer-network">所属Overlay网络组</label>
+                    <select id="select-peer-network"></select>
+                  </div>
                 </div>
+                <div id="hint-peer-domain" class="field-feedback">保存后可直接通过对应的.xlink虚拟域名访问</div>
 
                 <div class="field">
                   <label for="input-peer-id">节点公钥(NodeId)或连接凭证(Ticket)</label>
@@ -399,7 +425,7 @@
                 <div class="version-setting-bar">
                   <div class="version-setting-meta">
                     <span class="card-label">当前程序版本</span>
-                    <code id="set-current-version">v0.1.4</code>
+                    <code id="set-current-version">v0.1.5</code>
                     <span id="set-update-hint" class="tag hidden">发现新版本</span>
                   </div>
                   <button type="button" id="btn-settings-open-update" class="btn btn-secondary btn-sm">检查更新</button>
@@ -526,9 +552,9 @@
           <div class="update-summary-meta">
             <div class="update-ver-line">
               <span class="card-label">当前版本</span>
-              <code id="upd-cur-ver" class="ver-pill">v0.1.4</code>
+              <code id="upd-cur-ver" class="ver-pill">v0.1.5</code>
               <span id="upd-arrow" class="ver-arrow hidden">→</span>
-              <code id="upd-target-ver" class="ver-pill ver-pill-new hidden">v0.1.4</code>
+              <code id="upd-target-ver" class="ver-pill ver-pill-new hidden">v0.1.5</code>
               <span id="upd-behind-tag" class="tag tag-ok hidden"></span>
             </div>
             <div id="upd-summary-sub" class="field-feedback">正在读取版本信息...</div>
@@ -556,11 +582,11 @@
         <!--错误提示-->
         <div id="upd-error-box" class="update-error-card hidden"></div>
 
-        <!--私有库凭证与GitHub CLI浏览器一键授权折叠栏-->
-        <details id="upd-auth-fold" class="fold-panel">
+        <!--仅在私有更新源或触发鉴权/限流错误时按需显示的凭证折叠栏-->
+        <details id="upd-auth-fold" class="fold-panel hidden">
           <summary>
             <span>GitHub更新源凭证</span>
-            <span id="upd-auth-badge" class="tag">检测中</span>
+            <span id="upd-auth-badge" class="tag">未配置凭证</span>
           </summary>
           <div class="fold-body">
             <div id="upd-gh-cli-row" class="gh-login-bar hidden">
@@ -580,7 +606,7 @@
             </div>
 
             <div class="field">
-              <label for="input-upd-gh-token">私有库只读访问令牌(Personal Access Token，未装gh时填写)</label>
+              <label for="input-upd-gh-token">只读访问令牌 (Personal Access Token，私有仓库或API限流时填写)</label>
               <div class="input-action-row">
                 <input id="input-upd-gh-token" type="password" placeholder="ghp_... 或 github_pat_..." />
                 <button type="button" id="btn-save-upd-token" class="btn btn-secondary btn-sm">保存并检查</button>
@@ -603,6 +629,137 @@
       <div class="modal-footer">
         <button type="button" id="btn-close-update-footer" class="btn btn-secondary">关闭</button>
         <button type="button" id="btn-apply-update" class="btn btn-primary hidden">立即更新</button>
+      </div>
+    </div>
+  </div>
+
+  <!--Overlay网络组创建/配置与邀请码入组弹窗(首页直达)-->
+  <div id="modal-network" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-network-title">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2 id="modal-network-title" class="section-title">Overlay网络组管理</h2>
+        <button type="button" id="btn-close-net-x" class="btn btn-ghost btn-xs">关闭</button>
+      </div>
+
+      <div class="modal-body">
+        <div id="net-modal-tabs" class="sub-segmented full-width">
+          <button type="button" class="sub-tab is-active" data-net-tab="create">创建 / 配置网络组</button>
+          <button type="button" class="sub-tab" data-net-tab="join">凭邀请码加入网络组</button>
+        </div>
+
+        <!--子面板A:创建或编辑Overlay网络组-->
+        <form id="form-network-group" class="clean-form" autocomplete="off">
+          <div class="field-row">
+            <div class="field">
+              <label for="input-net-id">网络组标识 (Network ID)</label>
+              <input id="input-net-id" type="text" placeholder="office-mesh" required />
+            </div>
+            <div class="field">
+              <label for="input-net-name">网络组显示名称</label>
+              <input id="input-net-name" type="text" placeholder="办公核心组网" required />
+            </div>
+          </div>
+          <div id="hint-net-dns-preview" class="field-feedback">组专属DNS域: *.office-mesh.xlink</div>
+
+          <div class="field">
+            <label for="input-net-ula">RFC 4193 IPv6 ULA虚拟子网 (/64，留空自动派生隔离前缀)</label>
+            <div class="input-action-row">
+              <input id="input-net-ula" type="text" placeholder="留空自动在节点/48前缀下分配独立/64子网" />
+              <button type="button" id="btn-gen-net-ula" class="btn btn-secondary btn-sm">随机生成/64</button>
+            </div>
+          </div>
+
+          <div class="field">
+            <label for="input-net-token">网络组独立预共享密钥 (Group PSK，留空则继承全局PSK)</label>
+            <div class="input-action-row">
+              <input id="input-net-token" type="password" placeholder="留空继承全局鉴权密钥；填写则实现跨组鉴权隔离" />
+              <button type="button" id="btn-toggle-net-tok-vis" class="btn btn-secondary btn-sm">显示</button>
+              <button type="button" id="btn-gen-net-token" class="btn btn-secondary btn-sm">随机生成</button>
+            </div>
+          </div>
+
+          <label class="toggle-row">
+            <input id="input-net-enabled" type="checkbox" checked />
+            <span>启用此Overlay网络组及其成员节点隧道</span>
+          </label>
+
+          <div class="modal-inline-footer">
+            <button type="button" id="btn-delete-net" class="btn btn-danger-outline hidden">删除此网络组</button>
+            <div class="inline-actions" style="margin-left:auto">
+              <button type="button" id="btn-cancel-net" class="btn btn-secondary">取消</button>
+              <button type="submit" id="btn-save-net" class="btn btn-primary">保存网络组</button>
+            </div>
+          </div>
+        </form>
+
+        <!--子面板B:粘贴xlknet1邀请码一键加入网络组-->
+        <form id="form-join-network" class="clean-form hidden" autocomplete="off">
+          <div class="field">
+            <label for="input-net-invite">Overlay网络组入组邀请凭证 (xlknet1:...)</label>
+            <textarea id="input-net-invite" rows="4" placeholder="粘贴由其他节点生成的 xlknet1:... 入组邀请码" required></textarea>
+            <div id="hint-net-invite-preview" class="field-feedback">自动导入网络组名称、PSK鉴权密钥与引导对等节点</div>
+          </div>
+
+          <div class="modal-inline-footer">
+            <div class="inline-actions" style="margin-left:auto">
+              <button type="button" id="btn-cancel-join-net" class="btn btn-secondary">取消</button>
+              <button type="submit" id="btn-submit-join-net" class="btn btn-primary">导入并加入网络组</button>
+            </div>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <!--首页直达对等节点快速添加/编辑弹窗-->
+  <div id="modal-quick-peer" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-qp-title">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2 id="modal-qp-title" class="section-title">添加对等节点</h2>
+        <button type="button" id="btn-close-qp-x" class="btn btn-ghost btn-xs">关闭</button>
+      </div>
+
+      <div class="modal-body">
+        <form id="form-quick-peer" class="clean-form" autocomplete="off">
+          <div class="field-row">
+            <div class="field">
+              <label for="qp-alias">对等节点别名 (Peer Alias)</label>
+              <input id="qp-alias" type="text" placeholder="home-win" required />
+            </div>
+            <div class="field">
+              <label for="qp-network">所属Overlay网络组</label>
+              <select id="qp-network"></select>
+            </div>
+          </div>
+          <div id="qp-domain-hint" class="field-feedback">保存后可通过 &lt;别名&gt;.xlink 直接访问该节点</div>
+
+          <div class="field">
+            <label for="qp-id">节点Ed25519公钥 (EndpointId) 或连接凭证 (xlk1 Ticket)</label>
+            <textarea id="qp-id" rows="3" placeholder="粘贴52位公钥或 xlk1: 开头的连接凭证" required></textarea>
+            <div id="qp-ticket-hint" class="field-feedback">支持纯公钥无中心DHT/Pkarr寻址或带Underlay坐标的离线凭证</div>
+          </div>
+
+          <details class="fold-panel">
+            <summary>子网路由通告与静态Underlay直连端点 (可选)</summary>
+            <div class="fold-body">
+              <div class="field">
+                <label for="qp-routes">子网路由通告 (Subnet Routes CIDR / 内部域名后缀)</label>
+                <input id="qp-routes" type="text" placeholder="192.168.1.0/24, *.lan.internal" />
+              </div>
+              <div class="field">
+                <label for="qp-addrs">静态Underlay直连端点 (IP:Port，逗号分隔)</label>
+                <input id="qp-addrs" type="text" placeholder="192.168.1.20:19820" />
+              </div>
+            </div>
+          </details>
+
+          <div class="modal-inline-footer">
+            <div class="inline-actions" style="margin-left:auto">
+              <button type="button" id="btn-cancel-qp" class="btn btn-secondary">取消</button>
+              <button type="submit" id="btn-save-qp" class="btn btn-primary">保存节点并建连</button>
+            </div>
+          </div>
+        </form>
       </div>
     </div>
   </div>

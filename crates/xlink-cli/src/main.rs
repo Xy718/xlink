@@ -639,6 +639,22 @@ fn print_status_report(rep: &NodeStatusReport) {
     for f in &rep.active_forwards {
         println!("Port Mapping     : {f}");
     }
+    if !rep.overlay_networks.is_empty() {
+        println!("----------------------------------------------------------------");
+        println!("Overlay Networks ({}):", rep.overlay_networks.len());
+        for net in &rep.overlay_networks {
+            println!(
+                "  [{}] {}  subnet={}  dns={}  auth={}  online={}/{} peers",
+                net.id,
+                net.name,
+                net.ula_subnet,
+                net.dns_zone,
+                net.auth_mode,
+                net.online_peers,
+                net.members.len()
+            );
+        }
+    }
     if !rep.peers.is_empty() {
         println!("----------------------------------------------------------------");
         println!("Peers:");

@@ -1,59 +1,74 @@
-# xlink 对等节点标准配置文件示例
-# 用法: xlink up -c xlink.toml
+#xlink对等节点标准配置文件示例
+#用法: xlink up -c xlink.toml
 
 [node]
 name = "my-workstation"
 bind_port = 19820
-# 自动跳过 utun / wintun / Clash / Surge / Sing-box 等虚拟网卡直绑物理网卡
+#自动跳过utun/wintun/Clash/Surge/Sing-box等虚拟网卡直绑物理网卡
 bypass_vpn = true
-# 开启 BitTorrent Mainline DHT 零服务器去中心化寻址
+#开启BitTorrent Mainline DHT零服务器去中心化寻址
 enable_dht = true
-# 开启 Pkarr HTTPS 443 离线签名解析兜底 (防企业防火墙过滤 BT UDP)
+#开启Pkarr HTTPS 443离线签名解析兜底(防企业防火墙过滤BT UDP)
 enable_pkarr_https = true
-# 中继模式: "disabled" (默认纯零服务器) | "custom" (自建兜底中继) | "public"
+#中继模式: "disabled"(默认纯零服务器) | "custom"(自建兜底中继) | "public"
 relay_mode = "disabled"
-# relay_url = "https://relay.example.com"
+#relay_url = "https://relay.example.com"
 
 [security]
-# 共享访问密钥 (BLAKE3 挑战绑定, 留空则不校验密钥)
+#全局默认预共享密钥PSK(BLAKE3挑战绑定，留空则不校验密钥)
 token = "replace-with-your-strong-secret"
-# 允许入站连接的对端公钥白名单 (留空则允许所有持正确 token 的节点访问)
+#允许入站连接的对端公钥白名单(留空则允许所有持正确PSK的节点访问)
 allow_peers = []
-# 允许通过本机作为跳板访问的内网子网白名单 (默认仅允许访问本机 127.0.0.1 / ::1)
+#允许通过本机作为子网路由跳板访问的内网CIDR白名单(默认仅允许访问本机127.0.0.1与::1)
 allow_subnets = []
 
 [socks5]
-# 本地混合透明网关: 同时兼容 SOCKS5 (TCP + UDP Associate)、HTTP CONNECT 以及 <别名>.xlink 域名路由
+#本地混合透明网关:同时兼容SOCKS5(TCP + UDP Associate)、HTTP CONNECT以及<别名>.xlink/<别名>.<网络组>.xlink域名路由
 listen = "127.0.0.1:1080"
 
 [virtual_dns]
-# 可选开启 *.xlink 系统原生域名直通: 创建纯 IPv6 ULA (fd00::/8) 虚拟网卡并注册 .xlink 后缀解析
-# 完全不分配任何 IPv4 网段 (零 10.x / 172.16.x / 192.168.x / 100.64.x 占用, 与云 VPC OpenVPN 和 Fake-IP 代理彻底隔离)
+#可选开启*.xlink系统原生域名直通:创建纯IPv6 RFC 4193 ULA(fd00::/8)虚拟网卡并注册.xlink后缀解析
+#完全不分配任何IPv4网段(零10.x/172.16.x/192.168.x/100.64.x占用，与云VPC OpenVPN和Fake-IP代理彻底隔离)
 enabled = false
-# 本地 .xlink 后缀 DNS 监听地址 (不占用 53 端口)
+#本地.xlink后缀Split-DNS监听地址(不占用53端口)
 dns_listen = "127.0.0.1:19853"
-# 自动同步受控 hosts 标记块与 macOS /etc/resolver/xlink (退出或关闭开关时自动无痕移除)
+#自动同步受控hosts标记块与macOS /etc/resolver/xlink(退出或关闭开关时自动无痕移除)
 sync_hosts = true
 install_system_resolver = true
 
 [update]
-# 自动更新源 GitHub 仓库 (支持私有库与公开库)
+#自动更新源GitHub仓库(公开仓库默认免凭证匿名拉取；自建私有分支仓库可按需配置只读令牌)
 repo = "Xy718/xlink"
-# 启动后 10s 及每 2 小时自动后台检查新版本
+#启动后10s及每2小时自动后台检查新版本
 auto_check = true
-# 未安装 gh CLI 的节点可填入只读 Personal Access Token (Contents: Read-only)
-# github_token = "github_pat_..."
+#仅在指向自建私有GitHub仓库且未安装gh CLI时填写(Contents: Read-only)
+#github_token = "github_pat_..."
+
+#多Overlay网络组定义(未显式声明时自动合成[networks.default])
+[networks.default]
+name = "默认Overlay网络"
+enabled = true
+
+[networks.corp-rd]
+name = "研发内网组"
+#可选固定该组的RFC 4193 /64 ULA子网；留空则在本机/48伞形前缀下确定性派生独立/64子网
+#ula_subnet = "fd91:2a44:88bc:1020::/64"
+#可选为该Overlay网络组设置独立PSK(留空则继承[security].token)
+token = "replace-with-group-psk"
+enabled = true
 
 [peers.office-mac]
-id = "在此填入公司MacMini运行 xlink keygen 生成的52位公钥NodeId"
-# 可选直连坐标或 Ticket 加速首包建连
+id = "在此填入公司MacMini运行xlink keygen生成的52位公钥NodeId"
+#归属Overlay网络组ID(对应[networks.<id>]，默认"default")
+network = "corp-rd"
+#可选直连坐标或Ticket加速首包建连
 direct_addrs = []
-# 命中以下网段或内网域名后缀的 SOCKS5 流量自动路由至 office-mac
+#命中以下CIDR网段或内网域名后缀的流量自动路由至office-mac
 routes = ["192.168.1.0/24", "*.corp.local"]
-# 本地正向端口映射 (-L): <tcp|udp|udp-stream>:<本地端口>:<远端目标IP>:<远端端口>
+#本地正向端口转发(-L): <tcp|udp|udp-stream>:<本地端口>:<远端目标IP>:<远端端口>
 forwards = [
     "tcp:2222:127.0.0.1:22",
     "udp:9000:127.0.0.1:9000",
 ]
-# 远端反向端口映射 (-R): 让 office-mac 监听远端端口并回拨至本地目标端口
+#远端反向端口转发(-R): 让office-mac监听远端端口并回拨至本地目标端口
 reverse_forwards = []
