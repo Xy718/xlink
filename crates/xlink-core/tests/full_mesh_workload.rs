@@ -371,11 +371,17 @@ async fn streaming_grade_mixed_workload_and_priority_benchmark() {
             .unwrap();
 
         let mut remaining = total_bytes;
+        let mut chunks_sent = 0usize;
         while remaining > 0 {
             let n = remaining.min(chunk.len());
             expected_hasher.update(&chunk[..n]);
             send.write_all(&chunk[..n]).await.unwrap();
             remaining -= n;
+            chunks_sent += 1;
+            if chunks_sent % 2 == 0 {
+                //每128KiB微步定速1ms(约600~900Mbps千兆级吞吐)，避免单次瞬发超出Linux非特权默认的212KB net.core.rmem_max导致回环UDP尾丢包
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
         }
         send.finish().unwrap();
 
