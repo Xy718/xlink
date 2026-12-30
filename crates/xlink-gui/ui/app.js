@@ -3,6 +3,16 @@
 
   const tauriCore = window.__TAURI__ && window.__TAURI__.core;
   const tauriEvent = window.__TAURI__ && window.__TAURI__.event;
+  const setTooltip = (el, text, opts) => {
+    if (window.XlinkTooltip && typeof window.XlinkTooltip.set === "function") {
+      window.XlinkTooltip.set(el, text, opts);
+    }
+  };
+  const hideTooltip = () => {
+    if (window.XlinkTooltip && typeof window.XlinkTooltip.hide === "function") {
+      window.XlinkTooltip.hide();
+    }
+  };
 
   async function invokeCmd(cmd, args = {}) {
     if (!tauriCore || typeof tauriCore.invoke !== "function") {
@@ -13,7 +23,7 @@
 
   //全局前端状态快照
   const appState = {
-    version: "0.1.7",
+    version: "0.1.8",
     mode: "stopped",
     daemonPid: null,
     configPath: "",
@@ -591,11 +601,11 @@
     const localName = st?.node_name || cfg.node?.name || "未命名端点";
     $("ov-node-name").textContent = localName;
     $("ov-node-id").textContent = st ? shortId(st.node_id) : "未启动";
-    $("ov-node-id").title = st?.node_id || "";
+    setTooltip($("ov-node-id"), st?.node_id || "", { mono: true });
     const boundList = st?.bound_addrs || [];
     const bindText = boundList.length ? boundList[0] : `UDP:${cfg.node?.bind_port ?? 19820}`;
     $("ov-bind-addrs").textContent = bindText;
-    $("ov-bind-addrs").title = boundList.join(", ");
+    setTooltip($("ov-bind-addrs"), boundList.length > 1 ? boundList.join(", ") : "", { mono: true });
 
     const nic = st?.physical_nic;
     const inv = appState.networkInventory;
@@ -629,7 +639,7 @@
       const span = document.createElement("span");
       span.className = "mini-chip";
       span.textContent = `避让 ${item.split(" ")[0]}`;
-      span.title = item;
+      setTooltip(span, item, { mono: true });
       chipWrap.appendChild(span);
     });
 
@@ -650,15 +660,18 @@
       if (vd?.active) {
         vdnsBadge.className = "tag tag-ok";
         vdnsBadge.textContent = `ULA直通 (${vd.interface_name || "TUN"})`;
-        vdnsBadge.title = `RFC 4193纯IPv6虚拟网卡已激活，全系统支持 <节点>.xlink:任意端口 原生直连`;
+        setTooltip(
+          vdnsBadge,
+          "RFC 4193纯IPv6虚拟网卡已激活，全系统支持 <节点>.xlink:任意端口 原生直连"
+        );
       } else if (vd?.enabled && vd?.privilege_required) {
         vdnsBadge.className = "tag tag-warn";
         vdnsBadge.textContent = "ULA待提权";
-        vdnsBadge.title = "请在服务与设置页点击授权启用直通";
+        setTooltip(vdnsBadge, "请在服务与设置页点击授权启用直通");
       } else {
         vdnsBadge.className = "tag";
         vdnsBadge.textContent = "SOCKS5/HTTP网关";
-        vdnsBadge.title = "可在服务与设置页开启纯IPv6 ULA系统原生域名直通";
+        setTooltip(vdnsBadge, "可在服务与设置页开启纯IPv6 ULA系统原生域名直通");
       }
     }
 
@@ -709,10 +722,10 @@
         return `
           <div class="net-group-card ${isSel ? "is-selected" : ""}" data-select-net="${escapeHtml(net.id)}">
             <div class="net-card-top">
-              <span class="net-card-title" title="${escapeHtml(net.name)}">${escapeHtml(net.name)}</span>
+              <span class="net-card-title" data-tooltip="${escapeHtml(net.name)}" data-tooltip-overflow="1">${escapeHtml(net.name)}</span>
               ${stateBadge}
             </div>
-            <div class="net-card-addr" title="RFC 4193虚拟ULA /64子网">${escapeHtml(net.ula_subnet)}</div>
+            <div class="net-card-addr" data-tooltip="RFC 4193虚拟ULA /64子网">${escapeHtml(net.ula_subnet)}</div>
             <div class="net-card-stats">
               <code>${escapeHtml(net.id)} / ${escapeHtml(net.dns_zone)}</code>
               <span>在线 ${net.online_peers}/${net.members.length}${escapeHtml(discText)}</span>
@@ -798,12 +811,12 @@
             <span class="topo-node-role">本机端点 (Local Endpoint)</span>
             <span class="tag ${appState.mode === "stopped" ? "tag-warn" : "tag-ok"}">${appState.mode === "stopped" ? "离线" : "在线"}</span>
           </div>
-          <div class="topo-node-title" title="${escapeHtml(localName)}">${escapeHtml(localName)}</div>
+          <div class="topo-node-title" data-tooltip="${escapeHtml(localName)}" data-tooltip-overflow="1">${escapeHtml(localName)}</div>
           <div class="topo-node-kv">
-            <span title="物理出口接口与监听端点">Underlay: ${escapeHtml(nicName)} (${escapeHtml(nicV4)})</span>
+            <span data-tooltip="物理出口接口与IP地址">Underlay: ${escapeHtml(nicName)} (${escapeHtml(nicV4)})</span>
             <span>Listen: ${escapeHtml(bindText)}</span>
-            <span title="${escapeHtml(localUlaDisplay)}">ULA: ${escapeHtml(localUlaDisplay)}</span>
-            <span title="本地透明接入平面">Ingress: ${escapeHtml(ingressMode)}</span>
+            <span data-tooltip="${escapeHtml(localUlaDisplay)}" data-tooltip-mono="1" data-tooltip-overflow="1">ULA: ${escapeHtml(localUlaDisplay)}</span>
+            <span data-tooltip="本地透明接入平面">Ingress: ${escapeHtml(ingressMode)}</span>
           </div>
           <span id="topo-hub-port" class="topo-port-dot topo-port-right ${totalOnline > 0 ? "is-direct" : "is-idle"}"></span>
         </article>
@@ -828,9 +841,9 @@
 
             let roleTag = `<span class="mini-chip">Peer</span>`;
             if (m.role === "inbound") {
-              roleTag = `<span class="mini-chip" title="对端主动连入并经MeshSync上报身份">入站对端</span>`;
+              roleTag = `<span class="mini-chip" data-tooltip="对端主动连入并经MeshSync上报身份">入站对端</span>`;
             } else if (m.role === "discovered") {
-              roleTag = `<span class="tag tag-warn" title="经由同组节点MeshSync自动发现">同组发现</span>`;
+              roleTag = `<span class="tag tag-warn" data-tooltip="经由同组节点MeshSync自动发现">同组发现</span>`;
             }
 
             const pathBadge =
@@ -867,15 +880,15 @@
                   ${pathBadge}
                 </div>
                 <div class="topo-peer-addrs">
-                  <button type="button" class="domain-chip" data-copy-domain="${escapeHtml(m.domain)}" title="点击复制虚拟FQDN">${escapeHtml(m.domain)}</button>
+                  <button type="button" class="domain-chip" data-copy-domain="${escapeHtml(m.domain)}" data-tooltip="点击复制虚拟FQDN">${escapeHtml(m.domain)}</button>
                   ${
                     m.ula_ipv6
-                      ? `<code class="mini-chip mono-chip" title="RFC 4193虚拟IPv6地址">${escapeHtml(m.ula_ipv6)}</code>`
+                      ? `<code class="mini-chip mono-chip" data-tooltip="RFC 4193虚拟IPv6地址">${escapeHtml(m.ula_ipv6)}</code>`
                       : ""
                   }
                 </div>
                 <div class="topo-peer-foot">
-                  <span title="${escapeHtml(addrInfo.full || m.peer_id)}">${escapeHtml(underlayText)}</span>
+                  <span data-tooltip="${escapeHtml(addrInfo.full || m.peer_id)}" data-tooltip-mono="1">${escapeHtml(underlayText)}</span>
                   <span>${escapeHtml(metricText)}</span>
                 </div>
               </article>
@@ -889,7 +902,7 @@
               <div class="topo-zone-title-wrap">
                 <span class="topo-zone-name">${escapeHtml(net.name)}</span>
                 <code class="mini-chip mono-chip">${escapeHtml(net.id)}</code>
-                <code class="mini-chip mono-chip" title="该Overlay网络组独立RFC 4193 ULA /64子网">${escapeHtml(net.ula_subnet)}</code>
+                <code class="mini-chip mono-chip" data-tooltip="该Overlay网络组独立RFC 4193 ULA /64子网">${escapeHtml(net.ula_subnet)}</code>
                 <code class="mini-chip mono-chip">${escapeHtml(net.dns_zone)}</code>
                 <span class="tag ${authCls}">${authLabel}</span>
               </div>
@@ -925,7 +938,7 @@
       bar.innerHTML = `
         <div class="inspector-meta">
           <span class="inspector-title">已选本机端点: ${escapeHtml(localName)}</span>
-          <code class="mini-chip mono-chip" title="${escapeHtml(nodeId)}">Ed25519: ${escapeHtml(shortId(nodeId))}</code>
+          <code class="mini-chip mono-chip" data-tooltip="${escapeHtml(nodeId)}" data-tooltip-mono="1">Ed25519: ${escapeHtml(shortId(nodeId))}</code>
           <code class="mini-chip mono-chip">${escapeHtml(bindText)}</code>
           ${
             vd?.active
@@ -980,7 +993,7 @@
         <button type="button" class="domain-chip" data-copy-domain="${escapeHtml(member.domain)}">${escapeHtml(member.domain)}</button>
         ${
           member.ula_ipv6
-            ? `<button type="button" class="chip-btn mono-chip" data-copy-ula="${escapeHtml(member.ula_ipv6)}" title="点击复制节点ULA IPv6地址">${escapeHtml(member.ula_ipv6)}</button>`
+            ? `<button type="button" class="chip-btn mono-chip" data-copy-ula="${escapeHtml(member.ula_ipv6)}" data-tooltip="点击复制节点ULA IPv6地址">${escapeHtml(member.ula_ipv6)}</button>`
             : ""
         }
         <span class="meta-note">MTU ${member.max_datagram_mtu ?? "-"} B | 端口转发 ${member.forward_count} 条 | 子网路由 ${member.route_count} 条</span>
@@ -1259,7 +1272,7 @@
     $("set-allow-subnets").value = (cfg.security?.allow_subnets || []).join(", ");
     $("set-allow-peers").value = (cfg.security?.allow_peers || []).join(", ");
     $("settings-config-path").textContent = appState.configPath;
-    $("settings-config-path").title = appState.configPath;
+    setTooltip($("settings-config-path"), appState.configPath, { mono: true });
 
     //填充真实检测到的物理网卡候选下拉框
     const nicSelect = $("set-bind-nic");
@@ -1507,7 +1520,11 @@
     if (topBtn) {
       topBtn.classList.toggle("has-update", hasUpd);
       topBtn.textContent = hasUpd ? `v${ver} ↑` : `v${ver}`;
-      topBtn.title = hasUpd && latest ? `发现新版本v${latest}，点击打开更新面板` : "查看版本与检查更新";
+      setTooltip(
+        topBtn,
+        hasUpd && latest ? `发现新版本v${latest}，点击打开更新面板` : "查看版本与检查更新",
+        { pos: "bottom" }
+      );
     }
 
     const setVer = $("set-current-version");
@@ -1885,6 +1902,7 @@
   }
 
   async function openUpdateModal() {
+    hideTooltip();
     appState.updateModalOpen = true;
     if (!isActiveUpdatePipelinePhase(appState.updateInfo?.phase)) {
       appState.userPickedUpdateVersion = "";
@@ -1912,6 +1930,7 @@
   }
 
   function closeUpdateModal() {
+    hideTooltip();
     appState.updateModalOpen = false;
     $("modal-update").classList.add("hidden");
     syncFastUpdatePolling();

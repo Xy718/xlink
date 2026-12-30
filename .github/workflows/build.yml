@@ -24,6 +24,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Setup Node.js for UI Lint
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Run UI Lint (ban native tooltips & check JS/copy invariants)
+        run: |
+          node scripts/lint-ui.mjs
+          node --test scripts/lint-ui.test.mjs
+
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
 

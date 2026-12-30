@@ -12,12 +12,14 @@
 - **文案与代码注释风格**：全程禁用间隔号`·`（U+00B7）；中文文案与注释去除中英、中数之间的盘古空格；新增或修改中文代码注释紧贴注释符不留空格（如`//备注`、`<!--顶栏-->`）。
 - **专业术语与防截断排版**：使用准确简洁的标准网络工程术语（`Overlay网络组`、`本机端点`、`Underlay物理出口`、`对等节点`、`RFC 4193 ULA子网`、`预共享密钥PSK`、`端口转发`、`子网路由`）。窄列卡片头部保持单行不折行，拓扑节点卡片必须留足宽度确保IPv6 ULA地址与`:1080`/`:19820`等关键端口号完整显示不被`...`吞掉。
 - **连续曲率圆角（Squircle）**：所有圆角容器与控件统一引用`crates/xlink-gui/ui/styles.css`中的`--radius-card`（`14px`）、`--radius-control`（`8px`）、`--radius-pill`（`999px`，仅限状态与计数胶囊），并在`@supports (corner-shape: squircle)`块中同步登记非胶囊圆角选择器。
+- **严禁系统原生Tooltips（统一使用`XlinkTooltip`组件）**：前端HTML、SVG与JS代码严禁使用原生`title="..."`属性、`el.title = ...`、`setAttribute("title", ...)`或SVG `<title>`触发延迟且不可控的操作系统原生提示框；所有悬浮辅助说明必须统一使用`crates/xlink-gui/ui/components/tooltip.js`提供的`data-tooltip`声明式属性（支持`data-tooltip-pos`、`data-tooltip-mono="1"`、`data-tooltip-overflow="1"`）或`XlinkTooltip.set(el, text, opts)`接口，并由`scripts/lint-ui.mjs`门禁强制拦截。
 
 ## 3. 交付前必做真机检验清单（缺一不可）
 每次完成功能开发或Bug修复后，汇报前必须依次执行并通过以下检验：
-1. **静态语法、标点禁令与自动化测试**：
+1. **前端UI Lint（含原生Tooltip禁令）、标点禁令与自动化测试**：
    ```bash
-   node --check crates/xlink-gui/ui/app.js
+   node scripts/lint-ui.mjs
+   node --test scripts/lint-ui.test.mjs
    ! grep -rnI "·" crates/ README.md xlink.example.toml AGENTS.md
    cargo test --offline --workspace
    ```

@@ -104,6 +104,7 @@ pre {
 .fold-panel,
 .code-box,
 .toast-item,
+.ui-tooltip,
 input,
 select,
 textarea {
@@ -159,6 +160,7 @@ textarea {
   .fold-panel,
   .code-box,
   .toast-item,
+  .ui-tooltip,
   .net-group-card,
   .topo-local-card,
   .topo-group-zone,
@@ -2048,4 +2050,52 @@ textarea:focus {
   justify-content: space-between;
   gap: 8px;
   padding-top: 6px;
+}
+
+/*统一自定义Tooltip浮层组件(替代全系统原生title提示框)*/
+.ui-tooltip {
+  position: fixed;
+  left: 0;
+  top: 0;
+  z-index: 10000;
+  max-width: 320px;
+  padding: 5px 9px;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.42;
+  color: #f8fafc;
+  background: #1c2026;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  box-shadow: 0 6px 18px rgba(15, 23, 42, 0.2);
+  pointer-events: none;
+  user-select: none;
+  white-space: normal;
+  word-break: break-word;
+  opacity: 0;
+  transform: translateY(2px);
+  visibility: hidden;
+  transition: opacity 0.12s cubic-bezier(0.16, 1, 0.3, 1),
+    transform 0.12s cubic-bezier(0.16, 1, 0.3, 1),
+    visibility 0.12s linear;
+}
+
+@media (prefers-color-scheme: dark) {
+  .ui-tooltip {
+    color: #f1f5f9;
+    background: #252a34;
+    border-color: var(--border-strong);
+    box-shadow: 0 8px 22px rgba(0, 0, 0, 0.48);
+  }
+}
+
+.ui-tooltip.is-visible {
+  opacity: 1;
+  transform: translateY(0);
+  visibility: visible;
+}
+
+.ui-tooltip.is-mono {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  word-break: break-all;
 }

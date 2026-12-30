@@ -13,7 +13,7 @@
       <div class="brand-group">
         <div class="brand-mark" aria-hidden="true">X</div>
         <span class="brand-title">Xlink</span>
-        <button type="button" id="btn-open-update" class="version-badge" title="查看版本与检查更新">v0.1.7</button>
+        <button type="button" id="btn-open-update" class="version-badge" data-tooltip="查看版本与检查更新" data-tooltip-pos="bottom">v0.1.8</button>
         <span id="mode-badge" class="status-pill pill-neutral">初始化中</span>
       </div>
 
@@ -541,7 +541,7 @@
       <div class="modal-header">
         <div class="modal-title-group">
           <h2 id="modal-update-title" class="section-title">版本更新</h2>
-          <button type="button" id="btn-update-open-repo" class="chip-btn mono-chip" title="在浏览器打开GitHub Releases页面">Xy718/xlink ↗</button>
+          <button type="button" id="btn-update-open-repo" class="chip-btn mono-chip" data-tooltip="在浏览器打开GitHub Releases页面">Xy718/xlink ↗</button>
         </div>
         <button type="button" id="btn-close-update-x" class="btn btn-ghost btn-xs" aria-label="关闭">关闭</button>
       </div>
@@ -765,6 +765,7 @@
   </div>
 
   <div id="toast-container" class="toast-stack" aria-live="polite"></div>
+  <script src="./components/tooltip.js"></script>
   <script src="./app.js"></script>
 </body>
 </html>
