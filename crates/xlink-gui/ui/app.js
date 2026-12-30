@@ -495,7 +495,7 @@
         id,
         name: ncfg.name || id,
         enabled: ncfg.enabled !== false,
-        ula_subnet: ncfg.ula_subnet || "启动引擎后派生RFC 4193 /64",
+        ula_subnet: ncfg.ula_subnet || "待派生ULA /64",
         local_ula: "-",
         dns_zone: id === "default" ? "*.xlink" : `*.${id}.xlink`,
         auth_mode: ncfg.token ? "group_psk" : cfg.security?.token ? "global_psk" : "open",
@@ -508,7 +508,7 @@
         id: "default",
         name: "默认Overlay网络",
         enabled: true,
-        ula_subnet: cfg.virtual_dns?.ula_prefix || "启动引擎后派生RFC 4193 /64",
+        ula_subnet: cfg.virtual_dns?.ula_prefix || "待派生ULA /64",
         local_ula: "-",
         dns_zone: "*.xlink",
         auth_mode: cfg.security?.token ? "global_psk" : "open",
@@ -523,7 +523,7 @@
           id: nid,
           name: nid,
           enabled: true,
-          ula_subnet: "启动引擎后派生RFC 4193 /64",
+          ula_subnet: "待派生ULA /64",
           local_ula: "-",
           dns_zone: `*.${nid}.xlink`,
           auth_mode: cfg.security?.token ? "global_psk" : "open",
@@ -606,7 +606,13 @@
     $("ov-nic-v6").textContent = nicV6;
     $("ov-nic-v6").classList.toggle("hidden", !nicV6);
 
-    const skipped = nic?.skipped_virtual_interfaces || inv.skipped_virtual_interfaces || [];
+    const vd = st?.virtual_dns;
+    const ownTunIf = vd?.interface_name || "";
+    const rawSkipped = nic?.skipped_virtual_interfaces || inv.skipped_virtual_interfaces || [];
+    const skipped = rawSkipped.filter((item) => {
+      const ifName = String(item).split(" ")[0];
+      return !ownTunIf || ifName !== ownTunIf;
+    });
     const nicBadge = $("ov-nic-badge");
     if (cfg.node?.bypass_vpn) {
       nicBadge.className = "tag tag-ok";
@@ -638,7 +644,6 @@
     const s5Addr = st?.socks5_listen || cfg.socks5?.listen || "网关已关闭";
     $("ov-socks5-addr").textContent = s5Addr;
 
-    const vd = st?.virtual_dns;
     const vdnsBadge = $("ov-vdns-badge");
     if (vdnsBadge) {
       if (vd?.active) {
@@ -706,10 +711,10 @@
               <span class="net-card-title" title="${escapeHtml(net.name)}">${escapeHtml(net.name)}</span>
               ${stateBadge}
             </div>
-            <div class="net-card-addr" title="Network ID与虚拟ULA子网">ID: ${escapeHtml(net.id)} | ${escapeHtml(net.ula_subnet)}</div>
+            <div class="net-card-addr" title="RFC 4193虚拟ULA /64子网">${escapeHtml(net.ula_subnet)}</div>
             <div class="net-card-stats">
-              <code>${escapeHtml(net.dns_zone)}</code>
-              <span>在线 ${net.online_peers}/${net.members.length} 对端${escapeHtml(discText)}</span>
+              <code>${escapeHtml(net.id)} / ${escapeHtml(net.dns_zone)}</code>
+              <span>在线 ${net.online_peers}/${net.members.length}${escapeHtml(discText)}</span>
             </div>
             <div class="net-card-actions">
               <button type="button" class="btn btn-secondary btn-xs" data-net-add-peer="${escapeHtml(net.id)}">+加节点</button>
@@ -780,15 +785,16 @@
     //3.渲染三列混合SVG+DOM网络拓扑图(左:本机端点Hub -> 中:SVG动态贝塞尔隧道 -> 右:Overlay网络组容器与对等节点)
     const isLocalSelected = appState.selectedTopoTarget?.kind === "local";
     const localUlaDisplay = activeSingleNet?.local_ula || vd?.local_ula || "未激活ULA";
+    const s5Display = appState.status?.socks5_listen || appState.config.socks5?.listen || "已关闭";
     const ingressMode = vd?.active
-      ? `${vd.interface_name} (纯IPv6 ULA直通)`
-      : `SOCKS5 ${appState.status?.socks5_listen || appState.config.socks5?.listen || "已关闭"}`;
+      ? `${vd.interface_name} + ${s5Display}`
+      : s5Display;
 
     const hubHtml = `
       <div class="topo-hub-col">
         <article id="topo-local-hub" class="topo-local-card ${isLocalSelected ? "is-selected" : ""}" data-select-local="1">
           <div class="topo-peer-head">
-            <span class="topo-node-role">本机端点 / LOCAL ENDPOINT</span>
+            <span class="topo-node-role">本机端点 (Local Endpoint)</span>
             <span class="tag ${appState.mode === "stopped" ? "tag-warn" : "tag-ok"}">${appState.mode === "stopped" ? "离线" : "在线"}</span>
           </div>
           <div class="topo-node-title" title="${escapeHtml(localName)}">${escapeHtml(localName)}</div>
@@ -796,7 +802,7 @@
             <span title="物理出口接口与监听端点">Underlay: ${escapeHtml(nicName)} (${escapeHtml(nicV4)})</span>
             <span>Listen: ${escapeHtml(bindText)}</span>
             <span title="${escapeHtml(localUlaDisplay)}">ULA: ${escapeHtml(localUlaDisplay)}</span>
-            <span>Ingress: ${escapeHtml(ingressMode)}</span>
+            <span title="本地透明接入平面">Ingress: ${escapeHtml(ingressMode)}</span>
           </div>
           <span id="topo-hub-port" class="topo-port-dot topo-port-right ${totalOnline > 0 ? "is-direct" : "is-idle"}"></span>
         </article>

@@ -444,6 +444,7 @@ textarea {
   font-size: 12px;
   font-weight: 600;
   color: var(--text-secondary);
+  white-space: nowrap;
 }
 
 .metric-primary {
@@ -1775,7 +1776,7 @@ textarea:focus {
   z-index: 2;
   width: 100%;
   display: grid;
-  grid-template-columns: 224px minmax(120px, 1fr) minmax(300px, 1.45fr);
+  grid-template-columns: 250px minmax(110px, 0.85fr) minmax(336px, 1.45fr);
   align-items: center;
   gap: 12px;
 }
@@ -1977,6 +1978,14 @@ textarea:focus {
   align-items: center;
   flex-wrap: wrap;
   gap: 6px;
+  min-width: 0;
+}
+
+.topo-peer-addrs .mono-chip {
+  font-size: 10.5px;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .topo-peer-foot {

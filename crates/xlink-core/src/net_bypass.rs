@@ -58,7 +58,9 @@ pub fn list_host_network_inventory() -> HostNetworkInventory {
             continue;
         }
         if is_virtual_or_vpn_interface_name(&iface.name) {
-            skipped.insert(format!("{} ({})", iface.name, iface.ip()));
+            if !is_link_local_or_ula_self_ip(iface.ip()) {
+                skipped.insert(format!("{} ({})", iface.name, iface.ip()));
+            }
             continue;
         }
 
@@ -174,7 +176,9 @@ pub fn select_physical_interface(
                 continue;
             }
         } else if is_virtual_or_vpn_interface_name(&iface.name) {
-            skipped.insert(format!("{} ({})", iface.name, iface.ip()));
+            if !is_link_local_or_ula_self_ip(iface.ip()) {
+                skipped.insert(format!("{} ({})", iface.name, iface.ip()));
+            }
             continue;
         }
 
@@ -377,6 +381,20 @@ pub fn is_usable_global_ipv6(ip: Ipv6Addr) -> bool {
         return false;
     }
     (ip.segments()[0] & 0xE000) == 0x2000
+}
+
+///过滤系统utun默认的fe80::链路本地地址及xlink自身创建的::1纯IPv6 ULA网关接口，避免误报为外部VPN
+fn is_link_local_or_ula_self_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_link_local() || v4.is_loopback() || v4.is_unspecified(),
+        IpAddr::V6(v6) => {
+            if v6.is_loopback() || v6.is_unspecified() || (v6.segments()[0] & 0xffc0) == 0xfe80 {
+                return true;
+            }
+            let oct = v6.octets();
+            oct[0] == 0xfd && oct[8..16] == [0, 0, 0, 0, 0, 0, 0, 1]
+        }
+    }
 }
 
 /// Creates, expands kernel UDP buffers (up to 8 MiB), and binds a non-blocking UDP socket,

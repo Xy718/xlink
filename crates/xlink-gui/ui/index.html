@@ -13,7 +13,7 @@
       <div class="brand-group">
         <div class="brand-mark" aria-hidden="true">X</div>
         <span class="brand-title">Xlink</span>
-        <button type="button" id="btn-open-update" class="version-badge" title="查看版本与检查更新">v0.1.5</button>
+        <button type="button" id="btn-open-update" class="version-badge" title="查看版本与检查更新">v0.1.6</button>
         <span id="mode-badge" class="status-pill pill-neutral">初始化中</span>
       </div>
 
@@ -46,7 +46,7 @@
         <section class="card underlay-strip" aria-label="本机端点与Underlay链路摘要">
           <div class="underlay-seg">
             <div class="underlay-seg-top">
-              <span class="card-label">本机端点 (Local Endpoint)</span>
+              <span class="card-label">本机端点</span>
               <div class="inline-actions">
                 <button type="button" id="btn-copy-nodeid" class="btn btn-ghost btn-xs">复制公钥</button>
                 <button type="button" id="btn-ov-edit-local" class="btn btn-ghost btn-xs">修改本机</button>
@@ -61,7 +61,7 @@
 
           <div class="underlay-seg">
             <div class="underlay-seg-top">
-              <span class="card-label">物理出口 (Underlay NIC)</span>
+              <span class="card-label">Underlay物理出口</span>
               <span id="ov-nic-badge" class="tag">检测中</span>
             </div>
             <div class="underlay-seg-main">
@@ -74,7 +74,7 @@
 
           <div class="underlay-seg">
             <div class="underlay-seg-top">
-              <span class="card-label">NAT映射与信令策略</span>
+              <span class="card-label">NAT与信令策略</span>
               <span id="ov-nat-badge" class="tag">待探测</span>
             </div>
             <div class="underlay-seg-main">
@@ -86,7 +86,7 @@
 
           <div class="underlay-seg">
             <div class="underlay-seg-top">
-              <span class="card-label">本地接入平面 (Ingress)</span>
+              <span class="card-label">本地接入网关</span>
               <span id="ov-vdns-badge" class="tag">*.xlink 网关</span>
             </div>
             <div class="underlay-seg-main">

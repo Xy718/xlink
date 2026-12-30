@@ -53,6 +53,7 @@ enum EngineMode {
         config_path: PathBuf,
         config: XlinkConfig,
         last_error: Option<String>,
+        manual_stop: bool,
     },
 }
 
@@ -161,6 +162,7 @@ impl GuiAppState {
                 config_path,
                 config: cfg,
                 last_error: None,
+                manual_stop: true,
             };
         }
     }
@@ -169,6 +171,15 @@ impl GuiAppState {
         let mut guard = self.engine.lock().await;
         if matches!(*guard, EngineMode::Uninitialized) {
             *guard = initialize_dual_mode_engine().await;
+        } else if matches!(
+            *guard,
+            EngineMode::Stopped {
+                manual_stop: false,
+                ..
+            }
+        ) && let Some(attached) = try_attach_external_daemon().await
+        {
+            *guard = attached;
         }
         build_bootstrap_payload(&mut guard, &self.standalone_updater).await
     }
@@ -177,44 +188,76 @@ impl GuiAppState {
         let mut guard = self.engine.lock().await;
         if matches!(*guard, EngineMode::Uninitialized) {
             *guard = initialize_dual_mode_engine().await;
+        } else if matches!(
+            *guard,
+            EngineMode::Stopped {
+                manual_stop: false,
+                ..
+            }
+        ) && let Some(attached) = try_attach_external_daemon().await
+        {
+            //后台守护进程完成STUN初始化或重启写出新ipc.addr后，自动无感接管并清除残留报错
+            *guard = attached;
         }
 
         let inventory = list_host_network_inventory();
         match &*guard {
             EngineMode::Attached {
                 ipc_path,
-                daemon_pid,
                 config_path,
                 cached_config,
-            } => match call_daemon_ipc(ipc_path, IpcRequest::Status).await {
-                Ok(IpcResponse::Status { report, pid, .. }) => Ok(GuiPollPayload {
-                    version: report.version.clone(),
-                    mode: "attached".to_string(),
-                    daemon_pid: Some(pid),
-                    status: Some(*report),
-                    network_inventory: inventory,
-                    last_error: None,
-                }),
-                _ => {
-                    let cp = config_path.clone();
-                    let cfg = cached_config.clone();
-                    let _ = daemon_pid;
-                    let msg = "后台服务连接已断开，可重新检测后台服务或直接启动内嵌引擎".to_string();
-                    *guard = EngineMode::Stopped {
-                        config_path: cp,
-                        config: cfg,
-                        last_error: Some(msg.clone()),
-                    };
-                    Ok(GuiPollPayload {
-                        version: XLINK_VERSION.to_string(),
-                        mode: "stopped".to_string(),
-                        daemon_pid: None,
-                        status: None,
+                ..
+            } => {
+                let ipc_p = ipc_path.clone();
+                let cp = config_path.clone();
+                let cfg = cached_config.clone();
+                match call_daemon_ipc(&ipc_p, IpcRequest::Status).await {
+                    Ok(IpcResponse::Status { report, pid, .. }) => Ok(GuiPollPayload {
+                        version: report.version.clone(),
+                        mode: "attached".to_string(),
+                        daemon_pid: Some(pid),
+                        status: Some(*report),
                         network_inventory: inventory,
-                        last_error: Some(msg),
-                    })
+                        last_error: None,
+                    }),
+                    _ => {
+                        //守护进程可能刚完成热重启并切换了本地IPC端口，优先立即探测新ipc.addr
+                        if let Some(reattached) = try_attach_external_daemon().await {
+                            *guard = reattached;
+                            if let EngineMode::Attached {
+                                ipc_path: new_ipc, ..
+                            } = &*guard
+                                && let Ok(IpcResponse::Status { report, pid, .. }) =
+                                    call_daemon_ipc(new_ipc, IpcRequest::Status).await
+                            {
+                                return Ok(GuiPollPayload {
+                                    version: report.version.clone(),
+                                    mode: "attached".to_string(),
+                                    daemon_pid: Some(pid),
+                                    status: Some(*report),
+                                    network_inventory: inventory,
+                                    last_error: None,
+                                });
+                            }
+                        }
+
+                        *guard = EngineMode::Stopped {
+                            config_path: cp,
+                            config: cfg,
+                            last_error: None,
+                            manual_stop: false,
+                        };
+                        Ok(GuiPollPayload {
+                            version: XLINK_VERSION.to_string(),
+                            mode: "stopped".to_string(),
+                            daemon_pid: None,
+                            status: None,
+                            network_inventory: inventory,
+                            last_error: None,
+                        })
+                    }
                 }
-            },
+            }
             EngineMode::Embedded { controller, .. } => {
                 let rt = controller.runtime().await;
                 let report = rt.status().await;
@@ -284,6 +327,7 @@ impl GuiAppState {
                     config_path,
                     config: cfg,
                     last_error: None,
+                    manual_stop: true,
                 }
             }
             EngineMode::Attached {
@@ -302,6 +346,7 @@ impl GuiAppState {
                     config_path,
                     config: cached_config,
                     last_error: None,
+                    manual_stop: true,
                 }
             }
             other => other,
@@ -368,6 +413,7 @@ impl GuiAppState {
                 config_path,
                 config,
                 last_error,
+                ..
             } => {
                 next_cfg
                     .save(config_path)
@@ -510,6 +556,7 @@ impl GuiAppState {
                 config_path,
                 config,
                 last_error,
+                ..
             } => serde_json::json!({
                 "xlink_version": env!("CARGO_PKG_VERSION"),
                 "os": std::env::consts::OS,
@@ -1119,6 +1166,7 @@ async fn initialize_dual_mode_engine() -> EngineMode {
                 config_path,
                 config: XlinkConfig::default(),
                 last_error: Some(format!("读取配置文件失败: {e:#}")),
+                manual_stop: false,
             };
         }
     };
@@ -1166,6 +1214,15 @@ async fn try_attach_external_daemon() -> Option<EngineMode> {
     })
 }
 
+fn is_addr_in_use_error(err: &anyhow::Error) -> bool {
+    let text = format!("{err:#}").to_ascii_lowercase();
+    text.contains("address already in use")
+        || text.contains("os error 48")
+        || text.contains("os error 98")
+        || text.contains("os error 10048")
+        || text.contains("eaddrinuse")
+}
+
 async fn boot_embedded_mode(config_path: PathBuf, cfg: XlinkConfig) -> EngineMode {
     let ipc_path = default_ipc_addr_file();
     let ipc_listen = cfg.node.ipc_listen;
@@ -1185,15 +1242,38 @@ async fn boot_embedded_mode(config_path: PathBuf, cfg: XlinkConfig) -> EngineMod
                         config_path,
                         config: cfg,
                         last_error: Some(format!("绑定本地IPC控制通道失败: {e:#}")),
+                        manual_stop: false,
                     }
                 }
             }
         }
-        Err(e) => EngineMode::Stopped {
-            config_path,
-            config: cfg,
-            last_error: Some(format!("启动内嵌引擎失败: {e:#}")),
-        },
+        Err(e) => {
+            //守护服务(LaunchDaemon/Scheduled Task)冷启动时先绑定UDP端口，随后探测STUN约2~3秒才写出ipc.addr；
+            //遇到端口已占用时主动轮询等待外部守护就绪并无缝接管，彻底消除双进程启动竞态报错
+            if is_addr_in_use_error(&e) {
+                for _ in 0..24 {
+                    if let Some(attached) = try_attach_external_daemon().await {
+                        return attached;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                }
+                let port = cfg.node.bind_port;
+                return EngineMode::Stopped {
+                    config_path,
+                    config: cfg,
+                    last_error: Some(format!(
+                        "UDP监听端口{port}已被其他进程占用，请在「服务与设置」修改监听端口或点击「接管后台服务」"
+                    )),
+                    manual_stop: false,
+                };
+            }
+            EngineMode::Stopped {
+                config_path,
+                config: cfg,
+                last_error: Some(format!("启动内嵌引擎失败: {e:#}")),
+                manual_stop: false,
+            }
+        }
     }
 }
 
@@ -1281,6 +1361,7 @@ async fn build_bootstrap_payload(
             config_path,
             config,
             last_error,
+            ..
         } => {
             standalone_updater.sync_update_config(config.update.clone());
             let update = standalone_updater.snapshot().await;
