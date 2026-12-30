@@ -20,7 +20,9 @@
   --err-bg: #fce8e6;
   --radius-card: 12px;
   --radius-control: 8px;
+  --radius-mark: 7px;
   --radius-chip: 6px;
+  --radius-mini: 5px;
   --radius-pill: 999px;
   --control-height: 32px;
   --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Microsoft YaHei UI", "Segoe UI", sans-serif;
@@ -116,7 +118,7 @@ textarea {
 }
 
 .brand-mark {
-  border-radius: 7px;
+  border-radius: var(--radius-mark);
 }
 
 .chip-btn,
@@ -128,56 +130,30 @@ textarea {
 }
 
 .mini-chip {
-  border-radius: 5px;
+  border-radius: var(--radius-mini);
 }
 
-@supports (corner-shape: squircle) {
-  .card,
-  .modal-card,
-  .alert-banner,
-  .nav-segmented,
-  .sub-segmented,
-  .nav-tab,
-  .sub-tab,
-  .btn,
-  .chip-btn,
-  .domain-chip,
-  .version-badge,
-  .ver-pill,
-  .version-setting-bar,
-  .update-summary-box,
-  .update-selector-bar,
-  .update-progress-card,
-  .update-error-card,
-  .update-notes-scroll,
-  .gh-device-card,
-  .mini-chip,
-  .brand-mark,
-  .list-row-card,
-  .check-row,
-  .kpi-tile,
-  .tag,
-  .fold-panel,
-  .code-box,
-  .toast-item,
-  .ui-tooltip,
-  .net-group-card,
-  .topo-local-card,
-  .topo-group-zone,
-  .topo-peer-card,
-  .topo-add-slot,
-  .topo-inspector-bar,
-  input,
-  select,
-  textarea {
-    corner-shape: squircle;
-  }
-}
-
-/*例外:状态胶囊采用标准全圆弧*/
+/*例外:状态胶囊、计数徽标、进度条与圆形锚点采用标准真圆弧*/
 .status-pill,
 .count-pill {
   border-radius: var(--radius-pill);
+}
+
+@supports (corner-shape: squircle) {
+  *,
+  *::before,
+  *::after {
+    corner-shape: squircle;
+  }
+
+  .status-pill,
+  .count-pill,
+  .progress-track,
+  .progress-fill,
+  .status-dot,
+  .topo-port-dot {
+    corner-shape: round;
+  }
 }
 
 .app-shell {
@@ -213,7 +189,6 @@ textarea {
   color: var(--bg-surface);
   font-weight: 700;
   font-size: 13px;
-  border-radius: 7px;
 }
 
 .brand-title {
@@ -1827,7 +1802,7 @@ textarea:focus {
   position: absolute;
   width: 10px;
   height: 10px;
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
   background: var(--bg-surface);
   border: 2.5px solid var(--text-main);
   top: 50%;

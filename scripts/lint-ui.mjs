@@ -1,16 +1,94 @@
 #!/usr/bin/env node
-//前端UI静态规范门禁：
-//1.全局禁止系统原生title/SVG<title>提示框(强制使用XlinkTooltip)
-//2.全局禁止用Unicode箭头/符号/Emoji或按钮前缀"+"/"->"充当伪图标(强制使用XlinkIcons统一1.5px线宽SVG组件)
-//3.校验图标注册名完整性、圆角squircle登记、JS语法与间隔号禁令
+//前端UI三合一静态规范门禁：
+//1.custom-tooltips：全局禁止系统原生title/SVG<title>提示框(强制使用XlinkTooltip，仅豁免head<title>/iframe/document.title)
+//2.svg-icons：全局禁止Unicode符号/Emoji/按钮前缀"+"/"->"伪图标与散落手写<svg>(强制使用XlinkIcons统一16x16与1.5px恒定线宽组件)
+//3.continuous-corners：全局校验:root圆角令牌、*,::before,::after连续曲率圆角覆盖、真圆round例外与核心组件默认圆角完整性
 import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { checkCornerDeclaration, lintCornerStyles, parseCssLite } from "./corner-policy.mjs";
 
 //禁止用于充当UI图标的Unicode箭头、装饰符、几何图形、乘号叉与Emoji码位区间
 const TEXT_ICON_CHAR_RE =
   /[\u00D7\u2022\u2190-\u21FF\u22EF\u25A0-\u25FF\u2600-\u27BF\u27F0-\u27FF\u2900-\u297F\u2B00-\u2BFF\u{1F300}-\u{1FAFF}]/gu;
+
+//项目已确认的:root连续曲率圆角令牌、真圆/胶囊例外选择器与必须保留默认圆角的核心组件契约
+export const XLINK_SQUIRCLE_TOKENS = new Set([
+  "--radius-card",
+  "--radius-control",
+  "--radius-mark",
+  "--radius-chip",
+  "--radius-mini",
+]);
+
+export const XLINK_CIRCLE_VALUES = new Set(["50%", "var(--radius-pill)"]);
+
+export const XLINK_CIRCLE_SELECTORS = new Set([
+  ".status-pill",
+  ".count-pill",
+  ".progress-track",
+  ".progress-fill",
+  ".status-dot",
+  ".topo-port-dot",
+]);
+
+export const XLINK_REQUIRED_ROUNDED_SELECTORS = [
+  ".card",
+  ".modal-card",
+  ".alert-banner",
+  ".nav-segmented",
+  ".sub-segmented",
+  ".nav-tab",
+  ".sub-tab",
+  ".btn",
+  ".chip-btn",
+  ".domain-chip",
+  ".mini-chip",
+  ".version-badge",
+  ".ver-pill",
+  ".tag",
+  ".brand-mark",
+  ".list-row-card",
+  ".check-row",
+  ".kpi-tile",
+  ".fold-panel",
+  ".code-box",
+  ".toast-item",
+  ".ui-tooltip",
+  ".version-setting-bar",
+  ".update-summary-box",
+  ".update-selector-bar",
+  ".update-progress-card",
+  ".update-error-card",
+  ".update-notes-scroll",
+  ".gh-device-card",
+  ".net-group-card",
+  ".topo-local-card",
+  ".topo-group-zone",
+  ".topo-peer-card",
+  ".topo-add-slot",
+  "input",
+  "select",
+  "textarea",
+  ...XLINK_CIRCLE_SELECTORS,
+];
+
+function buildCornerPolicy(entryFile, requireComponentInventory) {
+  return {
+    entry: entryFile,
+    radiusTokens: XLINK_SQUIRCLE_TOKENS,
+    circleValues: XLINK_CIRCLE_VALUES,
+    isCircle: (_file, selector) => XLINK_CIRCLE_SELECTORS.has(selector),
+    definesTokens: (file, decl) =>
+      path.basename(file) === "styles.css" && decl.parent?.selector === ":root",
+    requiresRadius: (_file, selector) => XLINK_REQUIRED_ROUNDED_SELECTORS.includes(selector),
+    requiredRadiusTokens: requireComponentInventory
+      ? [...XLINK_SQUIRCLE_TOKENS, "--radius-pill"]
+      : null,
+    requiredRoundedSelectors: requireComponentInventory ? XLINK_REQUIRED_ROUNDED_SELECTORS : null,
+  };
+}
 
 function walkFiles(dir, out = []) {
   if (!fs.existsSync(dir)) return out;
@@ -33,7 +111,6 @@ function lineNumberAt(source, index) {
   return line;
 }
 
-//将注释内容替换为等长空格以保留精确行号，避免注释文本产生误报
 function blankOutHtmlComments(html) {
   return html.replace(/<!--[\s\S]*?-->/g, (m) => m.replace(/[^\n]/g, " "));
 }
@@ -42,45 +119,24 @@ function blankOutCssComments(css) {
   return css.replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\n]/g, " "));
 }
 
-//支持嵌套模板字符串`${... ? `...` : "..."}`的JS词法扫描器：
-//同时产出剥离注释后的等长源码与纯字符串/模板文本片段，彻底杜绝嵌套反引号串行误判
+//支持正则字面量与嵌套模板字符串`${... ? `...` : "..."}`的JS词法扫描器
 function analyzeJsSource(code) {
   let clean = "";
   const literalChunks = [];
   let curChunk = "";
   let curChunkStart = 0;
 
-  //栈顶元素: { kind: "code", templateBraceDepth: number } | { kind: "quote", quote: '"' | "'" } | { kind: "template" }
   const stack = [{ kind: "code", templateBraceDepth: -1 }];
   let i = 0;
   let lastSigChar = "(";
 
   const REGEX_PRECEDERS = new Set([
-    "(",
-    ",",
-    "=",
-    ":",
-    "[",
-    "!",
-    "&",
-    "|",
-    "?",
-    "{",
-    "}",
-    ";",
-    "+",
-    "-",
-    "*",
-    "%",
-    "<",
-    ">",
-    "^",
-    "~",
+    "(", ",", "=", ":", "[", "!", "&", "|", "?", "{", "}", ";", "+", "-", "*", "%", "<", ">", "^", "~",
   ]);
 
-  const flushChunk = () => {
+  const flushChunk = (isTemplate = false) => {
     if (curChunk.length > 0) {
-      literalChunks.push({ start: curChunkStart, text: curChunk });
+      literalChunks.push({ start: curChunkStart, text: curChunk, isTemplate });
       curChunk = "";
     }
   };
@@ -113,7 +169,6 @@ function analyzeJsSource(code) {
         }
         continue;
       }
-      //跳过JS正则表达式字面量(如/"/g或/`([^`]+)`/g)，避免内部引号被误判为字符串起点
       if (ch === "/" && REGEX_PRECEDERS.has(lastSigChar)) {
         clean += ch;
         i += 1;
@@ -183,7 +238,7 @@ function analyzeJsSource(code) {
         continue;
       }
       if (ch === top.quote) {
-        flushChunk();
+        flushChunk(false);
         stack.pop();
         clean += ch;
         i += 1;
@@ -200,14 +255,14 @@ function analyzeJsSource(code) {
         continue;
       }
       if (ch === "$" && next === "{") {
-        flushChunk();
+        flushChunk(true);
         stack.push({ kind: "code", templateBraceDepth: 0 });
         clean += "${";
         i += 2;
         continue;
       }
       if (ch === "`") {
-        flushChunk();
+        flushChunk(true);
         stack.pop();
         clean += ch;
         i += 1;
@@ -218,7 +273,7 @@ function analyzeJsSource(code) {
       i += 1;
     }
   }
-  flushChunk();
+  flushChunk(false);
   return { clean, literalChunks };
 }
 
@@ -252,45 +307,91 @@ function checkUnicodeTextIcons(filePath, cleanSource, violations) {
   }
 }
 
-function lintHtmlFile(filePath, raw, violations, registeredIcons) {
+function lintInlineStyleCorners(filePath, sourceForLine, styleContent, baseOffset, cornerPolicy, violations) {
+  const pairs = styleContent.split(";");
+  let relOffset = 0;
+  for (const pair of pairs) {
+    const colon = pair.indexOf(":");
+    if (colon > 0) {
+      const prop = pair.slice(0, colon).trim();
+      const val = pair.slice(colon + 1).trim();
+      if (prop && val && !val.includes("${")) {
+        const issue = checkCornerDeclaration(prop, val, cornerPolicy);
+        if (issue) {
+          violations.push({
+            file: filePath,
+            line: lineNumberAt(sourceForLine, baseOffset + relOffset),
+            rule: "continuous-corners",
+            message: `内联样式违规: ${issue}`,
+          });
+        }
+      }
+    }
+    relOffset += pair.length + 1;
+  }
+}
+
+function lintHtmlFile(filePath, raw, violations, registeredIcons, cornerPolicy) {
   const clean = blankOutHtmlComments(raw);
 
-  //1.禁止任何HTML标签携带原生title=...属性
-  const tagRe = /<[a-zA-Z][^>]*>/g;
+  //1.禁止HTML标签携带原生title/:title/v-bind:title属性(豁免iframe无障碍标题与alternate样式表)
+  const tagRe = /<([a-zA-Z][a-zA-Z0-9:-]*)([^>]*)>/g;
   let m;
   while ((m = tagRe.exec(clean)) !== null) {
-    const attrMatch = /\s+title\s*=/i.exec(m[0]);
-    if (attrMatch) {
-      violations.push({
-        file: filePath,
-        line: lineNumberAt(clean, m.index + attrMatch.index),
-        rule: "no-native-tooltip",
-        message: "禁止使用HTML原生title属性，请改用XlinkTooltip组件的data-tooltip属性",
-      });
+    const tagName = m[1].toLowerCase();
+    const attrs = m[2] || "";
+    const isExemptTitleTag =
+      tagName === "iframe" ||
+      (tagName === "link" && /\brel\s*=\s*["'][^"']*alternate/i.test(attrs));
+
+    if (!isExemptTitleTag) {
+      const attrMatch = /\s+(?::|v-bind:)?title\s*=/i.exec(attrs);
+      if (attrMatch) {
+        violations.push({
+          file: filePath,
+          line: lineNumberAt(clean, m.index + 1 + m[1].length + attrMatch.index),
+          rule: "no-native-tooltip",
+          message: "禁止使用HTML原生title属性，请改用XlinkTooltip组件的data-tooltip属性",
+        });
+      }
     }
 
-    //除动态拓扑连线画布#topo-svg-layer外，禁止在HTML中散落手写<svg>图标(必须走data-icon统一线宽)
-    if (/^<svg\b/i.test(m[0]) && !/\bid\s*=\s*["']topo-svg-layer["']/i.test(m[0])) {
+    //检查HTML内联style="..."中的圆角声明
+    const styleMatch = /\bstyle\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(attrs);
+    if (styleMatch) {
+      const styleVal = styleMatch[1] ?? styleMatch[2] ?? "";
+      lintInlineStyleCorners(
+        filePath,
+        clean,
+        styleVal,
+        m.index + 1 + m[1].length + styleMatch.index,
+        cornerPolicy,
+        violations
+      );
+    }
+
+    //除动态拓扑连线画布#topo-svg-layer外，禁止在HTML中散落手写<svg>图标
+    if (tagName === "svg" && !/\bid\s*=\s*["']topo-svg-layer["']/i.test(attrs)) {
       violations.push({
         file: filePath,
         line: lineNumberAt(clean, m.index),
         rule: "svg-icon-component",
-        message: "禁止在HTML中直接手写散落<svg>图标，请统一使用<span data-icon=\"...\">组件保持线宽与居中一致",
+        message: '禁止在HTML中直接手写散落<svg>图标，请统一使用<span data-icon="...">组件保持线宽与居中一致',
       });
     }
 
-    const iconAttr = /\bdata-icon\s*=\s*["']([^"']+)["']/i.exec(m[0]);
+    const iconAttr = /\bdata-icon\s*=\s*["']([^"']+)["']/i.exec(attrs);
     if (iconAttr && registeredIcons && !registeredIcons.has(iconAttr[1])) {
       violations.push({
         file: filePath,
-        line: lineNumberAt(clean, m.index + iconAttr.index),
+        line: lineNumberAt(clean, m.index + 1 + m[1].length + iconAttr.index),
         rule: "svg-icon-component",
         message: `未在components/icons.js中注册的data-icon名称 "${iconAttr[1]}"`,
       });
     }
   }
 
-  //2.禁止在<head>之外出现<title>标签
+  //2.禁止在<head>之外出现<title>标签(拦截SVG <title>)
   const withoutHead = clean.replace(/<head\b[^>]*>[\s\S]*?<\/head>/gi, (seg) =>
     seg.replace(/[^\n]/g, " ")
   );
@@ -313,7 +414,7 @@ function lintHtmlFile(filePath, raw, violations, registeredIcons) {
       file: filePath,
       line: lineNumberAt(clean, m.index),
       rule: "no-text-icon",
-      message: "禁止在按钮或芯片开头用纯文本\"+\"充当加号图标，请使用<span data-icon=\"plus\">组件",
+      message: '禁止在按钮或芯片开头用纯文本"+"充当加号图标，请使用<span data-icon="plus">组件',
     });
   }
 
@@ -323,12 +424,12 @@ function lintHtmlFile(filePath, raw, violations, registeredIcons) {
       file: filePath,
       line: lineNumberAt(clean, m.index),
       rule: "no-text-icon",
-      message: "禁止在界面文案中使用ASCII \"->\" / \"<-\" 伪箭头，请使用data-icon=\"arrow-right\"矢量图标",
+      message: '禁止在界面文案中使用ASCII "->" / "<-" 伪箭头，请使用data-icon="arrow-right"矢量图标',
     });
   }
 }
 
-function lintJsFile(filePath, raw, violations, checkSyntax, registeredIcons) {
+function lintJsFile(filePath, raw, violations, checkSyntax, registeredIcons, cornerPolicy) {
   if (checkSyntax) {
     const res = spawnSync(process.execPath, ["--check", filePath], {
       encoding: "utf8",
@@ -346,12 +447,21 @@ function lintJsFile(filePath, raw, violations, checkSyntax, registeredIcons) {
   const { clean, literalChunks } = analyzeJsSource(raw);
   const isIconsComponent = path.basename(filePath) === "icons.js";
 
-  //1.原生title提示框禁令
-  const tooltipPatterns = [
-    {
-      re: /\.\s*title\s*=(?!=)/g,
+  //1.原生title提示框禁令(保留合法设置窗口标题的document.title = ...)
+  const dotTitleRe = /([A-Za-z0-9_$?.]+)\s*\.\s*title\s*=(?!=)/g;
+  let m;
+  while ((m = dotTitleRe.exec(clean)) !== null) {
+    const receiver = m[1].trim();
+    if (receiver === "document" || receiver.endsWith(".document")) continue;
+    violations.push({
+      file: filePath,
+      line: lineNumberAt(clean, m.index),
+      rule: "no-native-tooltip",
       message: "禁止给DOM节点赋值el.title触发系统原生提示框，请改用XlinkTooltip.set(el, text)",
-    },
+    });
+  }
+
+  const tooltipPatterns = [
     {
       re: /\[\s*["'`]title["'`]\s*\]\s*=(?!=)/g,
       message: "禁止通过el['title']=赋值触发系统原生提示框，请改用XlinkTooltip.set(el, text)",
@@ -365,7 +475,7 @@ function lintJsFile(filePath, raw, violations, checkSyntax, registeredIcons) {
       message: "禁止动态创建<title>节点触发SVG原生提示框，请改用XlinkTooltip组件",
     },
     {
-      re: /<[a-zA-Z][^>`]*\s+title\s*=\s*["'`$]/g,
+      re: /<(?!iframe\b)[a-zA-Z][^>`]*\s+(?::|v-bind:)?title\s*=\s*["'`$]/g,
       message: "禁止在前端模板字符串中拼接原生title=...属性，请改用data-tooltip",
     },
     {
@@ -375,7 +485,6 @@ function lintJsFile(filePath, raw, violations, checkSyntax, registeredIcons) {
   ];
 
   for (const pat of tooltipPatterns) {
-    let m;
     while ((m = pat.re.exec(clean)) !== null) {
       violations.push({
         file: filePath,
@@ -386,17 +495,45 @@ function lintJsFile(filePath, raw, violations, checkSyntax, registeredIcons) {
     }
   }
 
-  //2.禁止Unicode符号伪图标、按钮开头"+"伪图标与字符串" -> "伪箭头
+  //2.JS动态圆角写入门禁(style.borderRadius = ... / style.setProperty('border-radius', ...) / 模板style="...")
+  const jsStyleAssignRe =
+    /\.style\.(border(?:TopLeft|TopRight|BottomRight|BottomLeft)?Radius|corner(?:TopLeft|TopRight|BottomRight|BottomLeft)?Shape)\s*=\s*(["'])([^"']*)\2/g;
+  while ((m = jsStyleAssignRe.exec(clean)) !== null) {
+    const issue = checkCornerDeclaration(m[1], m[3], cornerPolicy);
+    if (issue) {
+      violations.push({
+        file: filePath,
+        line: lineNumberAt(clean, m.index),
+        rule: "continuous-corners",
+        message: `JS样式写入违规: ${issue}`,
+      });
+    }
+  }
+
+  const jsSetPropRe =
+    /\.style\.setProperty\s*\(\s*(["'])((?:border|corner)[a-z-]*)\1\s*,\s*(["'])([^"']*)\3/gi;
+  while ((m = jsSetPropRe.exec(clean)) !== null) {
+    const issue = checkCornerDeclaration(m[2], m[4], cornerPolicy);
+    if (issue) {
+      violations.push({
+        file: filePath,
+        line: lineNumberAt(clean, m.index),
+        rule: "continuous-corners",
+        message: `JS setProperty违规: ${issue}`,
+      });
+    }
+  }
+
+  //3.禁止Unicode符号伪图标、按钮开头"+"伪图标与字符串" -> "伪箭头
   checkUnicodeTextIcons(filePath, clean, violations);
 
-  let m;
   const tplBtnPlusRe = /<(?:button|a)\b[^>`]*>\s*\+(?:\s|[\u4e00-\u9fffA-Za-z0-9$])/gi;
   while ((m = tplBtnPlusRe.exec(clean)) !== null) {
     violations.push({
       file: filePath,
       line: lineNumberAt(clean, m.index),
       rule: "no-text-icon",
-      message: "禁止在JS模板按钮中用纯文本\"+\"充当图标，请调用iconSvg('plus', ...)矢量组件",
+      message: '禁止在JS模板按钮中用纯文本"+"充当图标，请调用iconSvg("plus", ...)矢量组件',
     });
   }
 
@@ -407,12 +544,25 @@ function lintJsFile(filePath, raw, violations, checkSyntax, registeredIcons) {
         file: filePath,
         line: lineNumberAt(raw, chunk.start + m.index),
         rule: "no-text-icon",
-        message: "禁止在JS界面文案中使用ASCII \"->\" / \"<-\" 伪箭头，请调用iconSvg('arrow-right', ...)矢量组件",
+        message: '禁止在JS界面文案中使用ASCII "->" / "<-" 伪箭头，请调用iconSvg("arrow-right", ...)矢量组件',
       });
+    }
+
+    const tplStyleRe = /\bstyle\s*=\s*(?:"([^"]*)"|'([^']*)')/gi;
+    while ((m = tplStyleRe.exec(chunk.text)) !== null) {
+      const styleVal = m[1] ?? m[2] ?? "";
+      lintInlineStyleCorners(
+        filePath,
+        raw,
+        styleVal,
+        chunk.start + m.index,
+        cornerPolicy,
+        violations
+      );
     }
   }
 
-  //3.SVG矢量图标组件一致性门禁
+  //4.SVG矢量图标组件一致性门禁
   if (isIconsComponent) {
     const requiredTokens = [
       'viewBox="0 0 16 16"',
@@ -459,30 +609,31 @@ function lintJsFile(filePath, raw, violations, checkSyntax, registeredIcons) {
   }
 }
 
-function lintCssFile(filePath, raw, violations) {
-  const clean = blankOutCssComments(raw);
-  checkUnicodeTextIcons(filePath, clean, violations);
-
-  if (path.basename(filePath) === "styles.css" && clean.includes(".ui-tooltip")) {
-    const squircleBlock = /@supports\s*\(\s*corner-shape\s*:\s*squircle\s*\)\s*\{([\s\S]*?)\}/.exec(
-      clean
-    );
-    if (!squircleBlock || !squircleBlock[1].includes(".ui-tooltip")) {
-      violations.push({
-        file: filePath,
-        line: 1,
-        rule: "squircle-tooltip",
-        message: ".ui-tooltip必须在@supports (corner-shape: squircle)块中同步登记连续曲率圆角",
-      });
-    }
-  }
-}
-
 export function lintUiDirectory(uiDir, opts = {}) {
   const checkSyntax = opts.checkSyntax !== false;
   const files = walkFiles(uiDir);
   const registeredIcons = extractRegisteredIconNames(uiDir);
   const violations = [];
+  const cssSheets = [];
+  let mainCssFile = null;
+
+  for (const file of files) {
+    if (file.endsWith(".css")) {
+      if (path.basename(file) === "styles.css" || !mainCssFile) {
+        mainCssFile = file;
+      }
+    }
+  }
+
+  const requireComponentInventory =
+    opts.requireComponentInventory !== undefined
+      ? Boolean(opts.requireComponentInventory)
+      : Boolean(mainCssFile && path.basename(mainCssFile) === "styles.css");
+
+  const cornerPolicy = buildCornerPolicy(
+    mainCssFile || path.join(uiDir, "styles.css"),
+    requireComponentInventory
+  );
 
   for (const file of files) {
     const raw = fs.readFileSync(file, "utf8");
@@ -500,11 +651,29 @@ export function lintUiDirectory(uiDir, opts = {}) {
     }
 
     if (file.endsWith(".html")) {
-      lintHtmlFile(file, raw, violations, registeredIcons);
+      lintHtmlFile(file, raw, violations, registeredIcons, cornerPolicy);
     } else if (file.endsWith(".js") || file.endsWith(".mjs")) {
-      lintJsFile(file, raw, violations, checkSyntax, registeredIcons);
+      lintJsFile(file, raw, violations, checkSyntax, registeredIcons, cornerPolicy);
     } else if (file.endsWith(".css")) {
-      lintCssFile(file, raw, violations);
+      const cleanCss = blankOutCssComments(raw);
+      checkUnicodeTextIcons(file, cleanCss, violations);
+      cssSheets.push({
+        file,
+        global: path.basename(file) === "styles.css",
+        root: parseCssLite(raw),
+      });
+    }
+  }
+
+  if (cssSheets.length > 0) {
+    const cornerIssues = lintCornerStyles(cssSheets, cornerPolicy);
+    for (const issue of cornerIssues) {
+      violations.push({
+        file: issue.file,
+        line: issue.line,
+        rule: "continuous-corners",
+        message: issue.message,
+      });
     }
   }
 
@@ -530,6 +699,6 @@ if (isMain) {
     process.exit(1);
   }
   console.log(
-    `UI Lint通过：已扫描 ${filesChecked} 个前端文件，零原生tooltips，零文字伪图标，零违规项。`
+    `UI Lint通过：已扫描 ${filesChecked} 个前端文件，零原生tooltips，零文字伪图标，连续曲率圆角100%合规。`
   );
 }

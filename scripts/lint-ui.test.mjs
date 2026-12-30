@@ -23,20 +23,22 @@ function withTempUiFixture(files, fn) {
   }
 }
 
-test("真实crates/xlink-gui/ui目录必须零原生tooltip、零文字伪图标且100%通过UI Lint", () => {
+test("真实crates/xlink-gui/ui目录必须100%通过三合一UI Lint(图标/自定义Tooltip/连续曲率圆角)", () => {
   const res = lintUiDirectory(realUiDir);
   assert.ok(res.filesChecked >= 5, "应扫描HTML/CSS/JS与icons/tooltip组件文件");
   assert.deepEqual(res.violations, []);
 });
 
-test("HTML原生title属性与SVG<title>必须触发no-native-tooltip失败", () => {
+test("HTML原生title/:title属性与SVG<title>必须触发no-native-tooltip失败，iframe与head<title>放行", () => {
   withTempUiFixture(
     {
       "index.html": `<!doctype html>
 <html>
 <head><title>Xlink</title></head>
 <body>
+  <iframe title="允许的无障碍框架标题" src="about:blank"></iframe>
   <button type="button" title="系统原生提示">按钮</button>
+  <span :title="dynamicTip">动态原生提示</span>
   <svg id="topo-svg-layer" viewBox="0 0 10 10"><title>SVG原生提示</title></svg>
 </body>
 </html>`,
@@ -44,19 +46,21 @@ test("HTML原生title属性与SVG<title>必须触发no-native-tooltip失败", ()
     (dir) => {
       const res = lintUiDirectory(dir, { checkSyntax: false });
       const rules = res.violations.filter((v) => v.rule === "no-native-tooltip");
-      assert.equal(rules.length, 2);
-      assert.equal(rules[0].line, 5);
-      assert.equal(rules[1].line, 6);
+      assert.equal(rules.length, 3);
+      assert.equal(rules[0].line, 6);
+      assert.equal(rules[1].line, 7);
+      assert.equal(rules[2].line, 8);
     }
   );
 });
 
-test("JS中el.title赋值、setAttribute('title')、createElement('title')及模板title=必须被拦截", () => {
+test("JS中el.title赋值、setAttribute('title')、createElement('title')及模板title=必须被拦截，document.title放行", () => {
   withTempUiFixture(
     {
       "bad.js": `
 const obj = { title: "业务对象同名字段读取允许" };
 console.log(obj.title);
+document.title = "Xlink控制台";
 const btn = document.createElement("button");
 btn.title = "违规1";
 btn.setAttribute("title", "违规2");
@@ -129,6 +133,87 @@ const b = \`<svg class="ad-hoc"><path d="M1 1"/></svg>\`;
         iconViolations.length,
         4,
         `期望检出4处图标组件化违规，实际: ${JSON.stringify(iconViolations)}`
+      );
+    }
+  );
+});
+
+test("硬编码圆角、缺失全局::before/::after squircle、真圆缺失corner-shape:round及内联硬编码圆角必须触发continuous-corners失败", () => {
+  withTempUiFixture(
+    {
+      "styles.css": `
+:root {
+  --radius-control: 8px;
+  --radius-pill: 999px;
+}
+.btn { border-radius: 10px; }
+.card { border-radius: var(--radius-pill); }
+.status-dot { border-radius: 50%; }
+@supports (corner-shape: squircle) {
+  * { corner-shape: squircle; }
+}
+`,
+      "index.html": `<!doctype html>
+<html>
+<head><title>Xlink</title></head>
+<body><div style="border-radius: 6px">硬编码内联圆角</div></body>
+</html>`,
+      "app.js": `
+el.style.borderRadius = "12px";
+`,
+    },
+    (dir) => {
+      const res = lintUiDirectory(dir, {
+        checkSyntax: false,
+        requireComponentInventory: false,
+      });
+      const cornerIssues = res.violations.filter((v) => v.rule === "continuous-corners");
+      assert.ok(
+        cornerIssues.some((v) => v.message.includes("10px")),
+        "应拦截CSS硬编码10px圆角"
+      );
+      assert.ok(
+        cornerIssues.some((v) => v.message.includes("--radius-pill")),
+        "应拦截普通卡片借用真圆/胶囊令牌"
+      );
+      assert.ok(
+        cornerIssues.some((v) => v.message.includes(".status-dot")),
+        "应拦截.status-dot缺失corner-shape: round"
+      );
+      assert.ok(
+        cornerIssues.some((v) => v.message.includes("::before, ::after")),
+        "应拦截全局squircle漏掉伪元素"
+      );
+      assert.ok(
+        cornerIssues.some((v) => v.file.endsWith("index.html")),
+        "应拦截HTML内联style硬编码圆角"
+      );
+      assert.ok(
+        cornerIssues.some((v) => v.file.endsWith("app.js")),
+        "应拦截JS动态style.borderRadius硬编码圆角"
+      );
+    }
+  );
+});
+
+test("删除真实styles.css中任一核心圆角组件的默认border-radius必须触发continuous-corners失败(红绿破坏性校验)", () => {
+  const realCss = fs.readFileSync(path.join(realUiDir, "styles.css"), "utf8");
+  //删除.ui-tooltip的默认圆角选择器，同时保留其余所有正常控件作为对照
+  const brokenCss = realCss.replace(/^\s*\.ui-tooltip,\s*$/m, "");
+  assert.notEqual(brokenCss, realCss, "应成功在副本中移除.ui-tooltip默认圆角");
+
+  withTempUiFixture(
+    {
+      "styles.css": brokenCss,
+    },
+    (dir) => {
+      const res = lintUiDirectory(dir, { checkSyntax: false });
+      const missingUiTooltip = res.violations.find(
+        (v) => v.rule === "continuous-corners" && v.message.includes(".ui-tooltip")
+      );
+      assert.ok(
+        missingUiTooltip,
+        `删除.ui-tooltip默认圆角后必须精确报出.ui-tooltip缺失，实际: ${JSON.stringify(res.violations)}`
       );
     }
   );

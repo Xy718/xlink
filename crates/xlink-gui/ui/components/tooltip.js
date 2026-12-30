@@ -29,10 +29,11 @@
     return tipEl;
   }
 
-  //防御性兜底：一旦运行期有任何动态节点遗留原生title属性或SVG<title>，立即剥离并迁入data-tooltip
+  //防御性兜底：一旦运行期有任何动态节点遗留原生title属性或SVG<title>，立即剥离并迁入data-tooltip(保留iframe无障碍框架标题与alternate样式表)
   function stripNativeTitleOnElement(el) {
     if (!el || el.nodeType !== 1) return;
-    if (el.tagName && el.tagName.toLowerCase() === "title") {
+    const tag = el.tagName ? el.tagName.toLowerCase() : "";
+    if (tag === "title") {
       if (!el.closest("head")) {
         const parent = el.parentElement;
         const txt = (el.textContent || "").trim();
@@ -41,6 +42,10 @@
         }
         el.remove();
       }
+      return;
+    }
+    if (tag === "iframe") return;
+    if (tag === "link" && (el.getAttribute("rel") || "").toLowerCase().includes("alternate")) {
       return;
     }
     if (el.hasAttribute("title")) {
@@ -64,7 +69,10 @@
 
   function shouldSuppressForOverflow(anchor) {
     if (anchor.getAttribute("data-tooltip-overflow") !== "1") return false;
-    return anchor.scrollWidth <= anchor.clientWidth + 1;
+    return (
+      anchor.scrollWidth <= anchor.clientWidth + 1 &&
+      anchor.scrollHeight <= anchor.clientHeight + 1
+    );
   }
 
   function positionTooltip(anchor) {

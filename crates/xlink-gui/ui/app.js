@@ -620,8 +620,10 @@
     const nicV6 = nic?.ipv6 || inv.physical_candidates?.[0]?.ipv6 || "";
     $("ov-nic-name").textContent = nicName;
     $("ov-nic-v4").textContent = nicV4;
+    setTooltip($("ov-nic-v4"), nicV4, { mono: true, overflowOnly: true });
     $("ov-nic-v6").textContent = nicV6;
     $("ov-nic-v6").classList.toggle("hidden", !nicV6);
+    setTooltip($("ov-nic-v6"), nicV6, { mono: true, overflowOnly: true });
 
     const vd = st?.virtual_dns;
     const ownTunIf = vd?.interface_name || "";
@@ -654,12 +656,15 @@
     const natBadge = $("ov-nat-badge");
     natBadge.className = `tag ${natClass}`;
     natBadge.textContent = natLabel;
-    $("ov-nat-ext").textContent = nat?.external_v4 || (nicV6 ? "IPv6公网直通" : "待STUN探测");
+    const extDisplay = nat?.external_v4 || (nicV6 ? "IPv6公网直通" : "待STUN探测");
+    $("ov-nat-ext").textContent = extDisplay;
+    setTooltip($("ov-nat-ext"), nat?.external_v4 || "", { mono: true, overflowOnly: true });
     $("ov-nat-kind").textContent = natLabel;
     $("ov-relay-mode").textContent = formatRelayMode(cfg.node?.relay_mode);
 
     const s5Addr = st?.socks5_listen || cfg.socks5?.listen || "网关已关闭";
     $("ov-socks5-addr").textContent = s5Addr;
+    setTooltip($("ov-socks5-addr"), s5Addr, { mono: true, overflowOnly: true });
 
     const vdnsBadge = $("ov-vdns-badge");
     if (vdnsBadge) {
@@ -880,7 +885,7 @@
                   data-link-rtt="${m.rtt_ms != null ? m.rtt_ms.toFixed(1) : ""}"></span>
                 <div class="topo-peer-head">
                   <div class="topo-peer-name-group">
-                    <strong class="topo-peer-alias">${escapeHtml(m.alias)}</strong>
+                    <strong class="topo-peer-alias" data-tooltip="${escapeHtml(m.alias)}" data-tooltip-overflow="1">${escapeHtml(m.alias)}</strong>
                     ${roleTag}
                   </div>
                   ${pathBadge}
@@ -997,7 +1002,7 @@
       <div class="inspector-meta">
         <span class="inspector-title">对等节点: ${escapeHtml(member.alias)}</span>
         <span class="tag">组: ${escapeHtml(net.name)} (${escapeHtml(net.id)})</span>
-        <button type="button" class="domain-chip" data-copy-domain="${escapeHtml(member.domain)}">${escapeHtml(member.domain)}</button>
+        <button type="button" class="domain-chip" data-copy-domain="${escapeHtml(member.domain)}" data-tooltip="点击复制虚拟FQDN">${escapeHtml(member.domain)}</button>
         ${
           member.ula_ipv6
             ? `<button type="button" class="chip-btn mono-chip" data-copy-ula="${escapeHtml(member.ula_ipv6)}" data-tooltip="点击复制节点ULA IPv6地址">${escapeHtml(member.ula_ipv6)}</button>`
@@ -1142,7 +1147,7 @@
                   <span class="tag">${escapeHtml(alias)}.xlink</span>
                   <span class="mini-chip">组: ${escapeHtml(netLabel)}</span>
                 </div>
-                <div class="list-row-sub">${escapeHtml(idSource)} | 子网路由${routeCount}条 | 端口转发${fwdCount}条</div>
+                <div class="list-row-sub" data-tooltip="${escapeHtml(`${idSource} | 子网路由${routeCount}条 | 端口转发${fwdCount}条`)}" data-tooltip-overflow="1">${escapeHtml(idSource)} | 子网路由${routeCount}条 | 端口转发${fwdCount}条</div>
               </div>
               <div class="inline-actions">
                 <button type="button" class="btn btn-secondary btn-xs" data-edit-peer="${escapeHtml(alias)}">编辑</button>
@@ -1195,7 +1200,7 @@
                   ${dirTag}
                   <span>[${escapeHtml(m.alias)}]</span>
                 </div>
-                <div class="list-row-sub">${escapeHtml(m.spec)}</div>
+                <div class="list-row-sub" data-tooltip="${escapeHtml(m.spec)}" data-tooltip-mono="1" data-tooltip-overflow="1">${escapeHtml(m.spec)}</div>
               </div>
               <div class="inline-actions">
                 <button type="button" class="btn btn-danger-outline btn-xs"
@@ -1279,7 +1284,10 @@
     $("set-allow-subnets").value = (cfg.security?.allow_subnets || []).join(", ");
     $("set-allow-peers").value = (cfg.security?.allow_peers || []).join(", ");
     $("settings-config-path").textContent = appState.configPath;
-    setTooltip($("settings-config-path"), appState.configPath, { mono: true });
+    setTooltip($("settings-config-path"), appState.configPath, {
+      mono: true,
+      overflowOnly: true,
+    });
 
     //填充真实检测到的物理网卡候选下拉框
     const nicSelect = $("set-bind-nic");
