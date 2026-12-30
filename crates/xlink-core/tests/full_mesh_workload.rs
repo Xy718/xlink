@@ -394,14 +394,12 @@ async fn streaming_grade_mixed_workload_and_priority_benchmark() {
                 received += 1;
             }
         }
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
-        while received < 380 && tokio::time::Instant::now() < deadline {
-            if let Ok(Some(_)) =
-                tokio::time::timeout(Duration::from_millis(50), session.rx.recv()).await
-            {
-                received += 1;
-            } else {
-                break;
+        //debug模式下并发64MiB加密传输在低功耗核上P95延迟可达60ms+，单次等待窗口需大于P95抖动且收满400包即刻退出
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(2500);
+        while received < 400 && tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(300), session.rx.recv()).await {
+                Ok(Some(_)) => received += 1,
+                _ => break,
             }
         }
         received

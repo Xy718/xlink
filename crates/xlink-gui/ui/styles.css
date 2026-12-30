@@ -309,6 +309,7 @@ textarea {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  gap: 5px;
   height: var(--control-height);
   padding: 0 12px;
   font-family: inherit;
@@ -334,6 +335,7 @@ textarea {
 .btn-xs {
   height: 24px;
   padding: 0 8px;
+  gap: 3.5px;
   font-size: 11.5px;
 }
 
@@ -874,6 +876,7 @@ textarea:focus {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  gap: 4px;
   height: 24px;
   padding: 0 8px;
   font-size: 11.5px;
@@ -1240,7 +1243,9 @@ textarea:focus {
 }
 
 .ver-arrow {
-  font-family: var(--font-mono);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   color: var(--text-secondary);
 }
 
@@ -2002,6 +2007,11 @@ textarea:focus {
 }
 
 .topo-add-slot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  width: 100%;
   padding: 8px 11px;
   border: 1px dashed var(--border-strong);
   border-radius: var(--radius-control);
@@ -2098,4 +2108,61 @@ textarea:focus {
   font-family: var(--font-mono);
   font-size: 11px;
   word-break: break-all;
+}
+
+/*统一SVG矢量图标组件尺寸与中轴对齐规范*/
+.ui-icon-slot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  line-height: 0;
+}
+
+.ui-icon-slot.hidden {
+  display: none;
+}
+
+.ui-icon {
+  display: block;
+  flex-shrink: 0;
+  overflow: visible;
+}
+
+.ui-icon-xs {
+  width: 11.5px;
+  height: 11.5px;
+}
+
+.ui-icon-sm {
+  width: 12.5px;
+  height: 12.5px;
+}
+
+.ui-icon-md {
+  width: 14px;
+  height: 14px;
+}
+
+.peer-metric-line {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.peer-metric-sep {
+  color: var(--border-strong);
+}
+
+.rate-pair {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.mapping-preview-flow {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
 }

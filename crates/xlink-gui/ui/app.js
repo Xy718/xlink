@@ -13,6 +13,12 @@
       window.XlinkTooltip.hide();
     }
   };
+  const iconSvg = (name, size = "sm", className = "") => {
+    if (window.XlinkIcons && typeof window.XlinkIcons.svg === "function") {
+      return window.XlinkIcons.svg(name, { size, className });
+    }
+    return "";
+  };
 
   async function invokeCmd(cmd, args = {}) {
     if (!tauriCore || typeof tauriCore.invoke !== "function") {
@@ -23,7 +29,7 @@
 
   //全局前端状态快照
   const appState = {
-    version: "0.1.8",
+    version: "0.1.9",
     mode: "stopped",
     daemonPid: null,
     configPath: "",
@@ -731,7 +737,7 @@
               <span>在线 ${net.online_peers}/${net.members.length}${escapeHtml(discText)}</span>
             </div>
             <div class="net-card-actions">
-              <button type="button" class="btn btn-secondary btn-xs" data-net-add-peer="${escapeHtml(net.id)}">+加节点</button>
+              <button type="button" class="btn btn-secondary btn-xs" data-net-add-peer="${escapeHtml(net.id)}">${iconSvg("plus", "xs")}<span>加节点</span></button>
               <button type="button" class="btn btn-secondary btn-xs" data-net-invite="${escapeHtml(net.id)}">邀请码</button>
               <button type="button" class="btn btn-secondary btn-xs" data-net-edit="${escapeHtml(net.id)}">配置组</button>
             </div>
@@ -857,11 +863,11 @@
               : addrInfo.isEmpty
               ? `PubKey: ${shortId(m.peer_id)}`
               : `Underlay: ${addrInfo.display}`;
-            const metricText = m.connected
-              ? `RTT ${m.rtt_ms != null ? `${m.rtt_ms.toFixed(1)}ms` : "-"} | ↑${m.tx_mbps.toFixed(2)} ↓${m.rx_mbps.toFixed(2)} Mbps`
+            const metricHtml = m.connected
+              ? `<span class="peer-metric-line"><span>RTT ${m.rtt_ms != null ? `${m.rtt_ms.toFixed(1)}ms` : "-"}</span><span class="peer-metric-sep">|</span><span class="rate-pair">${iconSvg("arrow-up", "xs")}<span>${m.tx_mbps.toFixed(2)}</span></span><span class="rate-pair">${iconSvg("arrow-down", "xs")}<span>${m.rx_mbps.toFixed(2)} Mbps</span></span></span>`
               : m.forward_count || m.route_count
-              ? `转发${m.forward_count} | 路由${m.route_count}`
-              : `ID ${shortId(m.peer_id)}`;
+              ? `<span>转发${m.forward_count} | 路由${m.route_count}</span>`
+              : `<span>ID ${escapeHtml(shortId(m.peer_id))}</span>`;
 
             return `
               <article class="topo-peer-card ${isPeerSel ? "is-selected" : ""}"
@@ -889,7 +895,7 @@
                 </div>
                 <div class="topo-peer-foot">
                   <span data-tooltip="${escapeHtml(addrInfo.full || m.peer_id)}" data-tooltip-mono="1">${escapeHtml(underlayText)}</span>
-                  <span>${escapeHtml(metricText)}</span>
+                  ${metricHtml}
                 </div>
               </article>
             `;
@@ -913,7 +919,7 @@
             </div>
             <div class="topo-zone-peers">
               ${peersHtml}
-              <button type="button" class="topo-add-slot" data-zone-add-peer="${escapeHtml(net.id)}">+ 添加对等节点至 [${escapeHtml(net.name)}]</button>
+              <button type="button" class="topo-add-slot" data-zone-add-peer="${escapeHtml(net.id)}">${iconSvg("plus", "sm")}<span>添加对等节点至 [${escapeHtml(net.name)}]</span></button>
             </div>
           </section>
         `;
@@ -925,6 +931,7 @@
 
     renderTopologyInspector(networks, localName, bindText, vd);
     ensureTopologyResizeObserver();
+    drawTopologySvgLinks();
     requestAnimationFrame(drawTopologySvgLinks);
   }
 
@@ -948,7 +955,7 @@
         </div>
         <div class="inline-actions">
           <button type="button" class="btn btn-secondary btn-xs" data-insp-copy-ticket="1">复制本机凭证</button>
-          <button type="button" class="btn btn-secondary btn-xs" data-insp-open-create-net="1">+ 创建Overlay网络组</button>
+          <button type="button" class="btn btn-secondary btn-xs" data-insp-open-create-net="1">${iconSvg("plus", "xs")}<span>创建Overlay网络组</span></button>
           <button type="button" class="btn btn-secondary btn-xs" data-insp-goto-settings="1">编辑本机网络与ULA设置</button>
         </div>
       `;
@@ -1298,7 +1305,7 @@
         detectedSubnets
           .map(
             (cidr) =>
-              `<button type="button" class="chip-btn" data-allow-subnet-chip="${escapeHtml(cidr)}">+ ${escapeHtml(cidr)}</button>`
+              `<button type="button" class="chip-btn" data-allow-subnet-chip="${escapeHtml(cidr)}">${iconSvg("plus", "xs")}<span>${escapeHtml(cidr)}</span></button>`
           )
           .join("");
     } else {
@@ -1519,7 +1526,9 @@
     const topBtn = $("btn-open-update");
     if (topBtn) {
       topBtn.classList.toggle("has-update", hasUpd);
-      topBtn.textContent = hasUpd ? `v${ver} ↑` : `v${ver}`;
+      topBtn.innerHTML = hasUpd
+        ? `<span>v${escapeHtml(ver)}</span>${iconSvg("arrow-up", "xs")}`
+        : `<span>v${escapeHtml(ver)}</span>`;
       setTooltip(
         topBtn,
         hasUpd && latest ? `发现新版本v${latest}，点击打开更新面板` : "查看版本与检查更新",
@@ -1568,10 +1577,15 @@
       error: "",
     };
 
-    const curVer = normalizeVer(u.current_version || appState.version || "0.1.7");
+    const curVer = normalizeVer(u.current_version || appState.version || "0.1.9");
     const curSem = parseSemver(curVer);
     const repo = u.repo || appState.config?.update?.repo || "Xy718/xlink";
-    $("btn-update-open-repo").textContent = `${repo} ↗`;
+    const repoTextEl = $("upd-repo-text");
+    if (repoTextEl) {
+      repoTextEl.textContent = repo;
+    } else {
+      $("btn-update-open-repo").innerHTML = `<span>${escapeHtml(repo)}</span>${iconSvg("external-link", "xs")}`;
+    }
 
     $("upd-cur-ver").textContent = `v${curVer}`;
 
@@ -2004,11 +2018,11 @@
       const parsed = await invokeCmd("gui_validate_mapping", { spec });
       const peer = $("select-map-peer").value || "对端";
       if (appState.mappingDirection === "forward") {
-        hint.className = "field-feedback is-ok";
-        hint.textContent = `校验通过: 本地 ${parsed.listen_addr} (${parsed.proto.toUpperCase()}) -> [${peer}] ${parsed.target_host}:${parsed.target_port}`;
+        hint.className = "field-feedback is-ok mapping-preview-flow";
+        hint.innerHTML = `<span>校验通过: 本地 ${escapeHtml(parsed.listen_addr)} (${escapeHtml(parsed.proto.toUpperCase())})</span>${iconSvg("arrow-right", "xs")}<span>[${escapeHtml(peer)}] ${escapeHtml(parsed.target_host)}:${escapeHtml(String(parsed.target_port))}</span>`;
       } else {
-        hint.className = "field-feedback is-ok";
-        hint.textContent = `校验通过: 远端 [${peer}] ${parsed.listen_addr} -> 本地 ${parsed.target_host}:${parsed.target_port}`;
+        hint.className = "field-feedback is-ok mapping-preview-flow";
+        hint.innerHTML = `<span>校验通过: 远端 [${escapeHtml(peer)}] ${escapeHtml(parsed.listen_addr)}</span>${iconSvg("arrow-right", "xs")}<span>本地 ${escapeHtml(parsed.target_host)}:${escapeHtml(String(parsed.target_port))}</span>`;
       }
     } catch (err) {
       hint.className = "field-feedback is-err";

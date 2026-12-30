@@ -23,9 +23,9 @@ function withTempUiFixture(files, fn) {
   }
 }
 
-test("真实crates/xlink-gui/ui目录必须零原生tooltip且100%通过UI Lint", () => {
+test("真实crates/xlink-gui/ui目录必须零原生tooltip、零文字伪图标且100%通过UI Lint", () => {
   const res = lintUiDirectory(realUiDir);
-  assert.ok(res.filesChecked >= 4, "应扫描HTML/CSS/JS与组件文件");
+  assert.ok(res.filesChecked >= 5, "应扫描HTML/CSS/JS与icons/tooltip组件文件");
   assert.deepEqual(res.violations, []);
 });
 
@@ -37,7 +37,7 @@ test("HTML原生title属性与SVG<title>必须触发no-native-tooltip失败", ()
 <head><title>Xlink</title></head>
 <body>
   <button type="button" title="系统原生提示">按钮</button>
-  <svg viewBox="0 0 10 10"><title>SVG原生提示</title></svg>
+  <svg id="topo-svg-layer" viewBox="0 0 10 10"><title>SVG原生提示</title></svg>
 </body>
 </html>`,
     },
@@ -68,6 +68,68 @@ const html = \`<span class="chip" title="\${obj.title}">违规4</span>\`;
       const res = lintUiDirectory(dir, { checkSyntax: false });
       const rules = res.violations.filter((v) => v.rule === "no-native-tooltip");
       assert.equal(rules.length, 4, `期望检出4处违规，实际: ${JSON.stringify(rules)}`);
+    }
+  );
+});
+
+test("Unicode箭头/符号字符(↗ ↑ ↓ → ● ✕)及按钮前缀+/ASCII ->伪图标必须触发no-text-icon失败", () => {
+  withTempUiFixture(
+    {
+      "index.html": `<!doctype html>
+<html>
+<head><title>Xlink</title></head>
+<body>
+  <button type="button">Xy718/xlink \u2197</button>
+  <button type="button">+ 创建网络组</button>
+  <span>本地 1080 -> 远端 22</span>
+</body>
+</html>`,
+      "app.js": `
+const rate = "\u2191 12.0 \u2193 34.5 Mbps";
+const btnHtml = \`<button class="btn">+加节点</button>\`;
+const flow = "127.0.0.1:2222 -> 127.0.0.1:22";
+`,
+    },
+    (dir) => {
+      const res = lintUiDirectory(dir, { checkSyntax: false });
+      const textIconViolations = res.violations.filter((v) => v.rule === "no-text-icon");
+      assert.equal(
+        textIconViolations.length,
+        7,
+        `期望检出7处文字伪图标违规，实际: ${JSON.stringify(textIconViolations)}`
+      );
+    }
+  );
+});
+
+test("散落手写<svg>与未注册的XlinkIcons图标名必须触发svg-icon-component失败", () => {
+  withTempUiFixture(
+    {
+      "components/icons.js": fs.readFileSync(
+        path.join(realUiDir, "components/icons.js"),
+        "utf8"
+      ),
+      "index.html": `<!doctype html>
+<html>
+<head><title>Xlink</title></head>
+<body>
+  <span data-icon="non-existent-icon"></span>
+  <svg viewBox="0 0 24 24"><path d="M0 0L10 10"/></svg>
+</body>
+</html>`,
+      "app.js": `
+const a = iconSvg("unknown-arrow", "xs");
+const b = \`<svg class="ad-hoc"><path d="M1 1"/></svg>\`;
+`,
+    },
+    (dir) => {
+      const res = lintUiDirectory(dir, { checkSyntax: false });
+      const iconViolations = res.violations.filter((v) => v.rule === "svg-icon-component");
+      assert.equal(
+        iconViolations.length,
+        4,
+        `期望检出4处图标组件化违规，实际: ${JSON.stringify(iconViolations)}`
+      );
     }
   );
 });

@@ -1,9 +1,16 @@
 #!/usr/bin/env node
-//前端UI静态规范门禁：全局禁止系统原生title/SVG<title>提示框、校验JS语法、圆角登记与标点禁令
+//前端UI静态规范门禁：
+//1.全局禁止系统原生title/SVG<title>提示框(强制使用XlinkTooltip)
+//2.全局禁止用Unicode箭头/符号/Emoji或按钮前缀"+"/"->"充当伪图标(强制使用XlinkIcons统一1.5px线宽SVG组件)
+//3.校验图标注册名完整性、圆角squircle登记、JS语法与间隔号禁令
 import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+
+//禁止用于充当UI图标的Unicode箭头、装饰符、几何图形、乘号叉与Emoji码位区间
+const TEXT_ICON_CHAR_RE =
+  /[\u00D7\u2022\u2190-\u21FF\u22EF\u25A0-\u25FF\u2600-\u27BF\u27F0-\u27FF\u2900-\u297F\u2B00-\u2BFF\u{1F300}-\u{1FAFF}]/gu;
 
 function walkFiles(dir, out = []) {
   if (!fs.existsSync(dir)) return out;
@@ -31,76 +38,224 @@ function blankOutHtmlComments(html) {
   return html.replace(/<!--[\s\S]*?-->/g, (m) => m.replace(/[^\n]/g, " "));
 }
 
-function blankOutJsComments(code) {
-  let out = "";
+function blankOutCssComments(css) {
+  return css.replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\n]/g, " "));
+}
+
+//支持嵌套模板字符串`${... ? `...` : "..."}`的JS词法扫描器：
+//同时产出剥离注释后的等长源码与纯字符串/模板文本片段，彻底杜绝嵌套反引号串行误判
+function analyzeJsSource(code) {
+  let clean = "";
+  const literalChunks = [];
+  let curChunk = "";
+  let curChunkStart = 0;
+
+  //栈顶元素: { kind: "code", templateBraceDepth: number } | { kind: "quote", quote: '"' | "'" } | { kind: "template" }
+  const stack = [{ kind: "code", templateBraceDepth: -1 }];
   let i = 0;
-  let mode = "code";
-  let quote = "";
+  let lastSigChar = "(";
+
+  const REGEX_PRECEDERS = new Set([
+    "(",
+    ",",
+    "=",
+    ":",
+    "[",
+    "!",
+    "&",
+    "|",
+    "?",
+    "{",
+    "}",
+    ";",
+    "+",
+    "-",
+    "*",
+    "%",
+    "<",
+    ">",
+    "^",
+    "~",
+  ]);
+
+  const flushChunk = () => {
+    if (curChunk.length > 0) {
+      literalChunks.push({ start: curChunkStart, text: curChunk });
+      curChunk = "";
+    }
+  };
 
   while (i < code.length) {
+    const top = stack[stack.length - 1];
     const ch = code[i];
     const next = code[i + 1];
 
-    if (mode === "code") {
+    if (top.kind === "code") {
       if (ch === "/" && next === "/") {
-        mode = "line_comment";
-        out += "  ";
+        clean += "  ";
         i += 2;
+        while (i < code.length && code[i] !== "\n") {
+          clean += " ";
+          i += 1;
+        }
         continue;
       }
       if (ch === "/" && next === "*") {
-        mode = "block_comment";
-        out += "  ";
+        clean += "  ";
         i += 2;
+        while (i < code.length && !(code[i] === "*" && code[i + 1] === "/")) {
+          clean += code[i] === "\n" ? "\n" : " ";
+          i += 1;
+        }
+        if (i < code.length) {
+          clean += "  ";
+          i += 2;
+        }
         continue;
       }
-      if (ch === '"' || ch === "'" || ch === "`") {
-        mode = "string";
-        quote = ch;
-        out += ch;
+      //跳过JS正则表达式字面量(如/"/g或/`([^`]+)`/g)，避免内部引号被误判为字符串起点
+      if (ch === "/" && REGEX_PRECEDERS.has(lastSigChar)) {
+        clean += ch;
+        i += 1;
+        let inCharClass = false;
+        while (i < code.length && code[i] !== "\n") {
+          const rc = code[i];
+          clean += rc;
+          if (rc === "\\" && i + 1 < code.length) {
+            clean += code[i + 1];
+            i += 2;
+            continue;
+          }
+          if (rc === "[") inCharClass = true;
+          else if (rc === "]") inCharClass = false;
+          else if (rc === "/" && !inCharClass) {
+            i += 1;
+            break;
+          }
+          i += 1;
+        }
+        lastSigChar = "/";
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        stack.push({ kind: "quote", quote: ch });
+        clean += ch;
+        curChunkStart = i + 1;
+        curChunk = "";
+        lastSigChar = ch;
         i += 1;
         continue;
       }
-      out += ch;
-      i += 1;
-    } else if (mode === "line_comment") {
-      if (ch === "\n") {
-        mode = "code";
-        out += "\n";
-      } else {
-        out += " ";
-      }
-      i += 1;
-    } else if (mode === "block_comment") {
-      if (ch === "*" && next === "/") {
-        mode = "code";
-        out += "  ";
-        i += 2;
-      } else {
-        out += ch === "\n" ? "\n" : " ";
+      if (ch === "`") {
+        stack.push({ kind: "template" });
+        clean += ch;
+        curChunkStart = i + 1;
+        curChunk = "";
+        lastSigChar = ch;
         i += 1;
+        continue;
       }
-    } else if (mode === "string") {
-      out += ch;
+      if (top.templateBraceDepth >= 0) {
+        if (ch === "{") {
+          top.templateBraceDepth += 1;
+        } else if (ch === "}") {
+          if (top.templateBraceDepth === 0) {
+            stack.pop();
+            clean += ch;
+            curChunkStart = i + 1;
+            curChunk = "";
+            i += 1;
+            continue;
+          }
+          top.templateBraceDepth -= 1;
+        }
+      }
+      if (!/\s/.test(ch)) {
+        lastSigChar = ch;
+      }
+      clean += ch;
+      i += 1;
+    } else if (top.kind === "quote") {
       if (ch === "\\" && i + 1 < code.length) {
-        out += code[i + 1];
+        clean += ch + code[i + 1];
+        curChunk += ch + code[i + 1];
         i += 2;
         continue;
       }
-      if (ch === quote) {
-        mode = "code";
-        quote = "";
+      if (ch === top.quote) {
+        flushChunk();
+        stack.pop();
+        clean += ch;
+        i += 1;
+        continue;
       }
+      clean += ch;
+      curChunk += ch;
+      i += 1;
+    } else if (top.kind === "template") {
+      if (ch === "\\" && i + 1 < code.length) {
+        clean += ch + code[i + 1];
+        curChunk += ch + code[i + 1];
+        i += 2;
+        continue;
+      }
+      if (ch === "$" && next === "{") {
+        flushChunk();
+        stack.push({ kind: "code", templateBraceDepth: 0 });
+        clean += "${";
+        i += 2;
+        continue;
+      }
+      if (ch === "`") {
+        flushChunk();
+        stack.pop();
+        clean += ch;
+        i += 1;
+        continue;
+      }
+      clean += ch;
+      curChunk += ch;
       i += 1;
     }
   }
-  return out;
+  flushChunk();
+  return { clean, literalChunks };
 }
 
-function lintHtmlFile(filePath, raw, violations) {
+function extractRegisteredIconNames(uiDir) {
+  const iconsFile = path.join(uiDir, "components/icons.js");
+  if (!fs.existsSync(iconsFile)) return null;
+  const raw = fs.readFileSync(iconsFile, "utf8");
+  const blockMatch = /const\s+ICON_PATHS\s*=\s*\{([\s\S]*?)\};/.exec(raw);
+  if (!blockMatch) return null;
+  const names = new Set();
+  const keyRe = /(?:["']([a-z0-9-]+)["']|([a-zA-Z0-9_]+))\s*:/g;
+  let m;
+  while ((m = keyRe.exec(blockMatch[1])) !== null) {
+    names.add(m[1] || m[2]);
+  }
+  return names;
+}
+
+function checkUnicodeTextIcons(filePath, cleanSource, violations) {
+  TEXT_ICON_CHAR_RE.lastIndex = 0;
+  let m;
+  while ((m = TEXT_ICON_CHAR_RE.exec(cleanSource)) !== null) {
+    const ch = m[0];
+    const cp = ch.codePointAt(0).toString(16).toUpperCase().padStart(4, "0");
+    violations.push({
+      file: filePath,
+      line: lineNumberAt(cleanSource, m.index),
+      rule: "no-text-icon",
+      message: `禁止使用Unicode符号字符 "${ch}" (U+${cp}) 充当图标，请改用XlinkIcons SVG矢量图标组件`,
+    });
+  }
+}
+
+function lintHtmlFile(filePath, raw, violations, registeredIcons) {
   const clean = blankOutHtmlComments(raw);
 
-  //1.禁止任何HTML标签携带原生title=...属性(应统一使用data-tooltip="...")
+  //1.禁止任何HTML标签携带原生title=...属性
   const tagRe = /<[a-zA-Z][^>]*>/g;
   let m;
   while ((m = tagRe.exec(clean)) !== null) {
@@ -113,9 +268,29 @@ function lintHtmlFile(filePath, raw, violations) {
         message: "禁止使用HTML原生title属性，请改用XlinkTooltip组件的data-tooltip属性",
       });
     }
+
+    //除动态拓扑连线画布#topo-svg-layer外，禁止在HTML中散落手写<svg>图标(必须走data-icon统一线宽)
+    if (/^<svg\b/i.test(m[0]) && !/\bid\s*=\s*["']topo-svg-layer["']/i.test(m[0])) {
+      violations.push({
+        file: filePath,
+        line: lineNumberAt(clean, m.index),
+        rule: "svg-icon-component",
+        message: "禁止在HTML中直接手写散落<svg>图标，请统一使用<span data-icon=\"...\">组件保持线宽与居中一致",
+      });
+    }
+
+    const iconAttr = /\bdata-icon\s*=\s*["']([^"']+)["']/i.exec(m[0]);
+    if (iconAttr && registeredIcons && !registeredIcons.has(iconAttr[1])) {
+      violations.push({
+        file: filePath,
+        line: lineNumberAt(clean, m.index + iconAttr.index),
+        rule: "svg-icon-component",
+        message: `未在components/icons.js中注册的data-icon名称 "${iconAttr[1]}"`,
+      });
+    }
   }
 
-  //2.禁止在<head>之外出现<title>标签(如<svg><title>会触发浏览器原生悬浮提示)
+  //2.禁止在<head>之外出现<title>标签
   const withoutHead = clean.replace(/<head\b[^>]*>[\s\S]*?<\/head>/gi, (seg) =>
     seg.replace(/[^\n]/g, " ")
   );
@@ -128,9 +303,32 @@ function lintHtmlFile(filePath, raw, violations) {
       message: "禁止在<head>外使用<title>(如SVG <title>)触发系统原生提示框，请改用data-tooltip",
     });
   }
+
+  //3.禁止Unicode符号伪图标、按钮前缀"+"伪图标与文本"->"伪箭头
+  checkUnicodeTextIcons(filePath, clean, violations);
+
+  const btnLeadingPlusRe = /<(?:button|a)\b[^>]*>\s*\+(?:\s|[\u4e00-\u9fffA-Za-z0-9])/gi;
+  while ((m = btnLeadingPlusRe.exec(clean)) !== null) {
+    violations.push({
+      file: filePath,
+      line: lineNumberAt(clean, m.index),
+      rule: "no-text-icon",
+      message: "禁止在按钮或芯片开头用纯文本\"+\"充当加号图标，请使用<span data-icon=\"plus\">组件",
+    });
+  }
+
+  const asciiArrowRe = /\s(?:->|<-)\s/g;
+  while ((m = asciiArrowRe.exec(clean)) !== null) {
+    violations.push({
+      file: filePath,
+      line: lineNumberAt(clean, m.index),
+      rule: "no-text-icon",
+      message: "禁止在界面文案中使用ASCII \"->\" / \"<-\" 伪箭头，请使用data-icon=\"arrow-right\"矢量图标",
+    });
+  }
 }
 
-function lintJsFile(filePath, raw, violations, checkSyntax = true) {
+function lintJsFile(filePath, raw, violations, checkSyntax, registeredIcons) {
   if (checkSyntax) {
     const res = spawnSync(process.execPath, ["--check", filePath], {
       encoding: "utf8",
@@ -145,8 +343,11 @@ function lintJsFile(filePath, raw, violations, checkSyntax = true) {
     }
   }
 
-  const clean = blankOutJsComments(raw);
-  const patterns = [
+  const { clean, literalChunks } = analyzeJsSource(raw);
+  const isIconsComponent = path.basename(filePath) === "icons.js";
+
+  //1.原生title提示框禁令
+  const tooltipPatterns = [
     {
       re: /\.\s*title\s*=(?!=)/g,
       message: "禁止给DOM节点赋值el.title触发系统原生提示框，请改用XlinkTooltip.set(el, text)",
@@ -173,7 +374,7 @@ function lintJsFile(filePath, raw, violations, checkSyntax = true) {
     },
   ];
 
-  for (const pat of patterns) {
+  for (const pat of tooltipPatterns) {
     let m;
     while ((m = pat.re.exec(clean)) !== null) {
       violations.push({
@@ -184,12 +385,87 @@ function lintJsFile(filePath, raw, violations, checkSyntax = true) {
       });
     }
   }
+
+  //2.禁止Unicode符号伪图标、按钮开头"+"伪图标与字符串" -> "伪箭头
+  checkUnicodeTextIcons(filePath, clean, violations);
+
+  let m;
+  const tplBtnPlusRe = /<(?:button|a)\b[^>`]*>\s*\+(?:\s|[\u4e00-\u9fffA-Za-z0-9$])/gi;
+  while ((m = tplBtnPlusRe.exec(clean)) !== null) {
+    violations.push({
+      file: filePath,
+      line: lineNumberAt(clean, m.index),
+      rule: "no-text-icon",
+      message: "禁止在JS模板按钮中用纯文本\"+\"充当图标，请调用iconSvg('plus', ...)矢量组件",
+    });
+  }
+
+  for (const chunk of literalChunks) {
+    const arrowRe = /\s(?:->|<-)\s/g;
+    while ((m = arrowRe.exec(chunk.text)) !== null) {
+      violations.push({
+        file: filePath,
+        line: lineNumberAt(raw, chunk.start + m.index),
+        rule: "no-text-icon",
+        message: "禁止在JS界面文案中使用ASCII \"->\" / \"<-\" 伪箭头，请调用iconSvg('arrow-right', ...)矢量组件",
+      });
+    }
+  }
+
+  //3.SVG矢量图标组件一致性门禁
+  if (isIconsComponent) {
+    const requiredTokens = [
+      'viewBox="0 0 16 16"',
+      'stroke-width="1.5"',
+      'stroke-linecap="round"',
+      'stroke-linejoin="round"',
+      'vector-effect="non-scaling-stroke"',
+      'aria-hidden="true"',
+    ];
+    for (const tok of requiredTokens) {
+      if (!clean.includes(tok)) {
+        violations.push({
+          file: filePath,
+          line: 1,
+          rule: "svg-icon-component",
+          message: `icons.js必须保持统一光学网格与恒定线宽属性: 缺少 ${tok}`,
+        });
+      }
+    }
+  } else {
+    const inlineSvgRe = /<svg(?:\s|>)/gi;
+    while ((m = inlineSvgRe.exec(clean)) !== null) {
+      violations.push({
+        file: filePath,
+        line: lineNumberAt(clean, m.index),
+        rule: "svg-icon-component",
+        message: "禁止在业务JS中直接拼接原始<svg>图标，请统一通过XlinkIcons.svg / iconSvg渲染以保持线宽一致",
+      });
+    }
+
+    if (registeredIcons) {
+      const callRe = /\b(?:iconSvg|XlinkIcons\.svg)\s*\(\s*["']([^"']+)["']/g;
+      while ((m = callRe.exec(clean)) !== null) {
+        if (!registeredIcons.has(m[1])) {
+          violations.push({
+            file: filePath,
+            line: lineNumberAt(clean, m.index),
+            rule: "svg-icon-component",
+            message: `调用了未在components/icons.js中注册的图标 "${m[1]}"`,
+          });
+        }
+      }
+    }
+  }
 }
 
 function lintCssFile(filePath, raw, violations) {
-  if (path.basename(filePath) === "styles.css" && raw.includes(".ui-tooltip")) {
+  const clean = blankOutCssComments(raw);
+  checkUnicodeTextIcons(filePath, clean, violations);
+
+  if (path.basename(filePath) === "styles.css" && clean.includes(".ui-tooltip")) {
     const squircleBlock = /@supports\s*\(\s*corner-shape\s*:\s*squircle\s*\)\s*\{([\s\S]*?)\}/.exec(
-      raw
+      clean
     );
     if (!squircleBlock || !squircleBlock[1].includes(".ui-tooltip")) {
       violations.push({
@@ -205,6 +481,7 @@ function lintCssFile(filePath, raw, violations) {
 export function lintUiDirectory(uiDir, opts = {}) {
   const checkSyntax = opts.checkSyntax !== false;
   const files = walkFiles(uiDir);
+  const registeredIcons = extractRegisteredIconNames(uiDir);
   const violations = [];
 
   for (const file of files) {
@@ -223,9 +500,9 @@ export function lintUiDirectory(uiDir, opts = {}) {
     }
 
     if (file.endsWith(".html")) {
-      lintHtmlFile(file, raw, violations);
+      lintHtmlFile(file, raw, violations, registeredIcons);
     } else if (file.endsWith(".js") || file.endsWith(".mjs")) {
-      lintJsFile(file, raw, violations, checkSyntax);
+      lintJsFile(file, raw, violations, checkSyntax, registeredIcons);
     } else if (file.endsWith(".css")) {
       lintCssFile(file, raw, violations);
     }
@@ -252,5 +529,7 @@ if (isMain) {
     }
     process.exit(1);
   }
-  console.log(`UI Lint通过：已扫描 ${filesChecked} 个前端文件，零系统原生tooltips，零违规项。`);
+  console.log(
+    `UI Lint通过：已扫描 ${filesChecked} 个前端文件，零原生tooltips，零文字伪图标，零违规项。`
+  );
 }

@@ -10,6 +10,10 @@ description = "Cross-platform Tauri 2.0 tray and desktop control panel for xlink
 name = "xlink-gui"
 path = "src/main.rs"
 
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
 [build-dependencies]
 tauri-build.workspace = true
 
