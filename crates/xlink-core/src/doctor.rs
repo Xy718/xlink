@@ -60,7 +60,7 @@ pub async fn run_network_doctor(
                 "未检测到干扰虚拟网卡".to_string()
             } else {
                 format!(
-                    "已自动绕过{}个虚拟接口({})",
+                    "已自动绕过{}个虚拟接口: {}",
                     nic.skipped_virtual_interfaces.len(),
                     nic.skipped_virtual_interfaces.join(", ")
                 )
@@ -70,7 +70,7 @@ pub async fn run_network_doctor(
                 title: "物理网卡与代理隔离".to_string(),
                 status: "ok".to_string(),
                 detail: format!(
-                    "已绑定物理接口{if_name} (IPv4: {}, 全局IPv6: {})，{skipped_desc}",
+                    "已绑定物理接口 {if_name}，IPv4 {}，全局IPv6 {}，{skipped_desc}",
                     v4.map(|ip| ip.to_string()).unwrap_or_else(|| "无".to_string()),
                     v6.map(|ip| ip.to_string()).unwrap_or_else(|| "无".to_string())
                 ),
@@ -129,6 +129,10 @@ pub async fn run_network_doctor(
     // 3. NAT Traversal & IPv6 Reachability Matrix
     let has_v6 = nic.ipv6.is_some();
     let relay_mode = cfg.node.relay_mode;
+    let ext_v4_label = nat
+        .external_v4
+        .map(|addr| addr.to_string())
+        .unwrap_or_else(|| "未探测".to_string());
     match (has_v6, nat.nat_kind, relay_mode) {
         (true, _, _) => {
             checks.push(DoctorCheckItem {
@@ -136,8 +140,8 @@ pub async fn run_network_doctor(
                 title: "NAT穿透与公网可达性".to_string(),
                 status: "ok".to_string(),
                 detail: format!(
-                    "具备全局单播IPv6且IPv4为{} (外网映射: {:?})，双端具备IPv6时可稳定零中继直连",
-                    nat.nat_kind, nat.external_v4
+                    "具备全局单播IPv6且IPv4为{}，外网映射 {}，双端具备IPv6时可稳定零中继直连",
+                    nat.nat_kind, ext_v4_label
                 ),
                 action_hint: None,
             });
@@ -156,8 +160,8 @@ pub async fn run_network_doctor(
                 title: "NAT穿透与公网可达性".to_string(),
                 status: "ok".to_string(),
                 detail: format!(
-                    "IPv4检测为{} (外网映射: {:?})，支持UDP打洞直连",
-                    nat.nat_kind, nat.external_v4
+                    "IPv4检测为{}，外网映射 {}，支持UDP打洞直连",
+                    nat.nat_kind, ext_v4_label
                 ),
                 action_hint: hint,
             });
@@ -167,9 +171,7 @@ pub async fn run_network_doctor(
                 id: "nat_matrix".to_string(),
                 title: "NAT穿透与公网可达性".to_string(),
                 status: "warn".to_string(),
-                detail: format!(
-                    "当前网络为对称型NAT4 (映射端口随目标变化) 且无全局IPv6，当前中继策略为关闭"
-                ),
+                detail: "当前网络为对称型NAT4，映射端口随目标变化且无全局IPv6，当前中继策略为关闭".to_string(),
                 action_hint: Some(
                     "若对端同样无IPv6或同为对称型NAT4，建议将中继策略切换为“公共中继”或配置“自定义中继”兜底"
                         .to_string(),
@@ -201,7 +203,7 @@ pub async fn run_network_doctor(
 
     // 4. Local Ingress Gateway & Pure-IPv6 ULA Native Domain Status
     let ingress_detail = match (runtime.socks5_addr, runtime.bound_forwards.len()) {
-        (Some(s5), n) => format!("透明网关已监听 {s5} (支持*.xlink路由)，活跃端口映射{n}条"),
+        (Some(s5), n) => format!("透明网关已监听 {s5}，支持*.xlink路由，活跃端口映射{n}条"),
         (None, n) => format!("未开启SOCKS5网关，活跃端口映射{n}条"),
     };
     checks.push(DoctorCheckItem {
@@ -220,7 +222,7 @@ pub async fn run_network_doctor(
                 title: "*.xlink纯IPv6原生域名直通".to_string(),
                 status: "ok".to_string(),
                 detail: format!(
-                    "虚拟接口 {} 已就绪 (RFC 4193子网: {}, 本地DNS: {}, 零IPv4路由占用，已映射{}个节点域名)",
+                    "虚拟接口 {} 已就绪，RFC 4193子网 {}，本地DNS {}，零IPv4路由占用，已映射{}个节点域名",
                     vd.interface_name.as_deref().unwrap_or("tun"),
                     vd.ula_subnet.as_deref().unwrap_or("-"),
                     vd.dns_listen.as_deref().unwrap_or("-"),
@@ -241,7 +243,7 @@ pub async fn run_network_doctor(
                     "请在设置页点击“授权启用系统级守护服务”或以管理员权限启动xlink up以创建纯IPv6虚拟网卡"
                         .to_string()
                 } else {
-                    "检查系统虚拟网卡驱动(如Windows端需放置wintun.dll)后重试".to_string()
+                    "检查系统虚拟网卡驱动后重试，Windows端需确保同目录存在wintun.dll".to_string()
                 }),
             });
         }
@@ -351,7 +353,7 @@ async fn probe_single_peer(
             rtt_ms: path_rtt,
             datagram_mtu,
             error: Some(format!(
-                "底层QUIC已连通，但应用层鉴权失败（请核对两端token与allow_peers白名单）: {auth_or_stream_err:#}"
+                "底层QUIC已连通，但应用层鉴权失败，请核对两端token与allow_peers白名单: {auth_or_stream_err:#}"
             )),
         },
         Err(_) => PeerProbeResult {

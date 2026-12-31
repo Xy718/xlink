@@ -14,10 +14,11 @@
 - **连续曲率圆角（Squircle）**：所有非零圆角统一引用`crates/xlink-gui/ui/styles.css`中`:root`定义的共享令牌（`--radius-card: 12px`、`--radius-control: 8px`、`--radius-mark: 7px`、`--radius-chip: 6px`、`--radius-mini: 5px`、`--radius-pill: 999px`），禁止硬编码像素半径；在`@supports (corner-shape: squircle)`中无条件为`*, *::before, *::after`启用`corner-shape: squircle`，仅状态胶囊、计数徽标、进度条与圆形锚点（`.status-pill`、`.count-pill`、`.progress-track`、`.progress-fill`、`.status-dot`、`.topo-port-dot`）显式回退`corner-shape: round`，贴边分栏（`.topbar`、`.underlay-seg`、`.topo-stage-bar`、`.topo-inspector-bar`、`.modal-header`、`.modal-footer`）保持零半径直角，并由`scripts/corner-policy.mjs`与`scripts/lint-ui.mjs`门禁自动校验核心组件默认圆角与令牌合规性。
 - **严禁系统原生Tooltips（统一使用`XlinkTooltip`组件）**：前端HTML、SVG与JS代码严禁使用原生`title="..."`（含`:title`）、`el.title = ...`、`setAttribute("title", ...)`或SVG `<title>`触发系统原生提示框（仅豁免`<head><title>`、`<iframe>`无障碍标题与`document.title`）；所有悬浮说明必须统一使用`crates/xlink-gui/ui/components/tooltip.js`提供的`data-tooltip`声明式属性（支持`data-tooltip-pos`视口碰撞翻转、`data-tooltip-mono="1"`等宽地址、`data-tooltip-overflow="1"`截断态按需触发及点击/滚动/`Escape`即刻收起）或`XlinkTooltip.set(el, text, opts)`接口，并由`scripts/lint-ui.mjs`（`no-native-tooltip`规则）强制拦截。
 - **严禁文字伪图标（统一使用`XlinkIcons` SVG矢量图标组件）**：前端严禁使用Unicode箭头、装饰符、几何字符或Emoji充当UI图标，严禁在按钮/芯片开头写纯文本`+`或在界面提示中写ASCII `->`/`<-`伪箭头，且除拓扑连线画布`#topo-svg-layer`外禁止散落手写`<svg>`；所有界面图标必须统一通过`crates/xlink-gui/ui/components/icons.js`（`16x16`光学网格、`vector-effect="non-scaling-stroke"`恒定`1.5px`线宽、`inline-flex`垂直中轴对齐偏差`<=0.5px`）以`data-icon="..."`或`iconSvg(...)`渲染，并由`scripts/lint-ui.mjs`（`no-text-icon`与`svg-icon-component`规则）强制校验。
+- **严禁UI组件使用括号承载数据（统一结构化子组件）**：前端HTML与JS界面组件（标题、按钮、分段页签、状态胶囊、徽标、键值行、表单`<label>`/`<summary>`/`<option>`、`placeholder`及`data-tooltip`）严禁使用半角`(...)`或全角`（...）`拼接计数、PID/ID、网卡名、IP端口、文件体积、时间戳、参数约束或英文副标（仅豁免`<pre id="svc-output-code">`系统服务配置代码预览框）；所有附加数据必须按语义拆分为并排的独立子组件——计数使用`.count-pill`、技术标识与协议/网卡/体积使用`<code class="mini-chip mono-chip">`、表单约束与字段代号使用`<label>`右侧`.label-hint`/`.label-code`或控件下方`.field-feedback`、原生`<option>`纯文本使用`/`或`—`分隔，并由`scripts/paren-data-policy.mjs`与`scripts/lint-ui.mjs`（`no-paren-data`规则）强制拦截。
 
 ## 3. 交付前必做真机检验清单（缺一不可）
 每次完成功能开发或Bug修复后，汇报前必须依次执行并通过以下检验：
-1. **前端三合一UI Lint（图标/自定义Tooltip/连续曲率圆角）、标点禁令与自动化测试**：
+1. **前端四合一UI Lint（图标/自定义Tooltip/禁止括号承载数据/连续曲率圆角）、标点禁令与自动化测试**：
    ```bash
    node scripts/lint-ui.mjs
    node --test scripts/lint-ui.test.mjs
@@ -29,4 +30,4 @@
    - 若本机已开启原生直通，执行`ping6 -c 2 <peer>.xlink`验证`0%`丢包，并核查`netstat -rn -f inet`确认宿主机OpenVPN与代理路由未受影响。
 3. **桌面端GUI真机视觉验收（`cua-driver`）**：
    - 启动或重开真实的`/Applications/Xlink.app`，调用`cua-driver`获取窗口可访问性树与真实窗口截图，并用`read_file`亲自查看截图：
-   - 必须确认顶部胶囊显示`已接管后台服务(PID ...)`或`内嵌引擎运行中`、无`#error-banner`报错横幅、拓扑SVG连线正常贴合锚点、所有卡片标题与地址端口无异常折行或裁切；如发现任何视觉或状态异常，当轮修复复验通过后方可交付。
+   - 必须确认顶部胶囊显示`已接管后台服务`（配独立`PID ...`等宽芯片）或`内嵌引擎运行中`、无`#error-banner`报错横幅、拓扑SVG连线正常贴合锚点、所有卡片标题与地址端口无异常折行或裁切且零圆括号承载数据；如发现任何视觉或状态异常，当轮修复复验通过后方可交付。

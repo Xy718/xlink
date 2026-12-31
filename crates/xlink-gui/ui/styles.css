@@ -129,7 +129,8 @@ textarea {
   border-radius: var(--radius-chip);
 }
 
-.mini-chip {
+.mini-chip,
+.label-code {
   border-radius: var(--radius-mini);
 }
 
@@ -771,10 +772,41 @@ textarea {
   gap: 10px;
 }
 
-label {
+label:not(.toggle-row) {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
   font-size: 12px;
   font-weight: 550;
   color: var(--text-secondary);
+}
+
+.label-hint {
+  font-size: 11px;
+  font-weight: 450;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.label-code {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 5px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  white-space: nowrap;
+}
+
+.seg-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
 }
 
 input[type="text"],
@@ -880,6 +912,15 @@ textarea:focus {
   font-size: 12px;
   font-weight: 550;
   color: var(--text-secondary);
+}
+
+.fold-panel summary .mini-chip {
+  margin-left: 6px;
+  vertical-align: middle;
+}
+
+.toggle-row {
+  flex-wrap: wrap;
 }
 
 .fold-body {
@@ -1572,6 +1613,14 @@ textarea:focus {
   gap: 6px;
   font-size: 11.5px;
   color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.net-card-stats code {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .net-card-actions {

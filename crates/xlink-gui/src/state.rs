@@ -363,7 +363,7 @@ impl GuiAppState {
             *guard = attached;
             build_bootstrap_payload(&mut guard, &self.standalone_updater).await
         } else {
-            Err("未检测到正在运行的xlink后台服务(LaunchDaemon/Scheduled Task/xlink up)".to_string())
+            Err("未检测到正在运行的xlink后台服务".to_string())
         }
     }
 
@@ -981,7 +981,7 @@ fn install_and_start_privileged_service(
         };
         if (ret as isize) <= 32 {
             let _ = fs::remove_file(&tmp_xml);
-            return Err("已取消Windows管理员(UAC)授权".to_string());
+            return Err("已取消Windows管理员UAC授权".to_string());
         }
         Ok(())
     }

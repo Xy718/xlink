@@ -339,7 +339,7 @@
   function formatNatKind(kind) {
     const map = {
       open_or_public: ["公网IPv4", "tag-ok"],
-      cone_nat: ["锥型NAT(易直连)", "tag-ok"],
+      cone_nat: ["锥型NAT", "tag-ok"],
       single_stun_reflexive: ["NAT映射已识别", "tag-ok"],
       symmetric_nat: ["对称型NAT4", "tag-warn"],
       udp_blocked_or_unknown: ["UDP受限或未知", "tag-err"],
@@ -349,7 +349,7 @@
 
   function formatRelayMode(mode) {
     const map = {
-      disabled: "仅直连(零中继)",
+      disabled: "仅直连零中继",
       public: "公共中继辅助",
       custom: "自定义中继",
     };
@@ -448,27 +448,36 @@
 
   function renderTopbarAndBanner() {
     const badge = $("mode-badge");
+    const pidBadge = $("daemon-pid-badge");
     const btnAttach = $("btn-attach-daemon");
     const btnToggle = $("btn-toggle-engine");
     const btnTicket = $("btn-copy-ticket");
 
     if (appState.mode === "attached") {
       badge.className = "status-pill pill-ok";
-      badge.textContent = appState.daemonPid
-        ? `已接管后台服务(PID ${appState.daemonPid})`
-        : "已接管后台服务";
+      badge.textContent = "已接管后台服务";
+      if (pidBadge) {
+        if (appState.daemonPid) {
+          pidBadge.textContent = `PID ${appState.daemonPid}`;
+          pidBadge.classList.remove("hidden");
+        } else {
+          pidBadge.classList.add("hidden");
+        }
+      }
       btnAttach.classList.add("hidden");
       btnToggle.textContent = "停止后台服务";
       btnTicket.disabled = !appState.status?.ticket;
     } else if (appState.mode === "embedded") {
       badge.className = "status-pill pill-ok";
       badge.textContent = "内嵌引擎运行中";
+      if (pidBadge) pidBadge.classList.add("hidden");
       btnAttach.classList.add("hidden");
       btnToggle.textContent = "停止引擎";
       btnTicket.disabled = !appState.status?.ticket;
     } else {
       badge.className = "status-pill pill-warn";
       badge.textContent = "引擎未启动";
+      if (pidBadge) pidBadge.classList.add("hidden");
       btnAttach.classList.remove("hidden");
       btnToggle.textContent = "启动内嵌引擎";
       btnTicket.disabled = true;
@@ -591,7 +600,7 @@
     selectEl.innerHTML = nets
       .map(
         (n) =>
-          `<option value="${escapeHtml(n.id)}">${escapeHtml(n.name)} (${escapeHtml(n.id)})</option>`
+          `<option value="${escapeHtml(n.id)}">${escapeHtml(n.name)} / ${escapeHtml(n.id)}</option>`
       )
       .join("");
     const target = preferredId && nets.some((n) => n.id === preferredId)
@@ -667,10 +676,15 @@
     setTooltip($("ov-socks5-addr"), s5Addr, { mono: true, overflowOnly: true });
 
     const vdnsBadge = $("ov-vdns-badge");
+    const vdnsIface = $("ov-vdns-iface");
     if (vdnsBadge) {
       if (vd?.active) {
         vdnsBadge.className = "tag tag-ok";
-        vdnsBadge.textContent = `ULA直通 (${vd.interface_name || "TUN"})`;
+        vdnsBadge.textContent = "ULA直通";
+        if (vdnsIface) {
+          vdnsIface.textContent = vd.interface_name || "TUN";
+          vdnsIface.classList.remove("hidden");
+        }
         setTooltip(
           vdnsBadge,
           "RFC 4193纯IPv6虚拟网卡已激活，全系统支持 <节点>.xlink:任意端口 原生直连"
@@ -678,10 +692,12 @@
       } else if (vd?.enabled && vd?.privilege_required) {
         vdnsBadge.className = "tag tag-warn";
         vdnsBadge.textContent = "ULA待提权";
+        if (vdnsIface) vdnsIface.classList.add("hidden");
         setTooltip(vdnsBadge, "请在服务与设置页点击授权启用直通");
       } else {
         vdnsBadge.className = "tag";
         vdnsBadge.textContent = "SOCKS5/HTTP网关";
+        if (vdnsIface) vdnsIface.classList.add("hidden");
         setTooltip(vdnsBadge, "可在服务与设置页开启纯IPv6 ULA系统原生域名直通");
       }
     }
@@ -729,7 +745,10 @@
         const stateBadge = !net.enabled
           ? `<span class="tag tag-warn">已停用</span>`
           : `<span class="tag ${authCls}">${authLabel}</span>`;
-        const discText = net.discovered_peers > 0 ? ` (含发现${net.discovered_peers})` : "";
+        const discBadge =
+          net.discovered_peers > 0
+            ? `<span class="mini-chip">发现 ${net.discovered_peers}</span>`
+            : "";
         return `
           <div class="net-group-card ${isSel ? "is-selected" : ""}" data-select-net="${escapeHtml(net.id)}">
             <div class="net-card-top">
@@ -739,7 +758,7 @@
             <div class="net-card-addr" data-tooltip="RFC 4193虚拟ULA /64子网">${escapeHtml(net.ula_subnet)}</div>
             <div class="net-card-stats">
               <code>${escapeHtml(net.id)} / ${escapeHtml(net.dns_zone)}</code>
-              <span>在线 ${net.online_peers}/${net.members.length}${escapeHtml(discText)}</span>
+              <span class="seg-badges"><span>在线 ${net.online_peers}/${net.members.length}</span>${discBadge}</span>
             </div>
             <div class="net-card-actions">
               <button type="button" class="btn btn-secondary btn-xs" data-net-add-peer="${escapeHtml(net.id)}">${iconSvg("plus", "xs")}<span>加节点</span></button>
@@ -760,8 +779,13 @@
         : networks.filter((n) => n.id === appState.selectedNetworkId);
     const activeSingleNet = visibleNets.length === 1 ? visibleNets[0] : networks[0];
 
+    const scopeCountEl = $("topo-scope-count");
     if (appState.selectedNetworkId === "__all__") {
-      $("topo-scope-title").textContent = `全部Overlay网络拓扑 (${networks.length}个网络组)`;
+      $("topo-scope-title").textContent = "全部Overlay网络拓扑";
+      if (scopeCountEl) {
+        scopeCountEl.className = "count-pill";
+        scopeCountEl.textContent = `${networks.length}个组`;
+      }
       const firstSub = networks[0]?.ula_subnet || "fd00::/48";
       const umbrella = firstSub.includes("::")
         ? `${firstSub.split(":").slice(0, 3).join(":")}::/48`
@@ -769,7 +793,11 @@
       $("topo-scope-subnet").textContent = `ULA地址池: ${umbrella}`;
       $("topo-scope-dns").textContent = "DNS根域: *.xlink";
     } else if (activeSingleNet) {
-      $("topo-scope-title").textContent = `${activeSingleNet.name} [${activeSingleNet.id}]`;
+      $("topo-scope-title").textContent = activeSingleNet.name;
+      if (scopeCountEl) {
+        scopeCountEl.className = "mini-chip mono-chip";
+        scopeCountEl.textContent = activeSingleNet.id;
+      }
       $("topo-scope-subnet").textContent = `ULA子网: ${activeSingleNet.ula_subnet}`;
       $("topo-scope-dns").textContent = `DNS域: ${activeSingleNet.dns_zone}`;
     }
@@ -819,12 +847,12 @@
       <div class="topo-hub-col">
         <article id="topo-local-hub" class="topo-local-card ${isLocalSelected ? "is-selected" : ""}" data-select-local="1">
           <div class="topo-peer-head">
-            <span class="topo-node-role">本机端点 (Local Endpoint)</span>
+            <span class="topo-node-role">本机端点</span>
             <span class="tag ${appState.mode === "stopped" ? "tag-warn" : "tag-ok"}">${appState.mode === "stopped" ? "离线" : "在线"}</span>
           </div>
           <div class="topo-node-title" data-tooltip="${escapeHtml(localName)}" data-tooltip-overflow="1">${escapeHtml(localName)}</div>
           <div class="topo-node-kv">
-            <span data-tooltip="物理出口接口与IP地址">Underlay: ${escapeHtml(nicName)} (${escapeHtml(nicV4)})</span>
+            <span data-tooltip="物理出口接口与IP地址">Underlay: ${escapeHtml(nicName)} ${escapeHtml(nicV4)}</span>
             <span>Listen: ${escapeHtml(bindText)}</span>
             <span data-tooltip="${escapeHtml(localUlaDisplay)}" data-tooltip-mono="1" data-tooltip-overflow="1">ULA: ${escapeHtml(localUlaDisplay)}</span>
             <span data-tooltip="本地透明接入平面">Ingress: ${escapeHtml(ingressMode)}</span>
@@ -864,7 +892,7 @@
 
             const addrInfo = formatTransportAddr(m.selected_addr);
             const underlayText = m.role === "discovered"
-              ? `尚未直连 (可一键固化入组)`
+              ? "尚未直连，可一键固化入组"
               : addrInfo.isEmpty
               ? `PubKey: ${shortId(m.peer_id)}`
               : `Underlay: ${addrInfo.display}`;
@@ -954,7 +982,7 @@
           <code class="mini-chip mono-chip">${escapeHtml(bindText)}</code>
           ${
             vd?.active
-              ? `<span class="tag tag-ok">纯IPv6 ULA直通已激活 (${escapeHtml(vd.interface_name || "TUN")})</span>`
+              ? `<span class="tag tag-ok">纯IPv6 ULA直通已激活</span><code class="mini-chip mono-chip">${escapeHtml(vd.interface_name || "TUN")}</code>`
               : `<span class="tag">纯用户态网关模式</span>`
           }
         </div>
@@ -980,7 +1008,8 @@
       bar.innerHTML = `
         <div class="inspector-meta">
           <span class="inspector-title">${escapeHtml(roleDesc)}: ${escapeHtml(member.alias)}</span>
-          <span class="tag">所属组: ${escapeHtml(net.name)} (${escapeHtml(net.id)})</span>
+          <span class="tag">所属组: ${escapeHtml(net.name)}</span>
+          <code class="mini-chip mono-chip">${escapeHtml(net.id)}</code>
           <code class="mini-chip mono-chip">${escapeHtml(shortId(member.peer_id))}</code>
         </div>
         <div class="inline-actions">
@@ -1001,7 +1030,8 @@
     bar.innerHTML = `
       <div class="inspector-meta">
         <span class="inspector-title">对等节点: ${escapeHtml(member.alias)}</span>
-        <span class="tag">组: ${escapeHtml(net.name)} (${escapeHtml(net.id)})</span>
+        <span class="tag">组: ${escapeHtml(net.name)}</span>
+        <code class="mini-chip mono-chip">${escapeHtml(net.id)}</code>
         <button type="button" class="domain-chip" data-copy-domain="${escapeHtml(member.domain)}" data-tooltip="点击复制虚拟FQDN">${escapeHtml(member.domain)}</button>
         ${
           member.ula_ipv6
@@ -1296,7 +1326,7 @@
     let nicHtml = `<option value="">自动优选物理网卡</option>`;
     candidates.forEach((c) => {
       const desc = [c.ipv4, c.ipv6 ? "IPv6" : null].filter(Boolean).join(", ");
-      nicHtml += `<option value="${escapeHtml(c.name)}">${escapeHtml(c.name)}${desc ? ` (${escapeHtml(desc)})` : ""}</option>`;
+      nicHtml += `<option value="${escapeHtml(c.name)}">${escapeHtml(c.name)}${desc ? ` — ${escapeHtml(desc)}` : ""}</option>`;
     });
     if (currentNic && !candidates.some((c) => c.name === currentNic)) {
       nicHtml += `<option value="${escapeHtml(currentNic)}">${escapeHtml(currentNic)}</option>`;
@@ -1345,7 +1375,7 @@
 
     if (vd?.active) {
       tag.className = "tag tag-ok";
-      tag.textContent = "已生效(零IPv4占用)";
+      tag.textContent = "已生效";
       if (vd.interface_name) {
         ifaceCode.textContent = vd.interface_name;
         ifaceCode.classList.remove("hidden");
@@ -1639,15 +1669,15 @@
           const v = normalizeVer(r.version);
           let tagText = "";
           if (r.is_latest && r.relation === "newer") {
-            tagText = " (最新可升级)";
+            tagText = " — 最新可升级";
           } else if (r.relation === "newer") {
-            tagText = " (可升级)";
+            tagText = " — 可升级";
           } else if (r.relation === "current") {
-            tagText = " (当前运行版本)";
+            tagText = " — 当前运行版本";
           } else {
-            tagText = " (历史版本)";
+            tagText = " — 历史版本";
           }
-          const datePart = r.published_at ? ` [${r.published_at}]` : "";
+          const datePart = r.published_at ? ` / ${r.published_at}` : "";
           return `<option value="${escapeHtml(v)}">v${escapeHtml(v)}${escapeHtml(tagText)}${escapeHtml(datePart)}</option>`;
         })
         .join("");
@@ -1717,18 +1747,26 @@
       behindTag.className = "tag hidden";
     }
 
-    //状态摘要副文案
+    //状态摘要副文案与上次检查时间芯片
     const subEl = $("upd-summary-sub");
+    const checkedChip = $("upd-checked-chip");
+    if (checkedChip) {
+      if (!checkingBusy && u.last_checked_at) {
+        checkedChip.textContent = `上次检查 ${u.last_checked_at}`;
+        checkedChip.classList.remove("hidden");
+      } else {
+        checkedChip.classList.add("hidden");
+      }
+    }
     if (checkingBusy) {
       subEl.className = "field-feedback";
       subEl.textContent = u.message || "正在连接GitHub检查正式版发布记录...";
     } else if (u.has_update && u.latest_version) {
-      const checkStamp = u.last_checked_at ? ` (检查于${u.last_checked_at})` : "";
       subEl.className = "field-feedback is-ok";
-      subEl.textContent = `发现新版本v${normalizeVer(u.latest_version)}${checkStamp}`;
+      subEl.textContent = `发现新版本v${normalizeVer(u.latest_version)}`;
     } else if (u.last_checked_at && !u.error) {
       subEl.className = "field-feedback";
-      subEl.textContent = `当前已是最新正式版 (上次检查 ${u.last_checked_at})`;
+      subEl.textContent = "当前已是最新正式版";
     } else if (u.error) {
       subEl.className = "field-feedback is-err";
       subEl.textContent = "检查或更新遇到问题，请查看下方提示";
@@ -1743,18 +1781,25 @@
 
     //下载校验安装单调进度卡
     const progBox = $("upd-progress-box");
+    const progBytes = $("upd-progress-bytes");
     if (pipelineBusy || u.phase === "done") {
       progBox.classList.remove("hidden");
       const pct = Math.max(3, Math.min(100, Number(u.progress_pct || 0)));
-      let detailMsg = u.message || "正在执行自动更新...";
-      if (u.phase === "downloading" && u.total_bytes > 0) {
-        detailMsg = `${detailMsg} (${formatBytes(u.downloaded_bytes)} / ${formatBytes(u.total_bytes)})`;
+      const detailMsg = u.message || "正在执行自动更新...";
+      if (progBytes) {
+        if (u.phase === "downloading" && u.total_bytes > 0) {
+          progBytes.textContent = `${formatBytes(u.downloaded_bytes)} / ${formatBytes(u.total_bytes)}`;
+          progBytes.classList.remove("hidden");
+        } else {
+          progBytes.classList.add("hidden");
+        }
       }
       $("upd-progress-msg").textContent = detailMsg;
       $("upd-progress-pct").textContent = `${pct}%`;
       $("upd-progress-fill").style.width = `${pct}%`;
     } else {
       progBox.classList.add("hidden");
+      if (progBytes) progBytes.classList.add("hidden");
     }
 
     //错误卡片
@@ -1826,7 +1871,7 @@
 
     $("btn-clear-upd-token").classList.toggle("hidden", !u.has_custom_token);
     if (u.has_custom_token && !$("input-upd-gh-token").value) {
-      $("input-upd-gh-token").placeholder = "已保存访问令牌(输入新值可覆盖)";
+      $("input-upd-gh-token").placeholder = "已保存访问令牌，输入新值可覆盖";
     } else if (!u.has_custom_token) {
       $("input-upd-gh-token").placeholder = "ghp_... 或 github_pat_...";
     }
@@ -1834,12 +1879,19 @@
     //多版本累计增量Release Notes
     const notesWrap = $("upd-notes-section");
     const notesList = $("upd-notes-list");
+    const assetSizeEl = $("upd-asset-size");
     if (selectedEntry) {
       notesWrap.classList.remove("hidden");
       const sizeStr = formatBytes(selectedEntry.asset_size);
-      $("upd-asset-label").textContent = selectedEntry.asset_name
-        ? `${selectedEntry.asset_name}${sizeStr ? ` (${sizeStr})` : ""}`
-        : "";
+      $("upd-asset-label").textContent = selectedEntry.asset_name || "";
+      if (assetSizeEl) {
+        if (selectedEntry.asset_name && sizeStr) {
+          assetSizeEl.textContent = sizeStr;
+          assetSizeEl.classList.remove("hidden");
+        } else {
+          assetSizeEl.classList.add("hidden");
+        }
+      }
 
       const selSem = parseSemver(selectedEntry.version);
       let blocks = [selectedEntry];
@@ -2027,7 +2079,7 @@
       const peer = $("select-map-peer").value || "对端";
       if (appState.mappingDirection === "forward") {
         hint.className = "field-feedback is-ok mapping-preview-flow";
-        hint.innerHTML = `<span>校验通过: 本地 ${escapeHtml(parsed.listen_addr)} (${escapeHtml(parsed.proto.toUpperCase())})</span>${iconSvg("arrow-right", "xs")}<span>[${escapeHtml(peer)}] ${escapeHtml(parsed.target_host)}:${escapeHtml(String(parsed.target_port))}</span>`;
+        hint.innerHTML = `<span>校验通过: 本地 ${escapeHtml(parsed.listen_addr)}</span><code class="mini-chip mono-chip">${escapeHtml(parsed.proto.toUpperCase())}</code>${iconSvg("arrow-right", "xs")}<span>[${escapeHtml(peer)}] ${escapeHtml(parsed.target_host)}:${escapeHtml(String(parsed.target_port))}</span>`;
       } else {
         hint.className = "field-feedback is-ok mapping-preview-flow";
         hint.innerHTML = `<span>校验通过: 远端 [${escapeHtml(peer)}] ${escapeHtml(parsed.listen_addr)}</span>${iconSvg("arrow-right", "xs")}<span>本地 ${escapeHtml(parsed.target_host)}:${escapeHtml(String(parsed.target_port))}</span>`;
@@ -2081,7 +2133,10 @@
           <div class="check-row">
             <div class="check-row-head">
               <span class="check-title">节点探测 [${escapeHtml(p.alias)}]</span>
-              <span class="tag tag-ok">已连通 (${escapeHtml(p.path_kind)})</span>
+              <div class="seg-badges">
+                <code class="mini-chip mono-chip">${escapeHtml(p.path_kind)}</code>
+                <span class="tag tag-ok">已连通</span>
+              </div>
             </div>
             <div class="check-detail">对端地址 ${escapeHtml(p.selected_addr || "-")}，应用层往返延迟 ${(p.rtt_ms ?? 0).toFixed(2)} ms，数据报MTU ${p.datagram_mtu ?? "-"} B</div>
           </div>
@@ -2091,7 +2146,10 @@
         <div class="check-row">
           <div class="check-row-head">
             <span class="check-title">节点探测 [${escapeHtml(p.alias)}]</span>
-            <span class="tag tag-err">未连通 (${escapeHtml(p.path_kind)})</span>
+            <div class="seg-badges">
+              <code class="mini-chip mono-chip">${escapeHtml(p.path_kind)}</code>
+              <span class="tag tag-err">未连通</span>
+            </div>
           </div>
           <div class="check-detail">${escapeHtml(p.error || "连接失败")}</div>
         </div>
@@ -2138,7 +2196,7 @@
       <div class="kpi-tile"><span class="kpi-name">BBRv3可靠流吞吐</span><span class="kpi-val">${rep.stream_throughput_mbps.toFixed(1)} Mbps</span></div>
       <div class="kpi-tile"><span class="kpi-name">1316B实时UDP吞吐</span><span class="kpi-val">${rep.udp_achieved_mbps.toFixed(1)} Mbps</span></div>
       <div class="kpi-tile"><span class="kpi-name">UDP丢包率</span><span class="kpi-val">${rep.udp_loss_percent.toFixed(2)}%</span></div>
-      <div class="kpi-tile"><span class="kpi-name">UDP抖动(Jitter) / RTT</span><span class="kpi-val">${rep.udp_jitter_ms.toFixed(3)} / ${rep.rtt_ms.toFixed(1)} ms</span></div>
+      <div class="kpi-tile"><span class="kpi-name">UDP抖动 / RTT</span><span class="kpi-val">${rep.udp_jitter_ms.toFixed(3)} / ${rep.rtt_ms.toFixed(1)} ms</span></div>
     `;
   }
 
@@ -2539,7 +2597,7 @@
     $("input-net-id").addEventListener("input", () => {
       const slug = normalizeNetworkId($("input-net-id").value);
       const zone = slug === "default" ? "*.xlink" : `*.${slug}.xlink`;
-      $("hint-net-dns-preview").textContent = `组专属DNS域: ${zone} (组内节点同时兼容 <别名>.xlink)`;
+      $("hint-net-dns-preview").textContent = `组专属DNS域: ${zone}，组内节点同时兼容 <别名>.xlink`;
     });
 
     $("btn-gen-net-ula").addEventListener("click", async () => {
@@ -2631,8 +2689,8 @@
       }
       try {
         const prev = await invokeCmd("gui_inspect_network_invite", { invite: raw });
-        hint.className = "field-feedback is-ok";
-        hint.textContent = `已解析网络组 [${prev.network_name}] (${prev.network_id})，引导节点 ${prev.bootstrap_alias} (${prev.bootstrap_short_id})${prev.has_token ? "，包含PSK密钥" : ""}`;
+        hint.className = "field-feedback is-ok mapping-preview-flow";
+        hint.innerHTML = `<span>已解析网络组</span><strong>${escapeHtml(prev.network_name)}</strong><code class="mini-chip mono-chip">${escapeHtml(prev.network_id)}</code><span>引导节点</span><code>${escapeHtml(prev.bootstrap_alias)}</code><code class="mini-chip mono-chip">${escapeHtml(prev.bootstrap_short_id)}</code>${prev.has_token ? `<span class="mini-chip">含PSK密钥</span>` : ""}`;
       } catch (err) {
         hint.className = "field-feedback is-err";
         hint.textContent = String(err);
@@ -2699,7 +2757,7 @@
         hint.className = "field-feedback is-ok";
         hint.textContent = res.is_ticket
           ? `有效xlk1凭证: 公钥短码 ${res.short_id}，含${res.direct_addrs.length}个Underlay端点`
-          : `有效Ed25519公钥 (短码 ${res.short_id})，将通过DHT与Pkarr寻址`;
+          : `有效Ed25519公钥，短码 ${res.short_id}，将通过DHT与Pkarr寻址`;
       } catch (err) {
         hint.className = "field-feedback is-err";
         hint.textContent = String(err);
@@ -2785,7 +2843,7 @@
         if (res.is_ticket) {
           hint.textContent = `已解析xlk1凭证: 公钥短码 ${res.short_id}，包含${res.direct_addrs.length}个直连地址${res.relay_url ? "与备选中继" : ""}`;
         } else {
-          hint.textContent = `已识别有效Ed25519节点公钥(短码 ${res.short_id})，将通过DHT与Pkarr寻址`;
+          hint.textContent = `已识别有效Ed25519节点公钥，短码 ${res.short_id}，将通过DHT与Pkarr寻址`;
         }
       } catch (err) {
         hint.className = "field-feedback is-err";

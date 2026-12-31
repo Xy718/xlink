@@ -33,7 +33,7 @@ jobs:
         with:
           node-version: 22
 
-      - name: Run 3-in-1 UI Lint (SVG icons, custom tooltips, continuous corners & copy invariants)
+      - name: Run 4-in-1 UI Lint (SVG icons, custom tooltips, no-paren-data, continuous corners & copy invariants)
         run: |
           node scripts/lint-ui.mjs
           node --test scripts/lint-ui.test.mjs

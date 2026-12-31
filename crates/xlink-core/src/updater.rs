@@ -677,11 +677,11 @@ impl XlinkUpdater {
                 let code = anon_fail_status.unwrap_or(500);
                 let err_msg = match code {
                     404 => format!(
-                        "仓库 {repo} 为私有仓库或不存在 (HTTP 404)，请在下方登录 GitHub 或填入访问令牌"
+                        "仓库 {repo} 为私有仓库或不存在，HTTP 404，请在下方登录GitHub或填入访问令牌"
                     ),
-                    403 | 429 => "GitHub 匿名接口触发访问限流，请稍后重试或配置访问令牌提升配额".to_string(),
-                    401 => "仓库需要访问凭证 (HTTP 401)，请登录 GitHub CLI 或填入访问令牌".to_string(),
-                    c => format!("获取 GitHub Release 列表失败 (HTTP {c})"),
+                    403 | 429 => "GitHub匿名接口触发访问限流，请稍后重试或配置访问令牌提升配额".to_string(),
+                    401 => "仓库需要访问凭证，HTTP 401，请登录GitHub CLI或填入访问令牌".to_string(),
+                    c => format!("获取GitHub Release列表失败，HTTP {c}"),
                 };
                 self.finish_check_with_error(&auth_src, &err_msg);
                 return Ok(self.snapshot().await);
@@ -712,12 +712,12 @@ impl XlinkUpdater {
                     self.invalidate_gh_cache();
                 }
                 let err_msg = match status_code.as_u16() {
-                    401 => "GitHub 访问凭证已失效 (HTTP 401)，请重新登录 GitHub CLI 或更新访问令牌".to_string(),
+                    401 => "GitHub访问凭证已失效，HTTP 401，请重新登录GitHub CLI或更新访问令牌".to_string(),
                     404 => format!(
-                        "无法访问私有仓库 {repo} (HTTP 404)，请确认令牌具备该仓库 Contents 只读权限"
+                        "无法访问私有仓库 {repo}，HTTP 404，请确认令牌具备该仓库Contents只读权限"
                     ),
-                    403 | 429 => "GitHub 接口触发访问限流或令牌权限不足，请检查令牌是否包含仓库只读权限".to_string(),
-                    code => format!("获取 GitHub Release 列表失败 (HTTP {code})"),
+                    403 | 429 => "GitHub接口触发访问限流或令牌权限不足，请检查令牌是否包含仓库只读权限".to_string(),
+                    code => format!("获取GitHub Release列表失败，HTTP {code}"),
                 };
                 self.finish_check_with_error(&auth_src, &err_msg);
                 return Ok(self.snapshot().await);
@@ -1111,11 +1111,7 @@ impl XlinkUpdater {
                 g.status.downloaded_bytes = g.status.downloaded_bytes.max(downloaded);
                 g.status.total_bytes = total_size;
                 g.status.progress_pct = g.status.progress_pct.max(pct);
-                g.status.message = format!(
-                    "正在下载v{target_ver_str}安装包({} / {})...",
-                    format_byte_size(g.status.downloaded_bytes),
-                    format_byte_size(total_size)
-                );
+                g.status.message = format!("正在下载v{target_ver_str}安装包...");
                 bump_seq(&mut g);
             }
 
@@ -1152,7 +1148,7 @@ impl XlinkUpdater {
 
         if !actual_sha.eq_ignore_ascii_case(&expected_sha) {
             return Err(self.set_pipeline_error(anyhow!(
-                "安装包 SHA256 校验不一致（期望 {}...，实际 {}...），已安全中止",
+                "安装包SHA256校验不一致，期望 {}...，实际 {}...，已安全中止",
                 &expected_sha[..12],
                 &actual_sha[..12]
             )));
@@ -1231,7 +1227,7 @@ impl XlinkUpdater {
             if !ditto_out.status.success() {
                 let _ = fs::remove_dir_all(&stage_app);
                 bail!(
-                    "写入目标目录失败（权限不足）: {}",
+                    "写入目标目录失败，权限不足: {}",
                     String::from_utf8_lossy(&ditto_out.stderr).trim()
                 );
             }
@@ -1381,7 +1377,7 @@ impl XlinkUpdater {
     /// Starts non-interactive `gh auth login --web` device flow and streams the `XXXX-XXXX` code to GUI/CLI.
     pub async fn start_gh_login(&self) -> Result<UpdateStatus> {
         let Some(gh_bin) = self.resolve_gh_binary(true) else {
-            bail!("未在本机检测到 GitHub CLI (gh)，请直接在下方填入 GitHub 访问令牌");
+            bail!("未在本机检测到GitHub CLI gh，请直接在下方填入GitHub访问令牌");
         };
 
         let (seq, mut cancel_rx) = {
@@ -1527,7 +1523,7 @@ impl XlinkUpdater {
                                 g.gh_login_cancel = None;
                                 g.status.gh_login_phase = "error".to_string();
                                 g.status.gh_user_code.clear();
-                                g.status.gh_login_error = format!("GitHub CLI 登录未完成 (退出码 {:?})", exit.code());
+                                g.status.gh_login_error = format!("GitHub CLI登录未完成，退出码 {:?}", exit.code());
                                 bump_seq(&mut g);
                             }
                         }

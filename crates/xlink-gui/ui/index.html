@@ -15,6 +15,7 @@
         <span class="brand-title">Xlink</span>
         <button type="button" id="btn-open-update" class="version-badge" data-tooltip="查看版本与检查更新" data-tooltip-pos="bottom"><span>v0.1.10</span></button>
         <span id="mode-badge" class="status-pill pill-neutral">初始化中</span>
+        <code id="daemon-pid-badge" class="mini-chip mono-chip hidden"></code>
       </div>
 
       <nav class="nav-segmented" role="tablist" aria-label="主视图切换">
@@ -87,7 +88,10 @@
           <div class="underlay-seg">
             <div class="underlay-seg-top">
               <span class="card-label">本地接入网关</span>
-              <span id="ov-vdns-badge" class="tag">*.xlink 网关</span>
+              <div class="seg-badges">
+                <span id="ov-vdns-badge" class="tag">*.xlink 网关</span>
+                <code id="ov-vdns-iface" class="mini-chip mono-chip hidden"></code>
+              </div>
             </div>
             <div class="underlay-seg-main">
               <code id="ov-socks5-addr" class="addr-code">-</code>
@@ -120,6 +124,7 @@
             <div class="topo-stage-bar">
               <div class="topo-scope-meta">
                 <h2 id="topo-scope-title" class="section-title">全部Overlay网络拓扑</h2>
+                <span id="topo-scope-count" class="count-pill">1</span>
                 <code id="topo-scope-subnet" class="mini-chip mono-chip">fd00::/48</code>
                 <code id="topo-scope-dns" class="mini-chip mono-chip">*.xlink</code>
               </div>
@@ -134,9 +139,9 @@
             <!--拓扑图例与交互画布-->
             <div id="topo-canvas-scroll" class="topo-canvas-scroll">
               <div class="topo-legend-bar">
-                <span class="legend-item"><i class="legend-line is-direct"></i>QUIC P2P直连 (DIRECT)</span>
-                <span class="legend-item"><i class="legend-line is-relay"></i>中继转发隧道 (RELAY)</span>
-                <span class="legend-item"><i class="legend-line is-idle"></i>待握手 / 同组发现 (IDLE / DISCOVERED)</span>
+                <span class="legend-item"><i class="legend-line is-direct"></i><span>QUIC P2P直连</span><code class="mini-chip mono-chip">DIRECT</code></span>
+                <span class="legend-item"><i class="legend-line is-relay"></i><span>中继转发隧道</span><code class="mini-chip mono-chip">RELAY</code></span>
+                <span class="legend-item"><i class="legend-line is-idle"></i><span>待握手或同组发现</span><code class="mini-chip mono-chip">IDLE</code></span>
               </div>
 
               <div id="topo-stage-inner" class="topo-stage-inner">
@@ -178,7 +183,7 @@
               <form id="form-peer" class="clean-form" autocomplete="off">
                 <div class="field-row">
                   <div class="field">
-                    <label for="input-peer-alias">对等节点别名 (Peer Alias)</label>
+                    <label for="input-peer-alias"><span>对等节点别名</span><code class="label-code">Peer Alias</code></label>
                     <input id="input-peer-alias" type="text" placeholder="office-mac" required />
                   </div>
                   <div class="field">
@@ -189,13 +194,13 @@
                 <div id="hint-peer-domain" class="field-feedback">保存后可直接通过对应的.xlink虚拟域名访问</div>
 
                 <div class="field">
-                  <label for="input-peer-id">节点公钥(NodeId)或连接凭证(Ticket)</label>
+                  <label for="input-peer-id"><span>节点公钥或连接凭证</span><code class="label-code">NodeId / Ticket</code></label>
                   <textarea id="input-peer-id" rows="3" placeholder="粘贴52位公钥或xlk1:开头的连接凭证" required></textarea>
                   <div id="hint-peer-ticket" class="field-feedback">支持离线签名凭证或固定Ed25519公钥</div>
                 </div>
 
                 <details class="fold-panel">
-                  <summary>子网路由与固定直连地址(按需展开)</summary>
+                  <summary>子网路由与固定直连地址<span class="mini-chip">可选</span></summary>
                   <div class="fold-body">
                     <div class="field">
                       <label for="input-peer-routes">经由该节点路由的内网网段或域名后缀</label>
@@ -208,7 +213,7 @@
                       </div>
                     </div>
                     <div class="field">
-                      <label for="input-peer-addrs">附加已知直连地址(多个用逗号分隔)</label>
+                      <label for="input-peer-addrs"><span>附加已知直连地址</span><span class="label-hint">多个用逗号分隔</span></label>
                       <input id="input-peer-addrs" type="text" placeholder="192.168.1.20:19820" />
                     </div>
                   </div>
@@ -240,8 +245,8 @@
                 <div class="field">
                   <label>映射方向</label>
                   <div class="sub-segmented full-width">
-                    <button type="button" class="sub-tab is-active" data-map-dir="forward">正向映射(-L 本地访问远端)</button>
-                    <button type="button" class="sub-tab" data-map-dir="reverse">反向映射(-R 远端暴露本地)</button>
+                    <button type="button" class="sub-tab is-active" data-map-dir="forward">正向映射 -L 本地访问远端</button>
+                    <button type="button" class="sub-tab" data-map-dir="reverse">反向映射 -R 远端暴露本地</button>
                   </div>
                 </div>
 
@@ -373,7 +378,7 @@
                     <input id="set-node-name" type="text" placeholder="my-workstation" />
                   </div>
                   <div class="field">
-                    <label for="set-bind-port">UDP监听端口(0为随机)</label>
+                    <label for="set-bind-port"><span>UDP监听端口</span><span class="label-hint">填0自动随机</span></label>
                     <input id="set-bind-port" type="number" min="0" max="65535" value="19820" />
                   </div>
                 </div>
@@ -386,7 +391,7 @@
                     </select>
                   </div>
                   <div class="field">
-                    <label for="set-socks5-listen">透明网关监听地址(留空则关闭)</label>
+                    <label for="set-socks5-listen"><span>透明网关监听地址</span><span class="label-hint">留空关闭</span></label>
                     <input id="set-socks5-listen" type="text" placeholder="127.0.0.1:1080" />
                   </div>
                 </div>
@@ -394,7 +399,8 @@
                 <div class="toggle-list">
                   <label class="toggle-row">
                     <input id="set-bypass-vpn" type="checkbox" checked />
-                    <span>自动绕过本机VPN与代理虚拟网卡(utun/wintun/Fake-IP)</span>
+                    <span>自动绕过本机VPN与代理虚拟网卡</span>
+                    <code class="mini-chip mono-chip">utun / wintun / Fake-IP</code>
                   </label>
                   <label class="toggle-row">
                     <input id="set-auto-connect" type="checkbox" checked />
@@ -402,7 +408,8 @@
                   </label>
                   <label class="toggle-row">
                     <input id="set-virtual-dns" type="checkbox" />
-                    <span>启用*.xlink系统原生域名直通(纯IPv6 ULA虚拟网卡，零IPv4路由占用)</span>
+                    <span>启用*.xlink系统原生域名直通</span>
+                    <span class="mini-chip">纯IPv6 ULA零IPv4占用</span>
                   </label>
                   <label class="toggle-row">
                     <input id="set-auto-update" type="checkbox" checked />
@@ -443,14 +450,15 @@
                   </label>
                   <label class="toggle-row">
                     <input id="set-enable-pkarr" type="checkbox" checked />
-                    <span>启用Pkarr HTTPS 443离线签名解析(防企业网封禁BT端口)</span>
+                    <span>启用Pkarr HTTPS 443离线签名解析</span>
+                    <span class="mini-chip">防企业网封禁BT端口</span>
                   </label>
                 </div>
 
                 <div class="field">
                   <label>中继策略</label>
                   <div class="sub-segmented full-width" id="relay-mode-group">
-                    <button type="button" class="sub-tab is-active" data-relay-val="disabled">仅直连(零中继)</button>
+                    <button type="button" class="sub-tab is-active" data-relay-val="disabled">仅直连零中继</button>
                     <button type="button" class="sub-tab" data-relay-val="public">公共中继辅助</button>
                     <button type="button" class="sub-tab" data-relay-val="custom">自定义中继</button>
                   </div>
@@ -462,7 +470,7 @@
                 </div>
 
                 <div class="field">
-                  <label for="set-auth-token">共享鉴权密钥(Token)</label>
+                  <label for="set-auth-token"><span>共享鉴权密钥</span><code class="label-code">PSK Token</code></label>
                   <div class="input-action-row">
                     <input id="set-auth-token" type="password" placeholder="两端填写相同密钥完成BLAKE3双向校验" />
                     <button type="button" id="btn-toggle-token-vis" class="btn btn-secondary btn-sm">显示</button>
@@ -471,15 +479,15 @@
                 </div>
 
                 <details class="fold-panel">
-                  <summary>入站公钥白名单与本机局域网网段授权(按需展开)</summary>
+                  <summary>入站公钥白名单与本机局域网网段授权<span class="mini-chip">可选</span></summary>
                   <div class="fold-body">
                     <div class="field">
-                      <label for="set-allow-subnets">允许对端跳板访问的本机局域网CIDR(多个用逗号分隔)</label>
+                      <label for="set-allow-subnets"><span>允许对端跳板访问的本机局域网CIDR</span><span class="label-hint">多个用逗号分隔</span></label>
                       <input id="set-allow-subnets" type="text" placeholder="默认仅允许访问本机127.0.0.1" />
                       <div id="detected-subnet-chips" class="preset-row"></div>
                     </div>
                     <div class="field">
-                      <label for="set-allow-peers">限制允许入站的对端公钥列表(留空则凭Token放行)</label>
+                      <label for="set-allow-peers"><span>限制允许入站的对端公钥列表</span><span class="label-hint">留空凭密钥放行</span></label>
                       <textarea id="set-allow-peers" rows="2" placeholder="每行或逗号分隔一个52位NodeId"></textarea>
                     </div>
                   </div>
@@ -556,6 +564,7 @@
               <span id="upd-arrow" class="ver-arrow hidden" data-icon="arrow-right" data-icon-size="xs"></span>
               <code id="upd-target-ver" class="ver-pill ver-pill-new hidden">v0.1.10</code>
               <span id="upd-behind-tag" class="tag tag-ok hidden"></span>
+              <span id="upd-checked-chip" class="mini-chip hidden"></span>
             </div>
             <div id="upd-summary-sub" class="field-feedback">正在读取版本信息...</div>
           </div>
@@ -572,7 +581,10 @@
         <div id="upd-progress-box" class="update-progress-card hidden">
           <div class="update-progress-head">
             <span id="upd-progress-msg">正在准备自动更新...</span>
-            <code id="upd-progress-pct">0%</code>
+            <div class="seg-badges">
+              <code id="upd-progress-bytes" class="mini-chip mono-chip hidden"></code>
+              <code id="upd-progress-pct">0%</code>
+            </div>
           </div>
           <div class="progress-track">
             <div id="upd-progress-fill" class="progress-fill" style="width: 4%"></div>
@@ -606,7 +618,7 @@
             </div>
 
             <div class="field">
-              <label for="input-upd-gh-token">只读访问令牌 (Personal Access Token，私有仓库或API限流时填写)</label>
+              <label for="input-upd-gh-token"><span>只读访问令牌</span><span class="label-hint">私有仓库或API限流时填写</span></label>
               <div class="input-action-row">
                 <input id="input-upd-gh-token" type="password" placeholder="ghp_... 或 github_pat_..." />
                 <button type="button" id="btn-save-upd-token" class="btn btn-secondary btn-sm">保存并检查</button>
@@ -620,7 +632,10 @@
         <div id="upd-notes-section" class="update-notes-wrap hidden">
           <div class="update-notes-head">
             <span id="upd-notes-title" class="card-label">版本更新说明</span>
-            <code id="upd-asset-label" class="field-feedback"></code>
+            <div class="seg-badges">
+              <code id="upd-asset-label" class="field-feedback"></code>
+              <code id="upd-asset-size" class="mini-chip mono-chip hidden"></code>
+            </div>
           </div>
           <div id="upd-notes-list" class="update-notes-scroll"></div>
         </div>
@@ -651,7 +666,7 @@
         <form id="form-network-group" class="clean-form" autocomplete="off">
           <div class="field-row">
             <div class="field">
-              <label for="input-net-id">网络组标识 (Network ID)</label>
+              <label for="input-net-id"><span>网络组标识</span><code class="label-code">Network ID</code></label>
               <input id="input-net-id" type="text" placeholder="office-mesh" required />
             </div>
             <div class="field">
@@ -662,7 +677,7 @@
           <div id="hint-net-dns-preview" class="field-feedback">组专属DNS域: *.office-mesh.xlink</div>
 
           <div class="field">
-            <label for="input-net-ula">RFC 4193 IPv6 ULA虚拟子网 (/64，留空自动派生隔离前缀)</label>
+            <label for="input-net-ula"><span>RFC 4193 IPv6 ULA虚拟子网</span><span class="label-hint">/64，留空自动派生</span></label>
             <div class="input-action-row">
               <input id="input-net-ula" type="text" placeholder="留空自动在节点/48前缀下分配独立/64子网" />
               <button type="button" id="btn-gen-net-ula" class="btn btn-secondary btn-sm">随机生成/64</button>
@@ -670,7 +685,7 @@
           </div>
 
           <div class="field">
-            <label for="input-net-token">网络组独立预共享密钥 (Group PSK，留空则继承全局PSK)</label>
+            <label for="input-net-token"><span>网络组独立预共享密钥</span><span class="label-hint">留空继承全局PSK</span></label>
             <div class="input-action-row">
               <input id="input-net-token" type="password" placeholder="留空继承全局鉴权密钥；填写则实现跨组鉴权隔离" />
               <button type="button" id="btn-toggle-net-tok-vis" class="btn btn-secondary btn-sm">显示</button>
@@ -695,7 +710,7 @@
         <!--子面板B:粘贴xlknet1邀请码一键加入网络组-->
         <form id="form-join-network" class="clean-form hidden" autocomplete="off">
           <div class="field">
-            <label for="input-net-invite">Overlay网络组入组邀请凭证 (xlknet1:...)</label>
+            <label for="input-net-invite"><span>Overlay网络组入组邀请凭证</span><code class="label-code">xlknet1:...</code></label>
             <textarea id="input-net-invite" rows="4" placeholder="粘贴由其他节点生成的 xlknet1:... 入组邀请码" required></textarea>
             <div id="hint-net-invite-preview" class="field-feedback">自动导入网络组名称、PSK鉴权密钥与引导对等节点</div>
           </div>
@@ -723,7 +738,7 @@
         <form id="form-quick-peer" class="clean-form" autocomplete="off">
           <div class="field-row">
             <div class="field">
-              <label for="qp-alias">对等节点别名 (Peer Alias)</label>
+              <label for="qp-alias"><span>对等节点别名</span><code class="label-code">Peer Alias</code></label>
               <input id="qp-alias" type="text" placeholder="home-win" required />
             </div>
             <div class="field">
@@ -734,20 +749,20 @@
           <div id="qp-domain-hint" class="field-feedback">保存后可通过 &lt;别名&gt;.xlink 直接访问该节点</div>
 
           <div class="field">
-            <label for="qp-id">节点Ed25519公钥 (EndpointId) 或连接凭证 (xlk1 Ticket)</label>
+            <label for="qp-id"><span>节点Ed25519公钥或连接凭证</span><code class="label-code">EndpointId / xlk1</code></label>
             <textarea id="qp-id" rows="3" placeholder="粘贴52位公钥或 xlk1: 开头的连接凭证" required></textarea>
             <div id="qp-ticket-hint" class="field-feedback">支持纯公钥无中心DHT/Pkarr寻址或带Underlay坐标的离线凭证</div>
           </div>
 
           <details class="fold-panel">
-            <summary>子网路由通告与静态Underlay直连端点 (可选)</summary>
+            <summary>子网路由通告与静态Underlay直连端点<span class="mini-chip">可选</span></summary>
             <div class="fold-body">
               <div class="field">
-                <label for="qp-routes">子网路由通告 (Subnet Routes CIDR / 内部域名后缀)</label>
+                <label for="qp-routes"><span>子网路由通告</span><span class="label-hint">CIDR或内部域名后缀</span></label>
                 <input id="qp-routes" type="text" placeholder="192.168.1.0/24, *.lan.internal" />
               </div>
               <div class="field">
-                <label for="qp-addrs">静态Underlay直连端点 (IP:Port，逗号分隔)</label>
+                <label for="qp-addrs"><span>静态Underlay直连端点</span><span class="label-hint">IP:Port，逗号分隔</span></label>
                 <input id="qp-addrs" type="text" placeholder="192.168.1.20:19820" />
               </div>
             </div>

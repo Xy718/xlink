@@ -23,7 +23,7 @@ function withTempUiFixture(files, fn) {
   }
 }
 
-test("真实crates/xlink-gui/ui目录必须100%通过三合一UI Lint(图标/自定义Tooltip/连续曲率圆角)", () => {
+test("真实crates/xlink-gui/ui目录必须100%通过四合一UI Lint(图标/自定义Tooltip/禁止括号承载数据/连续曲率圆角)", () => {
   const res = lintUiDirectory(realUiDir);
   assert.ok(res.filesChecked >= 5, "应扫描HTML/CSS/JS与icons/tooltip组件文件");
   assert.deepEqual(res.violations, []);
@@ -214,6 +214,91 @@ test("删除真实styles.css中任一核心圆角组件的默认border-radius必
       assert.ok(
         missingUiTooltip,
         `删除.ui-tooltip默认圆角后必须精确报出.ui-tooltip缺失，实际: ${JSON.stringify(res.violations)}`
+      );
+    }
+  );
+});
+
+test("HTML可见文本、表单label、按钮与placeholder中的半角()及全角（）承载数据必须触发no-paren-data失败，pre代码块与CSS var()放行", () => {
+  withTempUiFixture(
+    {
+      "index.html": `<!doctype html>
+<html>
+<head><title>Xlink</title></head>
+<body>
+  <button type="button" style="color: var(--text-main)">连接 (51)</button>
+  <span class="status-pill">已接管后台服务（PID 14819）</span>
+  <label for="p">UDP监听端口(0为随机)</label>
+  <input id="p" placeholder="默认19820(留空随机)" />
+  <pre id="svc-output-code">ExecStart=/usr/bin/xlink (systemd raw preview)</pre>
+</body>
+</html>`,
+    },
+    (dir) => {
+      const res = lintUiDirectory(dir, { checkSyntax: false });
+      const parenIssues = res.violations.filter((v) => v.rule === "no-paren-data");
+      assert.equal(
+        parenIssues.length,
+        4,
+        `期望检出4处HTML括号承载数据违规，实际: ${JSON.stringify(parenIssues)}`
+      );
+      assert.deepEqual(
+        parenIssues.map((v) => v.line),
+        [5, 6, 7, 8]
+      );
+    }
+  );
+});
+
+test("JS跨${}插值模板字符串、option括号副标与DOM文本写入必须触发no-paren-data失败，SVG translate与CSS选择器放行", () => {
+  withTempUiFixture(
+    {
+      "app.js": `
+const el = document.querySelector(":not(.hidden)");
+const mq = window.matchMedia("(prefers-color-scheme: dark)");
+el.style.transform = "translate(12px, 24px)";
+const svg = \`<g transform="translate(\${mx}, \${my})"><text style="fill:var(--ok-text)">QUIC v4</text></g>\`;
+
+badge.textContent = \`已接管后台服务(PID \${daemonPid})\`;
+const opt = \`<option value="\${id}">\${name} (\${id})</option>\`;
+const countText = \`已选节点（\${selected.length}）\`;
+const natMap = { cone: "锥型NAT(易直连)" };
+`,
+    },
+    (dir) => {
+      const res = lintUiDirectory(dir, { checkSyntax: false });
+      const parenIssues = res.violations.filter((v) => v.rule === "no-paren-data");
+      assert.equal(
+        parenIssues.length,
+        4,
+        `期望检出4处JS括号承载数据违规，实际: ${JSON.stringify(parenIssues)}`
+      );
+      assert.deepEqual(
+        parenIssues.map((v) => v.line),
+        [7, 8, 9, 10]
+      );
+    }
+  );
+});
+
+test("向真实app.js回退注入括号承载数据必须触发no-paren-data失败(红绿破坏性校验)", () => {
+  const realJs = fs.readFileSync(path.join(realUiDir, "app.js"), "utf8");
+  const brokenJs = realJs.replace(
+    'badge.textContent = "已接管后台服务";',
+    'badge.textContent = `已接管后台服务(PID ${appState.daemonPid})`;'
+  );
+  assert.notEqual(brokenJs, realJs, "应成功在副本中注入括号承载数据反例");
+
+  withTempUiFixture(
+    {
+      "app.js": brokenJs,
+    },
+    (dir) => {
+      const res = lintUiDirectory(dir, { checkSyntax: false, requireComponentInventory: false });
+      const hit = res.violations.find((v) => v.rule === "no-paren-data");
+      assert.ok(
+        hit,
+        `回退注入已接管后台服务(PID ...)后必须触发no-paren-data拦截，实际: ${JSON.stringify(res.violations)}`
       );
     }
   );

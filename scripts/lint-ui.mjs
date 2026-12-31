@@ -1,13 +1,15 @@
 #!/usr/bin/env node
-//前端UI三合一静态规范门禁：
+//前端UI四合一静态规范门禁：
 //1.custom-tooltips：全局禁止系统原生title/SVG<title>提示框(强制使用XlinkTooltip，仅豁免head<title>/iframe/document.title)
 //2.svg-icons：全局禁止Unicode符号/Emoji/按钮前缀"+"/"->"伪图标与散落手写<svg>(强制使用XlinkIcons统一16x16与1.5px恒定线宽组件)
-//3.continuous-corners：全局校验:root圆角令牌、*,::before,::after连续曲率圆角覆盖、真圆round例外与核心组件默认圆角完整性
+//3.no-paren-data：全局禁止UI组件使用半角()或全角（）圆括号承载计数、PID/ID、网卡、体积、时间戳或双语副标(强制使用结构化徽标与子组件)
+//4.continuous-corners：全局校验:root圆角令牌、*,::before,::after连续曲率圆角覆盖、真圆round例外与核心组件默认圆角完整性
 import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { checkCornerDeclaration, lintCornerStyles, parseCssLite } from "./corner-policy.mjs";
+import { lintHtmlParenData, lintScriptParenData } from "./paren-data-policy.mjs";
 
 //禁止用于充当UI图标的Unicode箭头、装饰符、几何图形、乘号叉与Emoji码位区间
 const TEXT_ICON_CHAR_RE =
@@ -45,6 +47,7 @@ export const XLINK_REQUIRED_ROUNDED_SELECTORS = [
   ".chip-btn",
   ".domain-chip",
   ".mini-chip",
+  ".label-code",
   ".version-badge",
   ".ver-pill",
   ".tag",
@@ -427,6 +430,19 @@ function lintHtmlFile(filePath, raw, violations, registeredIcons, cornerPolicy) 
       message: '禁止在界面文案中使用ASCII "->" / "<-" 伪箭头，请使用data-icon="arrow-right"矢量图标',
     });
   }
+
+  //4.禁止UI组件使用()或（）承载数据或副标(豁免#svc-output-code系统服务代码生成框)
+  const parenIssues = lintHtmlParenData(raw, filePath, {
+    exemptIds: new Set(["svc-output-code"]),
+  });
+  for (const issue of parenIssues) {
+    violations.push({
+      file: issue.file,
+      line: issue.line,
+      rule: issue.rule,
+      message: issue.message,
+    });
+  }
 }
 
 function lintJsFile(filePath, raw, violations, checkSyntax, registeredIcons, cornerPolicy) {
@@ -607,6 +623,17 @@ function lintJsFile(filePath, raw, violations, checkSyntax, registeredIcons, cor
       }
     }
   }
+
+  //5.禁止JS模板组件与UI文案使用()或（）承载数据或副标
+  const parenIssues = lintScriptParenData(raw, filePath);
+  for (const issue of parenIssues) {
+    violations.push({
+      file: issue.file,
+      line: issue.line,
+      rule: issue.rule,
+      message: issue.message,
+    });
+  }
 }
 
 export function lintUiDirectory(uiDir, opts = {}) {
@@ -699,6 +726,6 @@ if (isMain) {
     process.exit(1);
   }
   console.log(
-    `UI Lint通过：已扫描 ${filesChecked} 个前端文件，零原生tooltips，零文字伪图标，连续曲率圆角100%合规。`
+    `UI Lint通过：已扫描 ${filesChecked} 个前端文件，零原生tooltips，零文字伪图标，零圆括号承载数据，连续曲率圆角100%合规。`
   );
 }
