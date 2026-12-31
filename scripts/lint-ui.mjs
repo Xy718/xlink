@@ -33,6 +33,7 @@ export const XLINK_CIRCLE_SELECTORS = new Set([
   ".progress-fill",
   ".status-dot",
   ".topo-port-dot",
+  "::-webkit-scrollbar-thumb",
 ]);
 
 export const XLINK_REQUIRED_ROUNDED_SELECTORS = [

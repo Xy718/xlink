@@ -144,9 +144,10 @@ textarea {
   border-radius: var(--radius-mini);
 }
 
-/*例外:状态胶囊、计数徽标、进度条与圆形锚点采用标准真圆弧*/
+/*例外:状态胶囊、计数徽标、进度条、圆形锚点与细滚动条滑块采用标准真圆弧*/
 .status-pill,
-.count-pill {
+.count-pill,
+::-webkit-scrollbar-thumb {
   border-radius: var(--radius-pill);
 }
 
@@ -162,9 +163,27 @@ textarea {
   .progress-track,
   .progress-fill,
   .status-dot,
-  .topo-port-dot {
+  .topo-port-dot,
+  ::-webkit-scrollbar-thumb {
     corner-shape: round;
   }
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--text-muted);
 }
 
 .app-shell {
@@ -382,8 +401,16 @@ textarea {
 
 .main-stage {
   flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
   overflow-y: auto;
-  padding: 16px 18px 22px;
+  overflow-x: hidden;
+  padding: 14px 16px 16px;
+}
+
+.main-stage:has(#view-overview.is-active) {
+  overflow: hidden;
 }
 
 .view-panel,
@@ -395,7 +422,8 @@ textarea {
 .subview-panel.is-active {
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 12px;
+  flex-shrink: 0;
 }
 
 .subview-header {
@@ -560,6 +588,10 @@ textarea {
 
 .table-card {
   padding-bottom: 10px;
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 180px;
 }
 
 .table-scroll {
@@ -567,8 +599,47 @@ textarea {
 }
 
 .log-scroll {
-  max-height: 300px;
+  flex: 1;
+  min-height: 0;
   overflow-y: auto;
+}
+
+#view-diagnostics.is-active {
+  flex: 1 0 0;
+  min-height: 0;
+}
+
+#view-diagnostics.is-active:has(.diag-results-stack > :not(.hidden)) {
+  flex: 1 0 auto;
+}
+
+.diag-results-stack:not(:has(> :not(.hidden))) {
+  display: none;
+}
+
+#view-settings.is-active:has(#settings-system-service.is-active) {
+  flex: 1 0 0;
+  min-height: 0;
+}
+
+#settings-system-service.is-active {
+  flex: 1;
+  min-height: 0;
+}
+
+#settings-system-service.is-active > .card,
+#settings-system-service.is-active .clean-form,
+#settings-system-service.is-active .code-box-wrap {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+
+#settings-system-service.is-active .code-box {
+  flex: 1;
+  min-height: 160px;
+  max-height: none;
 }
 
 .data-table {
@@ -735,6 +806,8 @@ textarea {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  max-height: calc(100vh - 210px);
+  overflow-y: auto;
 }
 
 .list-row-card {
@@ -1454,7 +1527,7 @@ textarea:focus {
   gap: 3px;
 }
 
-@media (max-width: 960px) {
+@media (max-width: 860px) {
   .metrics-grid,
   .bench-kpis {
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1467,6 +1540,9 @@ textarea:focus {
   .underlay-strip {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
+  .main-stage:has(#view-overview.is-active) {
+    overflow-y: auto;
+  }
 }
 
 /* ==========================================================================
@@ -1475,8 +1551,10 @@ textarea:focus {
 #view-overview.is-active {
   display: flex;
   flex-direction: column;
+  flex: 1 1 0;
+  min-height: 0;
   gap: 12px;
-  min-height: calc(100vh - 84px);
+  overflow: hidden;
 }
 
 .underlay-strip {
@@ -1537,24 +1615,27 @@ textarea:focus {
 
 .topo-workspace {
   display: grid;
-  grid-template-columns: 274px minmax(0, 1fr);
+  grid-template-columns: clamp(232px, 23vw, 268px) minmax(0, 1fr);
   gap: 12px;
   flex: 1;
-  min-height: 500px;
+  min-height: 0;
+  overflow: hidden;
 }
 
 .topo-sidebar {
-  padding: 13px;
+  padding: 12px;
   display: flex;
   flex-direction: column;
-  gap: 11px;
+  gap: 10px;
+  min-height: 0;
   overflow: hidden;
 }
 
 .topo-sidebar-head {
   display: flex;
   flex-direction: column;
-  gap: 9px;
+  gap: 8px;
+  flex-shrink: 0;
 }
 
 .section-title-row {
@@ -1576,6 +1657,7 @@ textarea:focus {
   gap: 8px;
   overflow-y: auto;
   flex: 1;
+  min-height: 0;
   padding-right: 2px;
 }
 
@@ -1660,37 +1742,56 @@ textarea:focus {
   flex-direction: column;
   overflow: hidden;
   min-width: 0;
+  min-height: 0;
 }
 
 .topo-stage-bar {
-  padding: 11px 15px;
+  padding: 8px 13px;
   border-bottom: 1px solid var(--border);
   display: flex;
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
-  gap: 10px;
+  gap: 8px;
   background: var(--bg-surface);
+  flex-shrink: 0;
+}
+
+.topo-stage-bar .section-title {
+  font-size: 13.5px;
+  white-space: nowrap;
+}
+
+.topo-stage-bar .toolbar-group {
+  gap: 6px;
+}
+
+.topo-stage-bar .btn-sm {
+  height: 26px;
+  padding: 0 9px;
+  font-size: 12px;
 }
 
 .topo-scope-meta {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: 6px;
 }
 
 .topo-canvas-scroll {
   position: relative;
   flex: 1;
-  overflow: auto;
+  min-height: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
   background-color: var(--bg-subtle);
   background-image: radial-gradient(var(--border-strong) 1px, transparent 1px);
   background-size: 20px 20px;
-  padding: 14px 18px 18px;
+  padding: 12px 16px 14px;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 10px;
 }
 
 .topo-legend-bar {
@@ -1738,9 +1839,9 @@ textarea:focus {
 
 .topo-stage-inner {
   position: relative;
-  flex: 1;
-  min-height: 340px;
-  min-width: 640px;
+  flex: 1 0 auto;
+  min-width: 0;
+  width: 100%;
   display: flex;
   align-items: center;
 }
@@ -1834,9 +1935,9 @@ textarea:focus {
   z-index: 2;
   width: 100%;
   display: grid;
-  grid-template-columns: 266px minmax(92px, 0.75fr) minmax(330px, 1.45fr);
+  grid-template-columns: minmax(228px, 274px) minmax(44px, 0.45fr) minmax(278px, 1.55fr);
   align-items: center;
-  gap: 12px;
+  gap: 10px;
 }
 
 .topo-hub-col {
@@ -1966,6 +2067,7 @@ textarea:focus {
   justify-content: flex-end;
   gap: 5px;
   min-width: 0;
+  flex: 1;
 }
 
 .kv-copy-btn {
@@ -1983,7 +2085,7 @@ textarea:focus {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  max-width: 186px;
+  max-width: 100%;
   cursor: pointer;
   transition: color 0.14s ease, background 0.14s ease, border-color 0.14s ease;
 }
@@ -2017,13 +2119,25 @@ textarea:focus {
 
 .topo-zone-head {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 8px;
+  flex-direction: column;
+  gap: 5px;
   padding-bottom: 7px;
   border-bottom: 1px solid var(--border);
   cursor: grab;
+}
+
+.topo-zone-top-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.topo-zone-sub-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
 }
 
 .topo-zone-title-wrap {
@@ -2141,14 +2255,15 @@ textarea:focus {
 }
 
 .topo-inspector-bar {
-  padding: 10px 15px;
+  padding: 7px 13px;
   border-top: 1px solid var(--border);
   background: var(--bg-surface);
   display: flex;
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
-  gap: 10px;
+  gap: 8px;
+  flex-shrink: 0;
 }
 
 .inspector-meta {
@@ -2162,6 +2277,118 @@ textarea:focus {
 .inspector-title {
   font-size: 12.5px;
   font-weight: 650;
+}
+
+/*紧凑宽度视口自适应顶栏与侧栏密度，杜绝900px最小窗口顶栏右缘裁切或侧栏标题省略*/
+@media (max-width: 1020px) {
+  .topbar {
+    padding: 7px 10px;
+    gap: 6px;
+  }
+  .brand-group {
+    gap: 5px;
+  }
+  .status-pill {
+    padding: 0 8px;
+    font-size: 11px;
+  }
+  .nav-tab {
+    padding: 0 8px;
+    font-size: 12px;
+  }
+  .topbar-actions {
+    gap: 5px;
+  }
+  .topbar-actions .btn {
+    height: 28px;
+    padding: 0 8px;
+    font-size: 11.5px;
+  }
+  .topo-sidebar-actions .btn-sm {
+    padding: 0 8px;
+    font-size: 11.5px;
+  }
+  .net-card-title {
+    font-size: 12.5px;
+  }
+  .topo-nodes-layer {
+    grid-template-columns: minmax(218px, 256px) minmax(38px, 0.36fr) minmax(264px, 1.55fr);
+    gap: 8px;
+  }
+  .kv-copy-btn {
+    font-size: 10.5px;
+    padding: 0 5px;
+  }
+}
+
+/*紧凑高度视口自适应密度缩放，确保900x620最小窗口下同样零外层滚动条且完整呈现底栏*/
+@media (max-height: 700px) {
+  .topbar {
+    padding: 7px 12px;
+  }
+  .main-stage {
+    padding: 9px 12px 10px;
+  }
+  #view-overview.is-active,
+  .topo-workspace {
+    gap: 8px;
+  }
+  .underlay-seg {
+    padding: 6px 10px;
+    gap: 3px;
+  }
+  .topo-sidebar {
+    padding: 8px 10px;
+    gap: 6px;
+  }
+  .topo-stage-bar,
+  .topo-inspector-bar {
+    padding: 6px 11px;
+    gap: 6px;
+  }
+  .topo-stage-bar .btn-sm {
+    height: 25px;
+    padding: 0 8px;
+    font-size: 11.5px;
+  }
+  .topo-inspector-bar .btn-xs {
+    height: 22px;
+    padding: 0 7px;
+    font-size: 11px;
+  }
+  .inspector-meta {
+    gap: 5px;
+    font-size: 11.5px;
+  }
+  .topo-canvas-scroll {
+    padding: 6px 11px 8px;
+    gap: 6px;
+  }
+  .topo-legend-bar {
+    font-size: 11px;
+    gap: 8px;
+  }
+  .topo-local-card,
+  .topo-group-zone,
+  .topo-peer-card {
+    padding: 7px 9px;
+    gap: 4px;
+  }
+  .topo-kv-list {
+    padding-top: 5px;
+    gap: 3px;
+  }
+  .topo-kv-row {
+    min-height: 19px;
+  }
+  .topo-zone-head {
+    padding-bottom: 5px;
+    gap: 5px;
+  }
+  .topo-add-slot {
+    padding: 4px 8px;
+    font-size: 11.5px;
+  }
 }
 
 .modal-inline-footer {

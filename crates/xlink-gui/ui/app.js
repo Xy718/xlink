@@ -749,7 +749,7 @@
     }
 
     const totalMappings = countTotalConfigMappings(cfg);
-    $("btn-goto-mappings").textContent = `${totalMappings}条端口转发`;
+    $("btn-goto-mappings").textContent = `${totalMappings}条转发`;
 
     //构建并渲染Overlay网络组列表与交互式拓扑画布
     const networks = buildOverlayNetworksViewModel(cfg, st);
@@ -836,16 +836,20 @@
       const umbrella = firstSub.includes("::")
         ? `${firstSub.split(":").slice(0, 3).join(":")}::/48`
         : firstSub;
-      $("topo-scope-subnet").textContent = `ULA地址池: ${umbrella}`;
-      $("topo-scope-dns").textContent = "DNS根域: *.xlink";
+      $("topo-scope-subnet").textContent = umbrella;
+      setTooltip($("topo-scope-subnet"), "本机RFC 4193 ULA /48地址池");
+      $("topo-scope-dns").textContent = "*.xlink";
+      setTooltip($("topo-scope-dns"), "系统原生Split-DNS根域");
     } else if (activeSingleNet) {
       $("topo-scope-title").textContent = activeSingleNet.name;
       if (scopeCountEl) {
         scopeCountEl.className = "mini-chip mono-chip";
         scopeCountEl.textContent = activeSingleNet.id;
       }
-      $("topo-scope-subnet").textContent = `ULA子网: ${activeSingleNet.ula_subnet}`;
-      $("topo-scope-dns").textContent = `DNS域: ${activeSingleNet.dns_zone}`;
+      $("topo-scope-subnet").textContent = activeSingleNet.ula_subnet;
+      setTooltip($("topo-scope-subnet"), "当前网络组RFC 4193 ULA /64子网");
+      $("topo-scope-dns").textContent = activeSingleNet.dns_zone;
+      setTooltip($("topo-scope-dns"), "当前网络组专属DNS域");
     }
 
     //校准当前选中拓扑节点默认目标
@@ -988,6 +992,8 @@
               ? `<span class="peer-metric-line"><span>RTT ${m.rtt_ms != null ? `${m.rtt_ms.toFixed(1)}ms` : "-"}</span><span class="peer-metric-sep">|</span><span class="rate-pair">${iconSvg("arrow-up", "xs")}<span>${m.tx_mbps.toFixed(2)}</span></span><span class="rate-pair">${iconSvg("arrow-down", "xs")}<span>${m.rx_mbps.toFixed(2)} Mbps</span></span></span>`
               : m.forward_count || m.route_count
               ? `<span>转发${m.forward_count} | 路由${m.route_count}</span>`
+              : addrInfo.isEmpty
+              ? `<span>待握手建连</span>`
               : `<span>ID ${escapeHtml(shortId(m.peer_id))}</span>`;
 
             return `
@@ -1027,16 +1033,20 @@
         return `
           <section class="topo-group-zone ${!net.enabled ? "is-disabled" : ""}" data-drag-key="group:${escapeHtml(net.id)}">
             <div class="topo-zone-head" data-group-drag-handle="1">
-              <div class="topo-zone-title-wrap">
-                <span class="topo-zone-name">${escapeHtml(net.name)}</span>
+              <div class="topo-zone-top-row">
+                <div class="topo-zone-title-wrap">
+                  <span class="topo-zone-name">${escapeHtml(net.name)}</span>
+                  <span class="tag ${authCls}">${authLabel}</span>
+                </div>
+                <div class="inline-actions">
+                  <button type="button" class="chip-btn" data-net-invite="${escapeHtml(net.id)}">邀请码</button>
+                  <button type="button" class="chip-btn" data-net-edit="${escapeHtml(net.id)}">配置组</button>
+                </div>
+              </div>
+              <div class="topo-zone-sub-row">
                 <code class="mini-chip mono-chip">${escapeHtml(net.id)}</code>
                 <code class="mini-chip mono-chip" data-tooltip="该Overlay网络组独立RFC 4193 ULA /64子网">${escapeHtml(net.ula_subnet)}</code>
                 <code class="mini-chip mono-chip">${escapeHtml(net.dns_zone)}</code>
-                <span class="tag ${authCls}">${authLabel}</span>
-              </div>
-              <div class="inline-actions">
-                <button type="button" class="chip-btn" data-net-invite="${escapeHtml(net.id)}">复制邀请码</button>
-                <button type="button" class="chip-btn" data-net-edit="${escapeHtml(net.id)}">配置组</button>
               </div>
             </div>
             <div class="topo-zone-peers">
@@ -1068,19 +1078,18 @@
       const nodeId = appState.status?.node_id || "";
       bar.innerHTML = `
         <div class="inspector-meta">
-          <span class="inspector-title">已选本机端点: ${escapeHtml(localName)}</span>
-          <code class="mini-chip mono-chip" data-tooltip="${escapeHtml(nodeId)}" data-tooltip-mono="1">Ed25519: ${escapeHtml(shortId(nodeId))}</code>
-          <code class="mini-chip mono-chip">${escapeHtml(bindText)}</code>
+          <span class="inspector-title">本机端点: ${escapeHtml(localName)}</span>
+          <code class="mini-chip mono-chip" data-tooltip="${escapeHtml(nodeId)}" data-tooltip-mono="1">${escapeHtml(shortId(nodeId))}</code>
           ${
             vd?.active
-              ? `<span class="tag tag-ok">纯IPv6 ULA直通已激活</span><code class="mini-chip mono-chip">${escapeHtml(vd.interface_name || "TUN")}</code>`
+              ? `<span class="tag tag-ok">ULA直通已激活</span><code class="mini-chip mono-chip">${escapeHtml(vd.interface_name || "TUN")}</code>`
               : `<span class="tag">纯用户态网关模式</span>`
           }
         </div>
         <div class="inline-actions">
-          <button type="button" class="btn btn-secondary btn-xs" data-insp-copy-ticket="1">复制本机凭证</button>
-          <button type="button" class="btn btn-secondary btn-xs" data-insp-open-create-net="1">${iconSvg("plus", "xs")}<span>创建Overlay网络组</span></button>
-          <button type="button" class="btn btn-secondary btn-xs" data-insp-goto-settings="1">编辑本机网络与ULA设置</button>
+          <button type="button" class="btn btn-secondary btn-xs" data-insp-copy-ticket="1">复制凭证</button>
+          <button type="button" class="btn btn-secondary btn-xs" data-insp-open-create-net="1">${iconSvg("plus", "xs")}<span>创建网络组</span></button>
+          <button type="button" class="btn btn-secondary btn-xs" data-insp-goto-settings="1">网络与ULA设置</button>
         </div>
       `;
       return;
@@ -1120,16 +1129,11 @@
 
     bar.innerHTML = `
       <div class="inspector-meta">
-        <span class="inspector-title">对等节点: ${escapeHtml(member.alias)}</span>
-        <span class="tag">组: ${escapeHtml(net.name)}</span>
-        <code class="mini-chip mono-chip">${escapeHtml(net.id)}</code>
-        <button type="button" class="domain-chip" data-copy-domain="${escapeHtml(member.domain)}" data-tooltip="点击复制虚拟FQDN">${escapeHtml(member.domain)}</button>
-        ${
-          member.ula_ipv6
-            ? `<button type="button" class="chip-btn mono-chip" data-copy-ula="${escapeHtml(member.ula_ipv6)}" data-tooltip="点击复制节点ULA IPv6地址">${escapeHtml(member.ula_ipv6)}</button>`
-            : ""
-        }
-        <span class="meta-note">MTU ${member.max_datagram_mtu ?? "-"} B | 端口转发 ${member.forward_count} 条 | 子网路由 ${member.route_count} 条</span>
+        <span class="inspector-title">${escapeHtml(member.alias)}</span>
+        <span class="tag">${escapeHtml(net.name)}</span>
+        <code class="mini-chip mono-chip" data-tooltip="QUIC数据报最大传输单元">MTU ${member.max_datagram_mtu ?? "-"} B</code>
+        <span class="mini-chip">转发 ${member.forward_count}</span>
+        <span class="mini-chip">路由 ${member.route_count}</span>
       </div>
       <div class="inline-actions">
         <button type="button" class="btn btn-secondary btn-xs" data-quick-ping="${escapeHtml(member.alias)}">测延迟</button>
