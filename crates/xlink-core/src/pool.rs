@@ -154,7 +154,7 @@ pub struct OverlayNetworkReport {
     pub ula_subnet: String,
     pub local_ula: String,
     pub dns_zone: String,
-    /// "group_psk" | "global_psk" | "open"
+    /// "group_psk" | "global_psk" | "locked"
     pub auth_mode: String,
     pub total_members: usize,
     pub online_peers: usize,
@@ -1389,8 +1389,10 @@ impl PeerPool {
                 .unwrap_or_else(|| DEFAULT_NETWORK_ID.to_string());
             let custom_token = networks
                 .get(&net_id)
-                .and_then(|n| n.token.clone())
-                .filter(|t| !t.trim().is_empty());
+                .and_then(|n| n.token.as_deref())
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(ToString::to_string);
             let forward_count = pcfg
                 .map(|p| p.forwards.len() + p.reverse_forwards.len())
                 .unwrap_or(0);
@@ -2160,7 +2162,7 @@ impl PeerPool {
             } else if self.outbound_token.is_some() {
                 "global_psk".to_string()
             } else {
-                "open".to_string()
+                "locked".to_string()
             };
 
             let mut members = members_by_net.remove(nid).unwrap_or_default();

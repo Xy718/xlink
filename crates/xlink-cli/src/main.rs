@@ -442,12 +442,8 @@ async fn run_up(args: UpArgs) -> Result<()> {
     let config_path = args.config.clone();
     let mut cfg = if let Some(path) = &config_path {
         XlinkConfig::load(path)?
-    } else if default_config_file().exists()
-        && args.peers.is_empty()
-        && args.forwards.is_empty()
-        && args.reverses.is_empty()
-    {
-        XlinkConfig::load(&default_config_file())?
+    } else if args.peers.is_empty() && args.forwards.is_empty() && args.reverses.is_empty() {
+        XlinkConfig::load_or_default(&default_config_file())?
     } else {
         XlinkConfig::default()
     };
@@ -584,7 +580,14 @@ async fn build_ephemeral_runtime(token: Option<String>) -> Result<XlinkRuntime> 
     cfg.node.auto_connect = false;
     cfg.node.relay_mode = RelayStrategy::Public;
     cfg.node.key_file = Some(default_state_dir().join("ephemeral-cli.key"));
-    cfg.security.token = token;
+    let fallback_saved = default_config_file()
+        .exists()
+        .then(|| XlinkConfig::load(&default_config_file()).ok())
+        .flatten()
+        .and_then(|c| c.security.token);
+    if let Some(tok) = token.or(fallback_saved) {
+        cfg.security.token = Some(tok);
+    }
     XlinkRuntime::start(cfg).await
 }
 

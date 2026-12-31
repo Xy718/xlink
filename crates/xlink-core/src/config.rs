@@ -9,6 +9,7 @@ use std::{
 use anyhow::{Context, Result, anyhow, bail};
 use ipnet::IpNet;
 use iroh::{EndpointAddr, EndpointId, RelayUrl, SecretKey, TransportAddr};
+use rand::RngExt;
 use serde::{Deserialize, Serialize};
 
 /// QUIC ALPN protocol identifier negotiated between xlink peers.
@@ -26,8 +27,19 @@ pub const DEFAULT_UPDATE_REPO: &str = "Xy718/xlink";
 /// Default UDP port for xlink peer endpoints.
 pub const DEFAULT_BIND_PORT: u16 = 19820;
 
-/// Default local loopback port for `.xlink` Split-DNS server (never touches port 53).
+///默认本地回环`.xlink` Split-DNS监听端口
 pub const DEFAULT_VIRTUAL_DNS_PORT: u16 = 19853;
+
+///生成40位十六进制160比特密码学随机预共享密钥PSK
+pub fn generate_random_psk() -> String {
+    let mut bytes = [0u8; 20];
+    rand::rng().fill(&mut bytes);
+    let mut out = String::with_capacity(40);
+    for b in bytes {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
 
 /// Transport mode used inside the QUIC tunnel for a port mapping rule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -231,8 +243,22 @@ impl XlinkConfig {
     pub fn load(path: &Path) -> Result<Self> {
         let raw = fs::read_to_string(path)
             .with_context(|| format!("Failed to read config file {}", path.display()))?;
-        toml::from_str(&raw)
-            .with_context(|| format!("Failed to parse TOML config {}", path.display()))
+        let had_persisted_token = toml::from_str::<toml::Value>(&raw)
+            .ok()
+            .and_then(|v| {
+                v.get("security")?
+                    .get("token")?
+                    .as_str()
+                    .map(|s| !s.trim().is_empty())
+            })
+            .unwrap_or(false);
+        let mut cfg: Self = toml::from_str(&raw)
+            .with_context(|| format!("Failed to parse TOML config {}", path.display()))?;
+        let mutated = cfg.ensure_psk();
+        if mutated || !had_persisted_token {
+            let _ = cfg.save(path);
+        }
+        Ok(cfg)
     }
 
     pub fn load_or_default(path: &Path) -> Result<Self> {
@@ -240,14 +266,32 @@ impl XlinkConfig {
             Self::load(path)
         } else {
             let mut cfg = Self::default();
-            // Default desktop profile uses public relay signaling so Symmetric NAT4 corporate
-            // networks receive hole-punch signals while still upgrading data traffic to DIRECT P2P.
+            //桌面端默认开启公共中继信令辅助以支持对称NAT打洞，数据面自动升级为QUIC直连
             cfg.node.relay_mode = RelayStrategy::Public;
             cfg.socks5 = Some(Socks5Section {
                 listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1080),
                 default_peer: None,
             });
+            cfg.ensure_psk();
+            let _ = cfg.save(path);
             Ok(cfg)
+        }
+    }
+
+    ///确保节点始终持有非空全局预共享密钥PSK，彻底杜绝开放无密钥状态
+    pub fn ensure_psk(&mut self) -> bool {
+        let missing = self
+            .security
+            .token
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .is_empty();
+        if missing {
+            self.security.token = Some(generate_random_psk());
+            true
+        } else {
+            false
         }
     }
 
@@ -400,7 +444,7 @@ pub struct SecuritySection {
 impl Default for SecuritySection {
     fn default() -> Self {
         Self {
-            token: None,
+            token: Some(generate_random_psk()),
             allow_peers: Vec::new(),
             allow_subnets: Vec::new(),
             allow_remote_bind: true,
@@ -696,11 +740,11 @@ impl OverlayInviteTicket {
     }
 }
 
-/// Inbound zero-trust access control policy enforced by every peer node.
+///入站零信任访问控制策略，强制要求非空PSK密钥匹配且严格隔离各Overlay网络组
 #[derive(Debug, Clone)]
 pub struct AclPolicy {
     pub token: Option<String>,
-    pub network_tokens: BTreeMap<String, Option<String>>,
+    pub network_tokens: BTreeMap<String, String>,
     pub allowed_peers: Vec<EndpointId>,
     pub allowed_subnets: Vec<IpNet>,
     pub allow_remote_bind: bool,
@@ -729,22 +773,37 @@ impl AclPolicy {
                 .with_context(|| format!("Invalid CIDR in allow_subnets: '{s}'"))?;
             allowed_subnets.push(net);
         }
-        let global_tok = sec.token.clone().filter(|t| !t.is_empty());
+        let global_tok = sec
+            .token
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(ToString::to_string);
         let mut network_tokens = BTreeMap::new();
+        let mut saw_default = false;
         for (raw_id, ncfg) in networks {
+            let nid = normalize_network_id(raw_id);
+            if nid == DEFAULT_NETWORK_ID {
+                saw_default = true;
+            }
             if !ncfg.enabled {
                 continue;
             }
-            let nid = normalize_network_id(raw_id);
             let eff = ncfg
                 .token
-                .clone()
-                .filter(|t| !t.trim().is_empty())
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(ToString::to_string)
                 .or_else(|| global_tok.clone());
-            network_tokens.insert(nid, eff);
+            if let Some(tok) = eff {
+                network_tokens.insert(nid, tok);
+            }
         }
-        if network_tokens.is_empty() {
-            network_tokens.insert(DEFAULT_NETWORK_ID.to_string(), global_tok.clone());
+        if !saw_default
+            && let Some(ref gtok) = global_tok
+        {
+            network_tokens.insert(DEFAULT_NETWORK_ID.to_string(), gtok.clone());
         }
         Ok(Self {
             token: global_tok,
@@ -755,7 +814,7 @@ impl AclPolicy {
         })
     }
 
-    ///校验入站请求BLAKE3鉴权证明，支持全局PSK或任意已启用Overlay网络组的独立PSK，返回匹配的网络组ID
+    ///校验入站请求BLAKE3鉴权证明，仅允许匹配已启用Overlay网络组的非空有效PSK，严禁空口令回退放行
     pub fn verify_auth_proof(
         &self,
         proof: &[u8; 32],
@@ -763,13 +822,17 @@ impl AclPolicy {
         server_pubkey: &[u8; 32],
         context: &str,
     ) -> Option<String> {
-        let default_expected =
-            compute_auth_proof(self.token.as_deref(), client_pubkey, server_pubkey, context);
-        if &default_expected == proof {
-            return Some(DEFAULT_NETWORK_ID.to_string());
+        if let Some(def_tok) = self.network_tokens.get(DEFAULT_NETWORK_ID) {
+            let exp = compute_auth_proof(Some(def_tok), client_pubkey, server_pubkey, context);
+            if &exp == proof {
+                return Some(DEFAULT_NETWORK_ID.to_string());
+            }
         }
         for (nid, tok) in &self.network_tokens {
-            let exp = compute_auth_proof(tok.as_deref(), client_pubkey, server_pubkey, context);
+            if nid == DEFAULT_NETWORK_ID {
+                continue;
+            }
+            let exp = compute_auth_proof(Some(tok), client_pubkey, server_pubkey, context);
             if &exp == proof {
                 return Some(nid.clone());
             }
@@ -1190,5 +1253,125 @@ mod tests {
         assert!(acl
             .verify_auth_proof(&wrong_proof, &cli_pk, &srv_pk, ctx)
             .is_none());
+    }
+
+    #[test]
+    fn default_and_legacy_keyless_configs_auto_persist_strong_psk() {
+        let dir = std::env::temp_dir().join(format!("xlink-psk-cfg-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        //1.首次启动无配置文件时自动生成40位随机PSK并持久化落盘，二次加载保持完全一致
+        let fresh_path = dir.join("fresh.toml");
+        let c1 = XlinkConfig::load_or_default(&fresh_path).unwrap();
+        let tok1 = c1.security.token.clone().expect("fresh config must have PSK");
+        assert_eq!(tok1.len(), 40);
+        assert!(fresh_path.exists());
+        let c2 = XlinkConfig::load_or_default(&fresh_path).unwrap();
+        assert_eq!(c2.security.token.as_deref(), Some(tok1.as_str()));
+
+        //2.旧版v0.1.10缺失[security]节或token留空的存量配置文件首次加载自动补齐PSK并回写磁盘
+        let legacy_no_sec = dir.join("legacy-no-sec.toml");
+        fs::write(&legacy_no_sec, "[node]\nname = \"legacy-win\"\n").unwrap();
+        let healed1 = XlinkConfig::load(&legacy_no_sec).unwrap();
+        let h_tok1 = healed1.security.token.expect("healed config must have PSK");
+        assert_eq!(h_tok1.len(), 40);
+        let healed1_reload = XlinkConfig::load(&legacy_no_sec).unwrap();
+        assert_eq!(healed1_reload.security.token.as_deref(), Some(h_tok1.as_str()));
+
+        let legacy_blank = dir.join("legacy-blank.toml");
+        fs::write(&legacy_blank, "[security]\ntoken = \"   \"\n").unwrap();
+        let healed2 = XlinkConfig::load(&legacy_blank).unwrap();
+        let h_tok2 = healed2.security.token.expect("blank token must be healed");
+        assert_eq!(h_tok2.len(), 40);
+        let healed2_reload = XlinkConfig::load(&legacy_blank).unwrap();
+        assert_eq!(healed2_reload.security.token.as_deref(), Some(h_tok2.as_str()));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn acl_rejects_empty_token_and_isolates_overridden_or_disabled_default_group() {
+        let cli_pk = [7u8; 32];
+        let srv_pk = [9u8; 32];
+        let ctx = "tcp:127.0.0.1:22";
+
+        //1.全局token为空且仅子组配置独立PSK时，空口令绝不可回退匹配default组
+        let sec_no_global = SecuritySection {
+            token: None,
+            allow_peers: vec![],
+            allow_subnets: vec![],
+            allow_remote_bind: true,
+        };
+        let mut nets = BTreeMap::new();
+        nets.insert(
+            "default".to_string(),
+            OverlayNetworkConfig {
+                name: "默认Overlay网络".to_string(),
+                ula_subnet: None,
+                token: None,
+                enabled: true,
+            },
+        );
+        nets.insert(
+            "corp-rd".to_string(),
+            OverlayNetworkConfig {
+                name: "研发组".to_string(),
+                ula_subnet: None,
+                token: Some("only-rd-secret".to_string()),
+                enabled: true,
+            },
+        );
+        let acl1 = AclPolicy::from_config_sections(&sec_no_global, &nets).unwrap();
+        let empty_proof = compute_auth_proof(None, &cli_pk, &srv_pk, ctx);
+        let blank_proof = compute_auth_proof(Some(""), &cli_pk, &srv_pk, ctx);
+        assert!(acl1.verify_auth_proof(&empty_proof, &cli_pk, &srv_pk, ctx).is_none());
+        assert!(acl1.verify_auth_proof(&blank_proof, &cli_pk, &srv_pk, ctx).is_none());
+        let rd_proof = compute_auth_proof(Some("only-rd-secret"), &cli_pk, &srv_pk, ctx);
+        assert_eq!(
+            acl1.verify_auth_proof(&rd_proof, &cli_pk, &srv_pk, ctx).as_deref(),
+            Some("corp-rd")
+        );
+
+        //2.default组配置了专属独立PSK时，全局PSK不得绕过进入default组
+        let sec_with_global = SecuritySection {
+            token: Some("global-secret".to_string()),
+            allow_peers: vec![],
+            allow_subnets: vec![],
+            allow_remote_bind: true,
+        };
+        let mut nets_overridden = BTreeMap::new();
+        nets_overridden.insert(
+            "default".to_string(),
+            OverlayNetworkConfig {
+                name: "默认Overlay网络".to_string(),
+                ula_subnet: None,
+                token: Some("exclusive-default-secret".to_string()),
+                enabled: true,
+            },
+        );
+        let acl2 = AclPolicy::from_config_sections(&sec_with_global, &nets_overridden).unwrap();
+        let global_proof = compute_auth_proof(Some("global-secret"), &cli_pk, &srv_pk, ctx);
+        assert!(acl2.verify_auth_proof(&global_proof, &cli_pk, &srv_pk, ctx).is_none());
+        let def_excl_proof =
+            compute_auth_proof(Some("exclusive-default-secret"), &cli_pk, &srv_pk, ctx);
+        assert_eq!(
+            acl2.verify_auth_proof(&def_excl_proof, &cli_pk, &srv_pk, ctx).as_deref(),
+            Some("default")
+        );
+
+        //3.default组被显式停用时，全局PSK不得再放行进入default组
+        let mut nets_disabled = BTreeMap::new();
+        nets_disabled.insert(
+            "default".to_string(),
+            OverlayNetworkConfig {
+                name: "默认Overlay网络".to_string(),
+                ula_subnet: None,
+                token: None,
+                enabled: false,
+            },
+        );
+        let acl3 = AclPolicy::from_config_sections(&sec_with_global, &nets_disabled).unwrap();
+        assert!(acl3.verify_auth_proof(&global_proof, &cli_pk, &srv_pk, ctx).is_none());
     }
 }

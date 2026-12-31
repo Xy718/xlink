@@ -303,3 +303,16 @@ test("向真实app.js回退注入括号承载数据必须触发no-paren-data失�
     }
   );
 });
+
+test("UI安全门禁必须拦截回退注入的开放无密钥状态文案", () => {
+  withTempUiFixture(
+    {
+      "app.js": `const badge = "开放无密钥";\n`,
+    },
+    (dir) => {
+      const res = lintUiDirectory(dir, { checkSyntax: false });
+      const hit = res.violations.find((v) => v.rule === "no-open-keyless");
+      assert.ok(hit, "应检出no-open-keyless违规");
+    }
+  );
+});

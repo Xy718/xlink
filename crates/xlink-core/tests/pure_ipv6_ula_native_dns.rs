@@ -580,6 +580,13 @@ async fn overlay_network_group_mesh_sync_resolves_inbound_names_and_discovers_tr
     assert!(disc_a.ticket.as_deref().unwrap_or("").starts_with("xlk1:"));
 
     let a_after = a_rt.status().await;
+    assert!(
+        a_after
+            .overlay_networks
+            .iter()
+            .all(|n| n.auth_mode != "open"),
+        "No overlay network may ever enter open keyless mode"
+    );
     let a_rd = a_after
         .overlay_networks
         .iter()
@@ -593,6 +600,26 @@ async fn overlay_network_group_mesh_sync_resolves_inbound_names_and_discovers_tr
     assert_eq!(disc_c.role, "discovered");
     assert_eq!(disc_c.via_peer.as_deref(), Some("hub-office"));
     assert!(disc_c.ticket.as_deref().unwrap_or("").starts_with("xlk1:"));
+
+    //7.验证零信任鉴权加固:即使macbook-a的全局security.token留空，任何无密钥/空口令攻击者也绝不能回退混入default网络组
+    let mut rogue_cfg = make_loopback_cfg("rogue-open-prober", tmp_dir.join("rogue.key"));
+    rogue_cfg.security.token = None;
+    let rogue_rt = XlinkRuntime::start(rogue_cfg).await.unwrap();
+    let a_id = rogue_rt
+        .pool
+        .resolve_or_register_peer(&a_after.ticket)
+        .unwrap();
+    let rogue_mux = rogue_rt.pool.get_or_connect(a_id).await.unwrap();
+    let empty_err = rogue_mux
+        .ping(None)
+        .await
+        .expect_err("Empty-token probe against group-PSK node must fail");
+    assert!(
+        empty_err.to_string().contains("Invalid security token proof")
+            || empty_err.to_string().contains("AuthFailed"),
+        "Expected invalid token proof rejection for empty token, got: {empty_err:#}"
+    );
+    rogue_rt.shutdown().await;
 
     c_rt.shutdown().await;
     a_rt.shutdown().await;

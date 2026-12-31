@@ -15,7 +15,7 @@ relay_mode = "disabled"
 #relay_url = "https://relay.example.com"
 
 [security]
-#全局默认预共享密钥PSK(BLAKE3挑战绑定，留空则不校验密钥)
+#全局默认预共享密钥PSK，首次启动未配置时自动生成160位随机密钥落盘，禁止无密钥裸奔
 token = "replace-with-your-strong-secret"
 #允许入站连接的对端公钥白名单(留空则允许所有持正确PSK的节点访问)
 allow_peers = []

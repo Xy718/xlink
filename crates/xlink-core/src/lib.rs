@@ -105,7 +105,12 @@ impl XlinkRuntime {
             node_name.clone(),
             bound,
             acl,
-            cfg.security.token.clone().filter(|s| !s.is_empty()),
+            cfg.security
+                .token
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
             effective_nets,
             &cfg.peers,
             resolved_peers.clone(),

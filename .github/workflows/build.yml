@@ -184,9 +184,10 @@ jobs:
             $full = Join-Path $instDir $reqFile
             if (-not (Test-Path -LiteralPath $full)) { throw "Installed directory missing expected file: $full" }
           }
+          $expectedVer = (Get-Content "crates/xlink-gui/tauri.conf.json" -Raw | ConvertFrom-Json).version
           $cliVer = (& (Join-Path $instDir "xlink.exe") --version) -join " "
-          Write-Host "Installed xlink.exe --version => $cliVer"
-          if ($cliVer -notmatch "0\.1\.10") { throw "Unexpected xlink.exe version output: $cliVer" }
+          Write-Host "Installed xlink.exe --version => $cliVer (expected $expectedVer)"
+          if ($cliVer -notmatch [regex]::Escape($expectedVer)) { throw "Unexpected xlink.exe version output: $cliVer" }
 
           $unProc = Start-Process -FilePath (Join-Path $instDir "uninstall.exe") -ArgumentList "/S" -Wait -PassThru
           if ($unProc.ExitCode -ne 0) { throw "NSIS silent uninstall failed with exit code $($unProc.ExitCode)" }
@@ -285,7 +286,8 @@ jobs:
           body: |
             ## Xlink ${{ github.ref_name }}
 
-            ### 新增与优化
-            - **补齐Windows官方安装程序(`Xlink_*_x64-setup.exe`与`.msi`)**：安装包内置桌面端`xlink-gui.exe`、命令行守护程序`xlink.exe`、WireGuard官方数字签名`wintun.dll`及配置模板；NSIS安装器默认采用`currentUser`模式部署至用户可写目录`%LOCALAPPDATA%\Xlink`，自动创建开始菜单与桌面快捷方式，既完美兼容应用内免UAC在线热更新，又支持覆盖升级自动停服解锁及卸载时自动清理`XlinkDaemon`开机计划任务。
-            - **多平台CI构建与真机安装冒烟校验闭环**：在GitHub Actions `ubuntu-22.04`、`windows-latest`与`macos-latest`(arm64 + x64)全矩阵同步运行三合一UI Lint、核心协议栈单测、混合流媒体并发压测及Windows `setup.exe /S`静默安装/卸载端到端冒烟验证，macOS `.dmg`与`.tar.gz`均内置签名一致的`xlink` CLI守护二进制。
-            - **UI三合一门禁与渲染体验优化**：统一收敛`XlinkIcons`恒定`1.5px`线宽矢量图标、`XlinkTooltip`防裁切按需截断悬浮提示与`:root`设计令牌连续曲率圆角(`corner-shape: squircle`)。
+            ### 安全加固与界面优化
+            - **彻底移除开放无密钥临时网络模式**：新装首次启动及旧版无密钥存量配置自动生成并落盘160位密码学随机PSK，设置保存与`xlknet1:`入组邀请码导出/导入全链路拒绝空密钥。
+            - **修复独立组PSK与停用默认组的空口令回退漏洞**：重构`AclPolicy`入站校验，仅匹配已启用且具备非空有效PSK的Overlay网络组，彻底阻断全局密钥留空或默认组覆盖/停用时的回退绕过。
+            - **拓扑节点卡片视觉与丝滑拖拽交互优化**：优化拓扑节点卡片层级质感、完整地址展示、一键复制交互与自由拖拽连线跟随体验。
+            - **UI四合一规范门禁闭环**：全面清除界面圆括号承载数据并接入`no-paren-data`与`no-open-keyless`静态门禁，计数胶囊、进程PID芯片、协议标签与表单约束提示统一拆分为结构化子组件。

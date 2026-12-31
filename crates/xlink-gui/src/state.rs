@@ -16,7 +16,8 @@ use xlink_core::{
     config::{
         AclPolicy, DEFAULT_NETWORK_ID, OverlayInviteTicket, OverlayNetworkConfig, ParsedPeerInput,
         PeerConfig, PortMappingRule, XlinkConfig, XlinkTicket, candidate_ipc_addr_files,
-        default_config_file, default_ipc_addr_file, inspect_peer_input, normalize_network_id,
+        default_config_file, default_ipc_addr_file, generate_random_psk, inspect_peer_input,
+        normalize_network_id,
     },
     doctor::{NetworkDoctorReport, export_diagnostic_snapshot, run_network_doctor},
     ipc::{
@@ -822,11 +823,16 @@ impl GuiAppState {
             raw_alias
         };
 
+        let eff_token = snap
+            .config
+            .effective_token_for_network(&nid)
+            .ok_or_else(|| "当前网络组未配置PSK鉴权密钥，请先在服务与设置或网络组配置中设置密钥".to_string())?;
+
         let invite = OverlayInviteTicket {
             network_id: nid.clone(),
             network_name: net_cfg.name,
             ula_subnet: None,
-            token: snap.config.effective_token_for_network(&nid),
+            token: Some(eff_token),
             bootstrap_alias,
             bootstrap_ticket: st.ticket,
         };
@@ -835,8 +841,18 @@ impl GuiAppState {
 
     pub async fn join_network_invite(&self, invite_raw: String) -> Result<GuiBootstrapPayload, String> {
         let inv = OverlayInviteTicket::decode(&invite_raw).map_err(|e| format!("{e:#}"))?;
+        let invite_token = inv
+            .token
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .ok_or_else(|| {
+                "拒绝导入无PSK密钥的邀请凭证，请在源节点配置PSK密钥后重新导出邀请码".to_string()
+            })?
+            .to_string();
         let snap = self.bootstrap().await?;
         let mut next_cfg = snap.config;
+        next_cfg.ensure_psk();
 
         let nid = normalize_network_id(&inv.network_id);
         let existing_net = next_cfg.networks.get(&nid).cloned();
@@ -849,7 +865,7 @@ impl GuiAppState {
                     inv.network_name.trim().to_string()
                 },
                 ula_subnet: existing_net.and_then(|n| n.ula_subnet),
-                token: inv.token.or_else(|| next_cfg.security.token.clone()),
+                token: Some(invite_token),
                 enabled: true,
             },
         );
@@ -1148,12 +1164,25 @@ fn start_windows_elevated_task_silent() -> bool {
 }
 
 fn validate_full_config(cfg: &XlinkConfig) -> Result<(), String> {
+    if cfg
+        .security
+        .token
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .is_empty()
+    {
+        return Err("共享鉴权密钥PSK不能为空，请填写或点击随机生成".to_string());
+    }
     let eff_nets = cfg.effective_networks();
     AclPolicy::from_config_sections(&cfg.security, &eff_nets)
         .map_err(|e| format!("安全策略配置有误: {e:#}"))?;
     for (nid, ncfg) in &eff_nets {
         if ncfg.name.trim().is_empty() {
             return Err(format!("Overlay网络组 [{nid}] 名称不能为空"));
+        }
+        if ncfg.enabled && cfg.effective_token_for_network(nid).is_none() {
+            return Err(format!("Overlay网络组 [{nid}] 必须配置有效的PSK鉴权密钥"));
         }
         if let Some(ref sub) = ncfg.ula_subnet
             && !sub.trim().is_empty()
@@ -1513,13 +1542,7 @@ pub fn gui_validate_mapping(spec: String) -> Result<ValidatedMappingPayload, Str
 
 #[tauri::command]
 pub fn gui_generate_token() -> String {
-    let mut bytes = [0u8; 20];
-    rand::rng().fill(&mut bytes);
-    let mut out = String::with_capacity(40);
-    for b in bytes {
-        out.push_str(&format!("{b:02x}"));
-    }
-    out
+    generate_random_psk()
 }
 
 #[tauri::command]
@@ -1648,13 +1671,17 @@ pub fn gui_generate_ula_subnet() -> String {
 #[tauri::command]
 pub fn gui_inspect_network_invite(invite: String) -> Result<NetworkInvitePreview, String> {
     let inv = OverlayInviteTicket::decode(&invite).map_err(|e| format!("{e:#}"))?;
+    let has_token = inv.token.as_ref().is_some_and(|t| !t.trim().is_empty());
+    if !has_token {
+        return Err("拒绝导入无PSK密钥的邀请凭证，请在源节点配置PSK密钥后重新导出邀请码".to_string());
+    }
     let boot = XlinkTicket::decode(&inv.bootstrap_ticket).map_err(|e| format!("{e:#}"))?;
     Ok(NetworkInvitePreview {
         network_id: inv.network_id,
         network_name: inv.network_name,
         bootstrap_alias: inv.bootstrap_alias,
         bootstrap_short_id: boot.id.fmt_short().to_string(),
-        has_token: inv.token.as_ref().is_some_and(|t| !t.trim().is_empty()),
+        has_token,
     })
 }
 
@@ -1713,5 +1740,52 @@ mod tests {
         let utf16 = encode_utf16le_with_bom(&xml);
         assert_eq!(&utf16[..2], &[0xff, 0xfe]);
         assert_eq!(utf16.len() % 2, 0);
+    }
+
+    #[test]
+    fn validate_config_and_invite_reject_keyless_open_networks() {
+        let mut cfg = XlinkConfig::default();
+        assert!(validate_full_config(&cfg).is_ok());
+
+        cfg.security.token = None;
+        assert!(validate_full_config(&cfg).is_err());
+
+        cfg.security.token = Some("   ".to_string());
+        assert!(validate_full_config(&cfg).is_err());
+
+        let tmp_key = std::env::temp_dir().join(format!("xlink-gui-inv-test-{}.key", std::process::id()));
+        let sk = xlink_core::config::load_or_create_secret_key(&tmp_key).unwrap();
+        let _ = fs::remove_file(&tmp_key);
+        let addr = PeerConfig {
+            id: Some(sk.public().to_string()),
+            ..Default::default()
+        }
+        .to_endpoint_addr()
+        .unwrap();
+        let boot = XlinkTicket::from_endpoint_addr(&addr).encode().unwrap();
+        let keyless_invite = OverlayInviteTicket {
+            network_id: "default".to_string(),
+            network_name: "默认Overlay网络".to_string(),
+            ula_subnet: None,
+            token: None,
+            bootstrap_alias: "node-a".to_string(),
+            bootstrap_ticket: boot.clone(),
+        }
+        .encode()
+        .unwrap();
+        assert!(gui_inspect_network_invite(keyless_invite).is_err());
+
+        let valid_invite = OverlayInviteTicket {
+            network_id: "default".to_string(),
+            network_name: "默认Overlay网络".to_string(),
+            ula_subnet: None,
+            token: Some(generate_random_psk()),
+            bootstrap_alias: "node-a".to_string(),
+            bootstrap_ticket: boot,
+        }
+        .encode()
+        .unwrap();
+        let preview = gui_inspect_network_invite(valid_invite).unwrap();
+        assert!(preview.has_token);
     }
 }
