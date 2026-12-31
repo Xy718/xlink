@@ -48,6 +48,7 @@ export const XLINK_REQUIRED_ROUNDED_SELECTORS = [
   ".domain-chip",
   ".mini-chip",
   ".label-code",
+  ".kv-copy-btn",
   ".version-badge",
   ".ver-pill",
   ".tag",
@@ -675,6 +676,18 @@ export function lintUiDirectory(uiDir, opts = {}) {
         message: "禁止在UI源码中使用间隔号(U+00B7)",
       });
       dotIdx = raw.indexOf("\u00b7", dotIdx + 1);
+    }
+
+    //安全规范门禁：禁止出现开放无密钥临时网络文案
+    let openIdx = raw.indexOf("开放无密钥");
+    while (openIdx !== -1) {
+      violations.push({
+        file,
+        line: lineNumberAt(raw, openIdx),
+        rule: "no-open-keyless",
+        message: "安全门禁禁止在UI中保留开放无密钥网络状态",
+      });
+      openIdx = raw.indexOf("开放无密钥", openIdx + 1);
     }
 
     if (file.endsWith(".html")) {

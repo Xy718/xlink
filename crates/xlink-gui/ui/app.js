@@ -29,7 +29,7 @@
 
   //全局前端状态快照
   const appState = {
-    version: "0.1.10",
+    version: "0.1.11",
     mode: "stopped",
     daemonPid: null,
     configPath: "",
@@ -94,6 +94,10 @@
     logFilter: "all",
     servicePlatform: "macos",
     topoObserverReady: false,
+    topoInteractionReady: false,
+    topoOffsets: {},
+    activeTopoDrag: null,
+    suppressNextTopoClick: false,
     stopStatusPoll: null,
     stopFastUpdatePoll: null,
     stopBgUpdatePoll: null,
@@ -438,7 +442,9 @@
 
     renderVersionIndicators();
     renderTopbarAndBanner();
-    renderOverview();
+    if (!appState.activeTopoDrag) {
+      renderOverview();
+    }
     renderVirtualDnsStatusBar();
     renderEventLogTable();
     if (modeChanged) {
@@ -504,8 +510,8 @@
 
   function formatAuthModeLabel(authMode) {
     if (authMode === "group_psk") return ["独立PSK", "tag-ok"];
-    if (authMode === "global_psk") return ["全局PSK", ""];
-    return ["开放无密钥", "tag-warn"];
+    if (authMode === "locked") return ["未配密钥已锁定", "tag-warn"];
+    return ["全局PSK", ""];
   }
 
   //聚合后端运行态overlay_networks与静态config，引擎未启动时亦可完整渲染多网络组拓扑
@@ -524,7 +530,7 @@
         ula_subnet: ncfg.ula_subnet || "待派生ULA /64",
         local_ula: "-",
         dns_zone: id === "default" ? "*.xlink" : `*.${id}.xlink`,
-        auth_mode: ncfg.token ? "group_psk" : cfg.security?.token ? "global_psk" : "open",
+        auth_mode: ncfg.token ? "group_psk" : "global_psk",
         members: [],
       });
     });
@@ -537,7 +543,7 @@
         ula_subnet: cfg.virtual_dns?.ula_prefix || "待派生ULA /64",
         local_ula: "-",
         dns_zone: "*.xlink",
-        auth_mode: cfg.security?.token ? "global_psk" : "open",
+        auth_mode: "global_psk",
         members: [],
       });
     }
@@ -552,7 +558,7 @@
           ula_subnet: "待派生ULA /64",
           local_ula: "-",
           dns_zone: `*.${nid}.xlink`,
-          auth_mode: cfg.security?.token ? "global_psk" : "open",
+          auth_mode: "global_psk",
           members: [],
         });
       }
@@ -616,11 +622,24 @@
     const localName = st?.node_name || cfg.node?.name || "未命名端点";
     $("ov-node-name").textContent = localName;
     $("ov-node-id").textContent = st ? shortId(st.node_id) : "未启动";
-    setTooltip($("ov-node-id"), st?.node_id || "", { mono: true });
+    if (st?.node_id) {
+      $("ov-node-id").dataset.copyVal = st.node_id;
+      $("ov-node-id").dataset.copyLabel = "本机节点公钥";
+      setTooltip($("ov-node-id"), `点击复制公钥: ${st.node_id}`, { mono: true });
+    } else {
+      delete $("ov-node-id").dataset.copyVal;
+      setTooltip($("ov-node-id"), "");
+    }
     const boundList = st?.bound_addrs || [];
     const bindText = boundList.length ? boundList[0] : `UDP:${cfg.node?.bind_port ?? 19820}`;
     $("ov-bind-addrs").textContent = bindText;
-    setTooltip($("ov-bind-addrs"), boundList.length > 1 ? boundList.join(", ") : "", { mono: true });
+    $("ov-bind-addrs").dataset.copyVal = bindText;
+    $("ov-bind-addrs").dataset.copyLabel = "监听端点";
+    setTooltip(
+      $("ov-bind-addrs"),
+      boundList.length > 1 ? `点击复制: ${boundList.join(", ")}` : `点击复制监听端点: ${bindText}`,
+      { mono: true }
+    );
 
     const nic = st?.physical_nic;
     const inv = appState.networkInventory;
@@ -629,9 +648,22 @@
     const nicV6 = nic?.ipv6 || inv.physical_candidates?.[0]?.ipv6 || "";
     $("ov-nic-name").textContent = nicName;
     $("ov-nic-v4").textContent = nicV4;
-    setTooltip($("ov-nic-v4"), nicV4, { mono: true, overflowOnly: true });
+    if (nicV4 && nicV4 !== "无IPv4") {
+      $("ov-nic-v4").dataset.copyVal = nicV4;
+      $("ov-nic-v4").dataset.copyLabel = "物理网卡IPv4";
+      setTooltip($("ov-nic-v4"), "点击复制物理IPv4地址");
+    } else {
+      delete $("ov-nic-v4").dataset.copyVal;
+      setTooltip($("ov-nic-v4"), "");
+    }
     $("ov-nic-v6").textContent = nicV6;
     $("ov-nic-v6").classList.toggle("hidden", !nicV6);
+    if (nicV6) {
+      $("ov-nic-v6").dataset.copyVal = nicV6;
+      $("ov-nic-v6").dataset.copyLabel = "物理网卡IPv6";
+    } else {
+      delete $("ov-nic-v6").dataset.copyVal;
+    }
     setTooltip($("ov-nic-v6"), nicV6, { mono: true, overflowOnly: true });
 
     const vd = st?.virtual_dns;
@@ -667,13 +699,27 @@
     natBadge.textContent = natLabel;
     const extDisplay = nat?.external_v4 || (nicV6 ? "IPv6公网直通" : "待STUN探测");
     $("ov-nat-ext").textContent = extDisplay;
-    setTooltip($("ov-nat-ext"), nat?.external_v4 || "", { mono: true, overflowOnly: true });
+    if (nat?.external_v4) {
+      $("ov-nat-ext").dataset.copyVal = nat.external_v4;
+      $("ov-nat-ext").dataset.copyLabel = "公网映射地址";
+      setTooltip($("ov-nat-ext"), "点击复制STUN公网映射端点");
+    } else {
+      delete $("ov-nat-ext").dataset.copyVal;
+      setTooltip($("ov-nat-ext"), "");
+    }
     $("ov-nat-kind").textContent = natLabel;
     $("ov-relay-mode").textContent = formatRelayMode(cfg.node?.relay_mode);
 
     const s5Addr = st?.socks5_listen || cfg.socks5?.listen || "网关已关闭";
     $("ov-socks5-addr").textContent = s5Addr;
-    setTooltip($("ov-socks5-addr"), s5Addr, { mono: true, overflowOnly: true });
+    if (s5Addr && s5Addr !== "网关已关闭") {
+      $("ov-socks5-addr").dataset.copyVal = s5Addr;
+      $("ov-socks5-addr").dataset.copyLabel = "本地网关地址";
+      setTooltip($("ov-socks5-addr"), "点击复制本地接入网关地址");
+    } else {
+      delete $("ov-socks5-addr").dataset.copyVal;
+      setTooltip($("ov-socks5-addr"), "");
+    }
 
     const vdnsBadge = $("ov-vdns-badge");
     const vdnsIface = $("ov-vdns-iface");
@@ -837,25 +883,66 @@
 
     //3.渲染三列混合SVG+DOM网络拓扑图(左:本机端点Hub -> 中:SVG动态贝塞尔隧道 -> 右:Overlay网络组容器与对等节点)
     const isLocalSelected = appState.selectedTopoTarget?.kind === "local";
-    const localUlaDisplay = activeSingleNet?.local_ula || vd?.local_ula || "未激活ULA";
-    const s5Display = appState.status?.socks5_listen || appState.config.socks5?.listen || "已关闭";
-    const ingressMode = vd?.active
-      ? `${vd.interface_name} + ${s5Display}`
-      : s5Display;
+    const rawLocalUla =
+      activeSingleNet?.local_ula && activeSingleNet.local_ula !== "-"
+        ? activeSingleNet.local_ula
+        : vd?.local_ula || "";
+    const hasLocalUla = Boolean(rawLocalUla && rawLocalUla !== "-");
+    const s5Display = appState.status?.socks5_listen || appState.config.socks5?.listen || "";
+    const localSlug = /^[a-zA-Z0-9_-]+$/.test(localName) ? localName.toLowerCase() : "";
+    const localFqdn = localSlug ? `${localSlug}.xlink` : "";
+    const isRunning = appState.mode !== "stopped";
+
+    const localAddrChipsHtml =
+      localFqdn || hasLocalUla
+        ? `<div class="topo-peer-addrs">
+            ${
+              localFqdn
+                ? `<button type="button" class="domain-chip" data-copy-val="${escapeHtml(localFqdn)}" data-copy-label="本机虚拟FQDN" data-tooltip="点击复制本机虚拟FQDN">${escapeHtml(localFqdn)}</button>`
+                : ""
+            }
+            ${
+              hasLocalUla
+                ? `<button type="button" class="chip-btn mono-chip" data-copy-val="${escapeHtml(rawLocalUla)}" data-copy-label="本机ULA地址" data-tooltip="点击复制本机RFC 4193 ULA地址">${escapeHtml(rawLocalUla)}</button>`
+                : ""
+            }
+          </div>`
+        : "";
+
+    const listenValHtml = bindText
+      ? `<button type="button" class="kv-copy-btn" data-copy-val="${escapeHtml(bindText)}" data-copy-label="物理监听端点" data-tooltip="点击复制物理监听端点">${escapeHtml(bindText)}</button>`
+      : `<span class="meta-note">-</span>`;
+
+    const ingressValHtml = s5Display
+      ? `<button type="button" class="kv-copy-btn" data-copy-val="${escapeHtml(s5Display)}" data-copy-label="本地接入网关" data-tooltip="点击复制本地接入网关">${escapeHtml(s5Display)}</button>`
+      : `<span class="meta-note">已关闭</span>`;
 
     const hubHtml = `
       <div class="topo-hub-col">
-        <article id="topo-local-hub" class="topo-local-card ${isLocalSelected ? "is-selected" : ""}" data-select-local="1">
+        <article id="topo-local-hub" class="topo-local-card ${isLocalSelected ? "is-selected" : ""}" data-select-local="1" data-drag-key="local">
           <div class="topo-peer-head">
-            <span class="topo-node-role">本机端点</span>
-            <span class="tag ${appState.mode === "stopped" ? "tag-warn" : "tag-ok"}">${appState.mode === "stopped" ? "离线" : "在线"}</span>
+            <div class="topo-peer-name-group">
+              <strong class="topo-node-title" data-tooltip="${escapeHtml(localName)}" data-tooltip-overflow="1">${escapeHtml(localName)}</strong>
+              <span class="mini-chip">本机端点</span>
+            </div>
+            <span class="tag ${isRunning ? "tag-ok" : "tag-warn"}"><span class="status-dot"></span>${isRunning ? "在线" : "离线"}</span>
           </div>
-          <div class="topo-node-title" data-tooltip="${escapeHtml(localName)}" data-tooltip-overflow="1">${escapeHtml(localName)}</div>
-          <div class="topo-node-kv">
-            <span data-tooltip="物理出口接口与IP地址">Underlay: ${escapeHtml(nicName)} ${escapeHtml(nicV4)}</span>
-            <span>Listen: ${escapeHtml(bindText)}</span>
-            <span data-tooltip="${escapeHtml(localUlaDisplay)}" data-tooltip-mono="1" data-tooltip-overflow="1">ULA: ${escapeHtml(localUlaDisplay)}</span>
-            <span data-tooltip="本地透明接入平面">Ingress: ${escapeHtml(ingressMode)}</span>
+          ${localAddrChipsHtml}
+          <div class="topo-kv-list">
+            <div class="topo-kv-row">
+              <span class="topo-kv-label">物理监听</span>
+              <div class="topo-kv-val">
+                <code class="mini-chip mono-chip">${escapeHtml(nicName)}</code>
+                ${listenValHtml}
+              </div>
+            </div>
+            <div class="topo-kv-row">
+              <span class="topo-kv-label">本地接入</span>
+              <div class="topo-kv-val">
+                ${vd?.active ? `<code class="mini-chip mono-chip" data-tooltip="RFC 4193纯IPv6虚拟网卡">${escapeHtml(vd.interface_name || "TUN")}</code>` : ""}
+                ${ingressValHtml}
+              </div>
+            </div>
           </div>
           <span id="topo-hub-port" class="topo-port-dot topo-port-right ${totalOnline > 0 ? "is-direct" : "is-idle"}"></span>
         </article>
@@ -878,7 +965,7 @@
                 ? "is-relay"
                 : "is-idle";
 
-            let roleTag = `<span class="mini-chip">Peer</span>`;
+            let roleTag = `<span class="mini-chip">对等节点</span>`;
             if (m.role === "inbound") {
               roleTag = `<span class="mini-chip" data-tooltip="对端主动连入并经MeshSync上报身份">入站对端</span>`;
             } else if (m.role === "discovered") {
@@ -891,11 +978,12 @@
                 : formatPathBadge(m.path_kind, m.connected);
 
             const addrInfo = formatTransportAddr(m.selected_addr);
-            const underlayText = m.role === "discovered"
-              ? "尚未直连，可一键固化入组"
-              : addrInfo.isEmpty
-              ? `PubKey: ${shortId(m.peer_id)}`
-              : `Underlay: ${addrInfo.display}`;
+            const underlayHtml =
+              m.role === "discovered"
+                ? `<span>尚未直连，可一键固化入组</span>`
+                : addrInfo.isEmpty
+                ? `<button type="button" class="kv-copy-btn" data-copy-val="${escapeHtml(m.peer_id)}" data-copy-label="节点公钥" data-tooltip="点击复制完整节点公钥">公钥 ${escapeHtml(shortId(m.peer_id))}</button>`
+                : `<button type="button" class="kv-copy-btn" data-copy-val="${escapeHtml(addrInfo.full)}" data-copy-label="对端传输端点" data-tooltip="点击复制对端传输端点">${escapeHtml(addrInfo.display)}</button>`;
             const metricHtml = m.connected
               ? `<span class="peer-metric-line"><span>RTT ${m.rtt_ms != null ? `${m.rtt_ms.toFixed(1)}ms` : "-"}</span><span class="peer-metric-sep">|</span><span class="rate-pair">${iconSvg("arrow-up", "xs")}<span>${m.tx_mbps.toFixed(2)}</span></span><span class="rate-pair">${iconSvg("arrow-down", "xs")}<span>${m.rx_mbps.toFixed(2)} Mbps</span></span></span>`
               : m.forward_count || m.route_count
@@ -905,7 +993,8 @@
             return `
               <article class="topo-peer-card ${isPeerSel ? "is-selected" : ""}"
                 data-topo-peer="${escapeHtml(m.alias)}"
-                data-topo-net="${escapeHtml(net.id)}">
+                data-topo-net="${escapeHtml(net.id)}"
+                data-drag-key="peer:${escapeHtml(net.id)}:${escapeHtml(m.alias)}">
                 <span class="topo-port-dot topo-port-left ${portCls}"
                   data-peer-port="${escapeHtml(net.id)}::${escapeHtml(m.alias)}"
                   data-link-connected="${m.connected ? "1" : "0"}"
@@ -922,12 +1011,12 @@
                   <button type="button" class="domain-chip" data-copy-domain="${escapeHtml(m.domain)}" data-tooltip="点击复制虚拟FQDN">${escapeHtml(m.domain)}</button>
                   ${
                     m.ula_ipv6
-                      ? `<code class="mini-chip mono-chip" data-tooltip="RFC 4193虚拟IPv6地址">${escapeHtml(m.ula_ipv6)}</code>`
+                      ? `<button type="button" class="chip-btn mono-chip" data-copy-val="${escapeHtml(m.ula_ipv6)}" data-copy-label="节点ULA地址" data-tooltip="点击复制RFC 4193虚拟IPv6地址">${escapeHtml(m.ula_ipv6)}</button>`
                       : ""
                   }
                 </div>
                 <div class="topo-peer-foot">
-                  <span data-tooltip="${escapeHtml(addrInfo.full || m.peer_id)}" data-tooltip-mono="1">${escapeHtml(underlayText)}</span>
+                  ${underlayHtml}
                   ${metricHtml}
                 </div>
               </article>
@@ -936,8 +1025,8 @@
           .join("");
 
         return `
-          <section class="topo-group-zone ${!net.enabled ? "is-disabled" : ""}">
-            <div class="topo-zone-head">
+          <section class="topo-group-zone ${!net.enabled ? "is-disabled" : ""}" data-drag-key="group:${escapeHtml(net.id)}">
+            <div class="topo-zone-head" data-group-drag-handle="1">
               <div class="topo-zone-title-wrap">
                 <span class="topo-zone-name">${escapeHtml(net.name)}</span>
                 <code class="mini-chip mono-chip">${escapeHtml(net.id)}</code>
@@ -962,8 +1051,10 @@
     $("topo-nodes-layer").innerHTML =
       hubHtml + `<div class="topo-spacer-col"></div><div class="topo-groups-col">${groupsHtml}</div>`;
 
+    applyStoredTopoOffsets();
     renderTopologyInspector(networks, localName, bindText, vd);
     ensureTopologyResizeObserver();
+    ensureTopologyDragAndPan();
     drawTopologySvgLinks();
     requestAnimationFrame(drawTopologySvgLinks);
   }
@@ -1048,6 +1139,152 @@
         <button type="button" class="btn btn-danger-outline btn-xs" data-qp-delete="${escapeHtml(member.alias)}">移除</button>
       </div>
     `;
+  }
+
+  function applyStoredTopoOffsets() {
+    const layer = $("topo-nodes-layer");
+    const resetBtn = $("btn-topo-reset-layout");
+    if (!layer) return;
+    let hasAnyOffset = false;
+    layer.querySelectorAll("[data-drag-key]").forEach((el) => {
+      const key = el.dataset.dragKey;
+      const off = key ? appState.topoOffsets[key] : null;
+      if (off && (Math.abs(off.x) > 0.5 || Math.abs(off.y) > 0.5)) {
+        hasAnyOffset = true;
+        el.style.transform = `translate3d(${Math.round(off.x)}px, ${Math.round(off.y)}px, 0)`;
+      } else {
+        el.style.transform = "";
+      }
+    });
+    if (resetBtn) {
+      resetBtn.classList.toggle("hidden", !hasAnyOffset);
+    }
+  }
+
+  function ensureTopologyDragAndPan() {
+    if (appState.topoInteractionReady) return;
+    const scrollBox = $("topo-canvas-scroll");
+    if (!scrollBox) return;
+    appState.topoInteractionReady = true;
+
+    const resetBtn = $("btn-topo-reset-layout");
+    if (resetBtn) {
+      resetBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        appState.topoOffsets = {};
+        applyStoredTopoOffsets();
+        requestAnimationFrame(drawTopologySvgLinks);
+      });
+    }
+
+    let rafId = 0;
+    const scheduleLinkRedraw = () => {
+      if (rafId) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
+        drawTopologySvgLinks();
+      });
+    };
+
+    scrollBox.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0) return;
+      if (e.target.closest("button, a, input, select, textarea")) return;
+
+      const sel = window.getSelection && window.getSelection();
+      if (sel && sel.rangeCount > 0) sel.removeAllRanges();
+
+      //优先匹配节点卡片；若点在网络组头部区域则整体拖拽该Overlay网络组容器
+      let dragEl = e.target.closest(".topo-local-card, .topo-peer-card");
+      if (!dragEl && e.target.closest("[data-group-drag-handle]")) {
+        dragEl = e.target.closest(".topo-group-zone");
+      }
+
+      if (dragEl && dragEl.dataset.dragKey) {
+        const key = dragEl.dataset.dragKey;
+        const base = appState.topoOffsets[key] || { x: 0, y: 0 };
+        appState.activeTopoDrag = {
+          mode: "node",
+          pointerId: e.pointerId,
+          el: dragEl,
+          key,
+          startX: e.clientX,
+          startY: e.clientY,
+          baseX: base.x,
+          baseY: base.y,
+          moved: false,
+        };
+        return;
+      }
+
+      //点击空白点阵背景拖动时平滑平移拓扑画布视口
+      appState.activeTopoDrag = {
+        mode: "pan",
+        pointerId: e.pointerId,
+        startX: e.clientX,
+        startY: e.clientY,
+        baseScrollLeft: scrollBox.scrollLeft,
+        baseScrollTop: scrollBox.scrollTop,
+        moved: false,
+      };
+    });
+
+    window.addEventListener("pointermove", (e) => {
+      const drag = appState.activeTopoDrag;
+      if (!drag || e.pointerId !== drag.pointerId) return;
+      const dx = e.clientX - drag.startX;
+      const dy = e.clientY - drag.startY;
+
+      if (!drag.moved && Math.hypot(dx, dy) < 4) return;
+
+      if (!drag.moved) {
+        drag.moved = true;
+        hideTooltip();
+        const sel = window.getSelection && window.getSelection();
+        if (sel && sel.rangeCount > 0) sel.removeAllRanges();
+        if (drag.mode === "node" && drag.el) {
+          drag.el.classList.add("is-dragging");
+        } else {
+          scrollBox.classList.add("is-panning");
+        }
+      }
+
+      e.preventDefault();
+      if (drag.mode === "node" && drag.el) {
+        const nx = Math.max(-220, Math.min(480, drag.baseX + dx));
+        const ny = Math.max(-260, Math.min(420, drag.baseY + dy));
+        appState.topoOffsets[drag.key] = { x: nx, y: ny };
+        drag.el.style.transform = `translate3d(${Math.round(nx)}px, ${Math.round(ny)}px, 0)`;
+        scheduleLinkRedraw();
+      } else if (drag.mode === "pan") {
+        scrollBox.scrollLeft = drag.baseScrollLeft - dx;
+        scrollBox.scrollTop = drag.baseScrollTop - dy;
+        scheduleLinkRedraw();
+      }
+    });
+
+    const finishDrag = (e) => {
+      const drag = appState.activeTopoDrag;
+      if (!drag || (e && e.pointerId !== undefined && e.pointerId !== drag.pointerId)) return;
+      appState.activeTopoDrag = null;
+      scrollBox.classList.remove("is-panning");
+      if (drag.el) {
+        drag.el.classList.remove("is-dragging");
+      }
+      if (drag.moved) {
+        appState.suppressNextTopoClick = true;
+        setTimeout(() => {
+          appState.suppressNextTopoClick = false;
+        }, 80);
+        const resetBtnEl = $("btn-topo-reset-layout");
+        if (resetBtnEl && drag.mode === "node") {
+          resetBtnEl.classList.remove("hidden");
+        }
+        scheduleLinkRedraw();
+      }
+    };
+
+    window.addEventListener("pointerup", finishDrag);
+    window.addEventListener("pointercancel", finishDrag);
   }
 
   function ensureTopologyResizeObserver() {
@@ -1615,7 +1852,7 @@
       error: "",
     };
 
-    const curVer = normalizeVer(u.current_version || appState.version || "0.1.10");
+    const curVer = normalizeVer(u.current_version || appState.version || "0.1.11");
     const curSem = parseSemver(curVer);
     const repo = u.repo || appState.config?.update?.repo || "Xy718/xlink";
     const repoTextEl = $("upd-repo-text");
@@ -2480,8 +2717,26 @@
       openNetworkModal("create", targetNet);
     });
 
+    //全局data-copy-val一键复制(覆盖顶栏摘要条地址与拓扑卡片内所有端点芯片)
+    document.addEventListener("click", (e) => {
+      const copyEl = e.target.closest("[data-copy-val]");
+      if (!copyEl) return;
+      const val = copyEl.dataset.copyVal;
+      if (!val) return;
+      e.stopPropagation();
+      copyText(val, copyEl.dataset.copyLabel || "地址");
+    });
+
     //首页拓扑画布与底栏检查器事件代理
     $("topo-nodes-layer").addEventListener("click", (e) => {
+      if (appState.suppressNextTopoClick) {
+        appState.suppressNextTopoClick = false;
+        return;
+      }
+      const copyBtn = e.target.closest("[data-copy-val]");
+      if (copyBtn) {
+        return;
+      }
       const domainBtn = e.target.closest("[data-copy-domain]");
       if (domainBtn) {
         e.stopPropagation();
@@ -3228,7 +3483,12 @@
       }
 
       const tokVal = $("set-auth-token").value.trim();
-      nextCfg.security.token = tokVal || null;
+      if (!tokVal) {
+        showToast("共享鉴权密钥不能为空，请填写或点击随机生成");
+        $("set-auth-token").focus();
+        return;
+      }
+      nextCfg.security.token = tokVal;
       nextCfg.security.allow_subnets = splitCsvOrLines($("set-allow-subnets").value);
       nextCfg.security.allow_peers = splitCsvOrLines($("set-allow-peers").value);
 

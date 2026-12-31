@@ -13,7 +13,7 @@
       <div class="brand-group">
         <div class="brand-mark" aria-hidden="true">X</div>
         <span class="brand-title">Xlink</span>
-        <button type="button" id="btn-open-update" class="version-badge" data-tooltip="查看版本与检查更新" data-tooltip-pos="bottom"><span>v0.1.10</span></button>
+        <button type="button" id="btn-open-update" class="version-badge" data-tooltip="查看版本与检查更新" data-tooltip-pos="bottom"><span>v0.1.11</span></button>
         <span id="mode-badge" class="status-pill pill-neutral">初始化中</span>
         <code id="daemon-pid-badge" class="mini-chip mono-chip hidden"></code>
       </div>
@@ -139,9 +139,12 @@
             <!--拓扑图例与交互画布-->
             <div id="topo-canvas-scroll" class="topo-canvas-scroll">
               <div class="topo-legend-bar">
-                <span class="legend-item"><i class="legend-line is-direct"></i><span>QUIC P2P直连</span><code class="mini-chip mono-chip">DIRECT</code></span>
-                <span class="legend-item"><i class="legend-line is-relay"></i><span>中继转发隧道</span><code class="mini-chip mono-chip">RELAY</code></span>
-                <span class="legend-item"><i class="legend-line is-idle"></i><span>待握手或同组发现</span><code class="mini-chip mono-chip">IDLE</code></span>
+                <div class="topo-legend-items">
+                  <span class="legend-item"><i class="legend-line is-direct"></i><span>QUIC P2P直连</span><code class="mini-chip mono-chip">DIRECT</code></span>
+                  <span class="legend-item"><i class="legend-line is-relay"></i><span>中继转发隧道</span><code class="mini-chip mono-chip">RELAY</code></span>
+                  <span class="legend-item"><i class="legend-line is-idle"></i><span>待握手或同组发现</span><code class="mini-chip mono-chip">IDLE</code></span>
+                </div>
+                <button type="button" id="btn-topo-reset-layout" class="chip-btn hidden" data-tooltip="恢复拓扑节点默认对齐位置"><span data-icon="refresh" data-icon-size="xs"></span><span>重置布局</span></button>
               </div>
 
               <div id="topo-stage-inner" class="topo-stage-inner">
@@ -432,7 +435,7 @@
                 <div class="version-setting-bar">
                   <div class="version-setting-meta">
                     <span class="card-label">当前程序版本</span>
-                    <code id="set-current-version">v0.1.10</code>
+                    <code id="set-current-version">v0.1.11</code>
                     <span id="set-update-hint" class="tag hidden">发现新版本</span>
                   </div>
                   <button type="button" id="btn-settings-open-update" class="btn btn-secondary btn-sm">检查更新</button>
@@ -472,7 +475,7 @@
                 <div class="field">
                   <label for="set-auth-token"><span>共享鉴权密钥</span><code class="label-code">PSK Token</code></label>
                   <div class="input-action-row">
-                    <input id="set-auth-token" type="password" placeholder="两端填写相同密钥完成BLAKE3双向校验" />
+                    <input id="set-auth-token" type="password" placeholder="首次启动自动生成随机密钥，多端使用邀请码或相同密钥互联" required />
                     <button type="button" id="btn-toggle-token-vis" class="btn btn-secondary btn-sm">显示</button>
                     <button type="button" id="btn-gen-token" class="btn btn-secondary btn-sm">随机生成</button>
                   </div>
@@ -560,9 +563,9 @@
           <div class="update-summary-meta">
             <div class="update-ver-line">
               <span class="card-label">当前版本</span>
-              <code id="upd-cur-ver" class="ver-pill">v0.1.10</code>
+              <code id="upd-cur-ver" class="ver-pill">v0.1.11</code>
               <span id="upd-arrow" class="ver-arrow hidden" data-icon="arrow-right" data-icon-size="xs"></span>
-              <code id="upd-target-ver" class="ver-pill ver-pill-new hidden">v0.1.10</code>
+              <code id="upd-target-ver" class="ver-pill ver-pill-new hidden">v0.1.11</code>
               <span id="upd-behind-tag" class="tag tag-ok hidden"></span>
               <span id="upd-checked-chip" class="mini-chip hidden"></span>
             </div>
