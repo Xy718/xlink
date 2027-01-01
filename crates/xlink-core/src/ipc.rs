@@ -121,7 +121,8 @@ pub struct DaemonController {
 }
 
 struct ManagedDaemonState {
-    runtime: Arc<XlinkRuntime>,
+    runtime: Option<Arc<XlinkRuntime>>,
+    fallback_config: XlinkConfig,
     config_path: Option<PathBuf>,
     update_override: Option<crate::config::UpdateSection>,
 }
@@ -132,7 +133,8 @@ impl DaemonController {
         config_path: Option<PathBuf>,
     ) -> (Arc<Self>, watch::Receiver<bool>) {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let updater = XlinkUpdater::new(runtime.config().update.clone());
+        let initial_cfg = runtime.config().clone();
+        let updater = XlinkUpdater::new(initial_cfg.update.clone());
         let shutdown_for_upd = shutdown_tx.clone();
         updater.set_shutdown_hook(Arc::new(move || {
             let _ = shutdown_for_upd.send(true);
@@ -141,7 +143,8 @@ impl DaemonController {
 
         let ctrl = Arc::new(Self {
             inner: RwLock::new(ManagedDaemonState {
-                runtime,
+                runtime: Some(runtime),
+                fallback_config: initial_cfg,
                 config_path,
                 update_override: None,
             }),
@@ -158,11 +161,15 @@ impl DaemonController {
 
     pub async fn effective_config(&self) -> XlinkConfig {
         let guard = self.inner.read().await;
+        let mut base = guard
+            .runtime
+            .as_ref()
+            .map(|rt| rt.config().clone())
+            .unwrap_or_else(|| guard.fallback_config.clone());
         if let Some(ref u) = guard.update_override {
-            guard.runtime.with_updated_update_section(u.clone())
-        } else {
-            guard.runtime.config().clone()
+            base.update = u.clone();
         }
+        base
     }
 
     /// Updates GitHub repository / token credentials in-place without dropping active QUIC tunnels.
@@ -176,11 +183,14 @@ impl DaemonController {
             return Ok(());
         }
         let mut guard = self.inner.write().await;
-        let mut cfg = if let Some(ref u) = guard.update_override {
-            guard.runtime.with_updated_update_section(u.clone())
-        } else {
-            guard.runtime.config().clone()
-        };
+        let mut cfg = guard
+            .runtime
+            .as_ref()
+            .map(|rt| rt.config().clone())
+            .unwrap_or_else(|| guard.fallback_config.clone());
+        if let Some(ref u) = guard.update_override {
+            cfg.update = u.clone();
+        }
 
         if clear_token {
             cfg.update.github_token = None;
@@ -206,6 +216,7 @@ impl DaemonController {
         }
         self.updater.sync_update_config(cfg.update.clone());
         self.updater.invalidate_gh_cache();
+        guard.fallback_config.update = cfg.update.clone();
         guard.update_override = Some(cfg.update);
         Ok(())
     }
@@ -219,11 +230,19 @@ impl DaemonController {
                 if *shutdown_rx.borrow() {
                     break;
                 }
-                let notify = controller.runtime().await.roam_rebind_notify();
+                let Some(notify) = controller
+                    .try_runtime()
+                    .await
+                    .map(|rt| rt.roam_rebind_notify())
+                else {
+                    tokio::select! {
+                        _ = shutdown_rx.changed() => break,
+                        _ = tokio::time::sleep(Duration::from_millis(500)) => continue,
+                    }
+                };
                 tokio::select! {
                     _ = shutdown_rx.changed() => break,
                     _ = notify.notified() => {
-                        // Debounce briefly so DHCP / IPv6 SLAAC settles before rebinding sockets
                         tokio::time::sleep(Duration::from_millis(1200)).await;
                         if *shutdown_rx.borrow() {
                             break;
@@ -238,8 +257,21 @@ impl DaemonController {
         });
     }
 
-    pub async fn runtime(&self) -> Arc<XlinkRuntime> {
+    async fn try_runtime(&self) -> Option<Arc<XlinkRuntime>> {
         self.inner.read().await.runtime.clone()
+    }
+
+    pub async fn runtime(&self) -> Arc<XlinkRuntime> {
+        if let Some(rt) = self.inner.read().await.runtime.clone() {
+            return rt;
+        }
+        let mut guard = self.inner.write().await;
+        if let Some(rt) = guard.runtime.clone() {
+            return rt;
+        }
+        let standby = boot_standby_loopback_runtime(&guard.fallback_config).await;
+        guard.runtime = Some(standby.clone());
+        standby
     }
 
     pub async fn config_path(&self) -> Option<PathBuf> {
@@ -248,53 +280,199 @@ impl DaemonController {
 
     pub async fn apply_config(&self, next_cfg: XlinkConfig, save_to_disk: bool) -> Result<()> {
         let mut guard = self.inner.write().await;
-        if save_to_disk && let Some(ref path) = guard.config_path {
-            next_cfg.save(path)?;
+        let prev_cfg = guard
+            .runtime
+            .as_ref()
+            .map(|rt| rt.config().clone())
+            .unwrap_or_else(|| guard.fallback_config.clone());
+
+        //1.无损快速路径:底层QUIC监听与STUN/DHT/Relay策略未变时，复用存活PeerPool原地更新拓扑与外围端口
+        if let Some(existing_rt) = guard.runtime.as_ref()
+            && prev_cfg.node.same_transport_binding(&next_cfg.node)
+        {
+            let local_id = existing_rt.pool.node_id();
+            let next_models = XlinkRuntime::prepare_topology_models(local_id, &next_cfg)?;
+            let prev_models = XlinkRuntime::prepare_topology_models(local_id, &prev_cfg)?;
+
+            let old_rt = guard.runtime.take().expect("checked Some");
+            let pool = old_rt.pool.clone();
+            let current_nic = pool.physical_nic_snapshot();
+            old_rt.abort_outer_ingress_only().await;
+            drop(old_rt);
+
+            pool.reconfigure_topology(
+                next_models.node_name.clone(),
+                next_models.acl.clone(),
+                next_models.outbound_token.clone(),
+                next_models.effective_nets.clone(),
+                &next_cfg.peers,
+                next_models.resolved_peers.clone(),
+                next_models.ula_plan.clone(),
+            )
+            .await;
+
+            match XlinkRuntime::boot_around_pool(
+                next_cfg.clone(),
+                pool.clone(),
+                next_models,
+                current_nic.clone(),
+            )
+            .await
+            {
+                Ok(fresh) => {
+                    if save_to_disk && let Some(ref path) = guard.config_path {
+                        if let Err(save_err) = next_cfg.save(path) {
+                            //磁盘落盘失败时回滚内存运行态，确保磁盘与内存一致
+                            fresh.abort_outer_ingress_only().await;
+                            drop(fresh);
+                            pool.reconfigure_topology(
+                                prev_models.node_name.clone(),
+                                prev_models.acl.clone(),
+                                prev_models.outbound_token.clone(),
+                                prev_models.effective_nets.clone(),
+                                &prev_cfg.peers,
+                                prev_models.resolved_peers.clone(),
+                                prev_models.ula_plan.clone(),
+                            )
+                            .await;
+                            if let Ok(restored) = XlinkRuntime::boot_around_pool(
+                                prev_cfg.clone(),
+                                pool,
+                                prev_models,
+                                current_nic,
+                            )
+                            .await
+                            {
+                                guard.runtime = Some(Arc::new(restored));
+                            }
+                            return Err(save_err);
+                        }
+                    }
+                    self.updater.sync_update_config(next_cfg.update.clone());
+                    guard.update_override = None;
+                    guard.fallback_config = next_cfg;
+                    fresh.pool.record_event(
+                        "info",
+                        "config",
+                        "配置已原地无损热更新，既有P2P直连隧道保持不断线",
+                    );
+                    guard.runtime = Some(Arc::new(fresh));
+                    return Ok(());
+                }
+                Err(bind_err) => {
+                    //新端口映射或网关端口冲突时立即回滚至旧接入规则，保持既有P2P隧道与网关不断服
+                    pool.reconfigure_topology(
+                        prev_models.node_name.clone(),
+                        prev_models.acl.clone(),
+                        prev_models.outbound_token.clone(),
+                        prev_models.effective_nets.clone(),
+                        &prev_cfg.peers,
+                        prev_models.resolved_peers.clone(),
+                        prev_models.ula_plan.clone(),
+                    )
+                    .await;
+                    let recovered = match XlinkRuntime::boot_around_pool(
+                        prev_cfg.clone(),
+                        pool,
+                        prev_models,
+                        current_nic,
+                    )
+                    .await
+                    {
+                        Ok(rt) => Arc::new(rt),
+                        Err(_) => boot_standby_loopback_runtime(&prev_cfg).await,
+                    };
+                    guard.runtime = Some(recovered);
+                    return Err(bind_err);
+                }
+            }
         }
-        self.updater.sync_update_config(next_cfg.update.clone());
-        guard.update_override = None;
 
-        let prior_events = guard.runtime.pool.recent_events();
-        // Shut down existing sockets first so fixed bind_port (e.g. 19820) and SOCKS5 port (1080)
-        // can be cleanly rebound immediately without EADDRINUSE.
-        guard.runtime.abort_all().await;
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        //2.全量端点重绑路径:在关闭并彻底析构旧XlinkRuntime释放UDP端口后绑定新端点，失败自动回滚
+        if let Some(existing_rt) = guard.runtime.as_ref() {
+            let _ = XlinkRuntime::prepare_topology_models(existing_rt.pool.node_id(), &next_cfg)?;
+        }
+        let prior_events = guard
+            .runtime
+            .as_ref()
+            .map(|rt| rt.pool.recent_events())
+            .unwrap_or_default();
 
-        let fresh = Arc::new(XlinkRuntime::start(next_cfg).await?);
-        fresh.pool.restore_events(&prior_events);
-        guard.runtime = fresh;
-        Ok(())
+        teardown_and_wait_socket_release(&mut guard.runtime).await;
+
+        match XlinkRuntime::start(next_cfg.clone()).await {
+            Ok(fresh) => {
+                if save_to_disk && let Some(ref path) = guard.config_path {
+                    if let Err(save_err) = next_cfg.save(path) {
+                        fresh.abort_all().await;
+                        drop(fresh);
+                        let recovered = recover_or_standby_runtime(&prev_cfg, &prior_events).await;
+                        guard.runtime = Some(recovered);
+                        return Err(save_err);
+                    }
+                }
+                self.updater.sync_update_config(next_cfg.update.clone());
+                guard.update_override = None;
+                guard.fallback_config = next_cfg;
+                fresh.pool.restore_events(&prior_events);
+                fresh
+                    .pool
+                    .record_event("info", "config", "底层QUIC端点与网络配置已完成热重绑");
+                guard.runtime = Some(Arc::new(fresh));
+                Ok(())
+            }
+            Err(start_err) => {
+                let recovered = recover_or_standby_runtime(&prev_cfg, &prior_events).await;
+                guard.runtime = Some(recovered);
+                Err(start_err)
+            }
+        }
     }
 
     /// Rebinds the QUIC endpoint and STUN NAT mapping onto the newly active physical NIC IP.
     pub async fn rebind_for_network_roam(&self) -> Result<()> {
         let mut guard = self.inner.write().await;
-        let cfg = if let Some(ref u) = guard.update_override {
-            guard.runtime.with_updated_update_section(u.clone())
-        } else {
-            guard.runtime.config().clone()
-        };
-        let prior_events = guard.runtime.pool.recent_events();
+        let mut cfg = guard
+            .runtime
+            .as_ref()
+            .map(|rt| rt.config().clone())
+            .unwrap_or_else(|| guard.fallback_config.clone());
+        if let Some(ref u) = guard.update_override {
+            cfg.update = u.clone();
+        }
+        let prior_events = guard
+            .runtime
+            .as_ref()
+            .map(|rt| rt.pool.recent_events())
+            .unwrap_or_default();
 
         tracing::info!("Rebinding xlink QUIC endpoint after physical NIC / IP roaming change");
-        guard.runtime.abort_all().await;
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        teardown_and_wait_socket_release(&mut guard.runtime).await;
 
-        let fresh = Arc::new(XlinkRuntime::start(cfg).await?);
-        fresh.pool.restore_events(&prior_events);
-        let nic = fresh.pool.physical_nic_snapshot();
-        fresh.pool.record_event(
-            "info",
-            "roam",
-            format!(
-                "网卡IP变更自愈完成: 已重绑至 {:?} (IPv4: {:?}, IPv6: {:?}) 并刷新公网寻址坐标",
-                nic.interface_name.as_deref().unwrap_or("default"),
-                nic.ipv4,
-                nic.ipv6
-            ),
-        );
-        guard.runtime = fresh;
-        Ok(())
+        match XlinkRuntime::start(cfg.clone()).await {
+            Ok(fresh) => {
+                fresh.pool.restore_events(&prior_events);
+                let nic = fresh.pool.physical_nic_snapshot();
+                fresh.pool.record_event(
+                    "info",
+                    "roam",
+                    format!(
+                        "网卡IP变更自愈完成: 已重绑至 {:?} (IPv4: {:?}, IPv6: {:?}) 并刷新公网寻址坐标",
+                        nic.interface_name.as_deref().unwrap_or("default"),
+                        nic.ipv4,
+                        nic.ipv6
+                    ),
+                );
+                guard.fallback_config = cfg;
+                guard.runtime = Some(Arc::new(fresh));
+                Ok(())
+            }
+            Err(err) => {
+                let recovered = recover_or_standby_runtime(&cfg, &prior_events).await;
+                guard.runtime = Some(recovered);
+                Err(err)
+            }
+        }
     }
 
     pub fn request_shutdown(&self) {
@@ -303,8 +481,74 @@ impl DaemonController {
 
     pub async fn shutdown_all(&self) {
         self.request_shutdown();
-        self.inner.read().await.runtime.abort_all().await;
+        let mut guard = self.inner.write().await;
+        teardown_and_wait_socket_release(&mut guard.runtime).await;
     }
+}
+
+///停止旧运行态、等待所有引用归零并向内核实测验证原固定UDP端口已可重新独占绑定
+async fn teardown_and_wait_socket_release(slot: &mut Option<Arc<XlinkRuntime>>) {
+    let Some(old_rt) = slot.take() else {
+        return;
+    };
+    let prior_bound: Vec<SocketAddr> = old_rt.pool.endpoint().bound_sockets();
+    let weak_rt = Arc::downgrade(&old_rt);
+    let weak_pool = Arc::downgrade(&old_rt.pool);
+    old_rt.abort_all().await;
+    drop(old_rt);
+
+    for _ in 0..200 {
+        if weak_rt.strong_count() == 0 && weak_pool.strong_count() == 0 {
+            break;
+        }
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    for addr in prior_bound {
+        if addr.port() == 0 {
+            continue;
+        }
+        for _ in 0..150 {
+            if let Ok(probe) = std::net::UdpSocket::bind(addr) {
+                drop(probe);
+                break;
+            }
+            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    }
+}
+
+async fn recover_or_standby_runtime(
+    fallback_cfg: &XlinkConfig,
+    prior_events: &[crate::pool::DiagEvent],
+) -> Arc<XlinkRuntime> {
+    if let Ok(rt) = XlinkRuntime::start(fallback_cfg.clone()).await {
+        rt.pool.restore_events(prior_events);
+        return Arc::new(rt);
+    }
+    let standby = boot_standby_loopback_runtime(fallback_cfg).await;
+    standby.pool.restore_events(prior_events);
+    standby
+}
+
+async fn boot_standby_loopback_runtime(reference_cfg: &XlinkConfig) -> Arc<XlinkRuntime> {
+    let mut safe_cfg = reference_cfg.clone();
+    safe_cfg.node.loopback_only = true;
+    safe_cfg.node.bind_port = 0;
+    safe_cfg.node.bypass_vpn = false;
+    safe_cfg.node.enable_dht = false;
+    safe_cfg.node.enable_pkarr_https = false;
+    safe_cfg.node.auto_connect = false;
+    safe_cfg.node.relay_mode = crate::config::RelayStrategy::Disabled;
+    safe_cfg.socks5 = None;
+    safe_cfg.virtual_dns.enabled = false;
+    safe_cfg.peers.clear();
+    let rt = XlinkRuntime::start(safe_cfg)
+        .await
+        .expect("loopback ephemeral standby runtime must bind");
+    Arc::new(rt)
 }
 
 pub async fn start_ipc_server(

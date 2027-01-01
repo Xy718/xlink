@@ -188,6 +188,7 @@ impl GuiAppState {
         } = std::mem::replace(&mut *guard, EngineMode::Uninitialized)
         {
             ipc_task.abort();
+            let _ = ipc_task.await;
             let _ = fs::remove_file(&ipc_path);
             let cfg = controller.effective_config().await;
             controller.shutdown_all().await;
@@ -374,6 +375,7 @@ impl GuiAppState {
                 config_path,
             } => {
                 ipc_task.abort();
+                let _ = ipc_task.await;
                 let _ = fs::remove_file(&ipc_path);
                 let cfg = controller.effective_config().await;
                 controller.shutdown_all().await;
@@ -450,16 +452,9 @@ impl GuiAppState {
                     _ => return Err("后台服务返回了非预期的IPC响应".to_string()),
                 }
             }
-            EngineMode::Embedded {
-                controller,
-                config_path,
-                ..
-            } => {
-                next_cfg
-                    .save(config_path)
-                    .map_err(|e| format!("保存配置文件失败: {e:#}"))?;
+            EngineMode::Embedded { controller, .. } => {
                 controller
-                    .apply_config(next_cfg, false)
+                    .apply_config(next_cfg, true)
                     .await
                     .map_err(|e| format!("热重载内嵌引擎失败: {e:#}"))?;
             }

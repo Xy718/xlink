@@ -805,3 +805,226 @@ async fn high_latency_relay_prevents_nf_conntrack_premature_poisoning_and_single
     );
     assert_eq!(sym_link.remote_addr, SocketAddr::V4(nf_wan_v4));
 }
+
+///回归测试:固定非零UDP端口(模拟默认19820)下的无损Overlay网络组热更新、端口冲突自动回滚以及底层QUIC端点连续热重绑(零os error 48)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fixed_port_hot_reload_zero_drop_and_full_rebind_regression() {
+    use xlink_core::{
+        XlinkRuntime,
+        config::{OverlayNetworkConfig, PeerConfig, RelayStrategy, Socks5Section, XlinkConfig},
+        ipc::DaemonController,
+    };
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "xlink_hot_reload_reg_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    //先向内核申请两个空闲的固定非零UDP端口，释放后作为双节点的固定bind_port(模拟真实19820固定端口)
+    let fixed_port_a = {
+        let s = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        s.local_addr().unwrap().port()
+    };
+    let fixed_port_b = {
+        let s = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        s.local_addr().unwrap().port()
+    };
+
+    let mut cfg_b = XlinkConfig::default();
+    cfg_b.node.name = Some("office-mac".to_string());
+    cfg_b.node.key_file = Some(tmp_dir.join("b.key"));
+    cfg_b.node.loopback_only = true;
+    cfg_b.node.bypass_vpn = false;
+    cfg_b.node.enable_dht = false;
+    cfg_b.node.enable_pkarr_https = false;
+    cfg_b.node.auto_connect = false;
+    cfg_b.node.relay_mode = RelayStrategy::Disabled;
+    cfg_b.node.bind_port = fixed_port_b;
+    cfg_b.security.token = Some("shared-global-psk-001".to_string());
+    cfg_b.virtual_dns.enabled = false;
+
+    let rt_b = Arc::new(XlinkRuntime::start(cfg_b.clone()).await.unwrap());
+    let ticket_b = rt_b.pool.ticket().encode().unwrap();
+    let (ctrl_b, _rx_b) = DaemonController::new(rt_b, Some(tmp_dir.join("b.toml")));
+
+    let cfg_a_path = tmp_dir.join("a.toml");
+    let mut cfg_a = XlinkConfig::default();
+    cfg_a.node.name = Some("macbook-pro".to_string());
+    cfg_a.node.key_file = Some(tmp_dir.join("a.key"));
+    cfg_a.node.loopback_only = true;
+    cfg_a.node.bypass_vpn = false;
+    cfg_a.node.enable_dht = false;
+    cfg_a.node.enable_pkarr_https = false;
+    cfg_a.node.auto_connect = false;
+    cfg_a.node.relay_mode = RelayStrategy::Disabled;
+    cfg_a.node.bind_port = fixed_port_a;
+    cfg_a.security.token = Some("shared-global-psk-001".to_string());
+    cfg_a.virtual_dns.enabled = false;
+    cfg_a.socks5 = Some(Socks5Section {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        default_peer: None,
+    });
+    cfg_a.peers.insert(
+        "office-mac".to_string(),
+        PeerConfig {
+            ticket: Some(ticket_b),
+            ..Default::default()
+        },
+    );
+    cfg_a.save(&cfg_a_path).unwrap();
+
+    let rt_a = Arc::new(XlinkRuntime::start(cfg_a.clone()).await.unwrap());
+    let (ctrl_a, _rx_a) = DaemonController::new(rt_a, Some(cfg_a_path.clone()));
+
+    let peer_b_id = ctrl_a
+        .runtime()
+        .await
+        .pool
+        .resolve_or_register_peer("office-mac")
+        .unwrap();
+    let mux_before = ctrl_a
+        .runtime()
+        .await
+        .pool
+        .get_or_connect(peer_b_id)
+        .await
+        .expect("initial QUIC link must succeed");
+    assert!(mux_before.is_alive());
+
+    //1.原地无损拓扑热更新:在固定bind_port上创建新Overlay网络组qa-mesh(独立/64与独立PSK)，既有QUIC连接不得断开且不得报os error 48
+    let mut cfg_a_v2 = ctrl_a.effective_config().await;
+    cfg_a_v2.networks.insert(
+        "qa-mesh".to_string(),
+        OverlayNetworkConfig {
+            name: "研发验证组".to_string(),
+            ula_subnet: Some("fd99:1020:3040:5060::/64".to_string()),
+            token: Some("0123456789abcdef0123456789abcdef01234567".to_string()),
+            enabled: true,
+        },
+    );
+    ctrl_a
+        .apply_config(cfg_a_v2.clone(), true)
+        .await
+        .expect("adding Overlay network group on fixed bind_port must succeed without EADDRINUSE");
+
+    //同步给对端节点也热加载该Overlay网络组，验证既有ConnectionMux上的动态ACL与PSK立即生效
+    let mut cfg_b_v2 = ctrl_b.effective_config().await;
+    cfg_b_v2.networks.insert(
+        "qa-mesh".to_string(),
+        OverlayNetworkConfig {
+            name: "研发验证组".to_string(),
+            ula_subnet: Some("fd99:1020:3040:5060::/64".to_string()),
+            token: Some("0123456789abcdef0123456789abcdef01234567".to_string()),
+            enabled: true,
+        },
+    );
+    ctrl_b
+        .apply_config(cfg_b_v2, true)
+        .await
+        .expect("peer B fixed-port topology reload must also succeed");
+
+    let mux_after = ctrl_a
+        .runtime()
+        .await
+        .pool
+        .get_or_connect(peer_b_id)
+        .await
+        .expect("existing QUIC link must stay alive across topology hot-reload");
+    assert!(
+        Arc::ptr_eq(&mux_before, &mux_after),
+        "In-place topology reload must preserve existing active ConnectionMux without dropping QUIC link"
+    );
+    let rtt = mux_after
+        .ping(Some("0123456789abcdef0123456789abcdef01234567"))
+        .await
+        .expect("newly added group PSK must authenticate immediately on preserved QUIC connection");
+    assert!(rtt.as_secs_f64() < 1.0);
+
+    let st_v2 = ctrl_a.runtime().await.status().await;
+    assert!(
+        st_v2
+            .overlay_networks
+            .iter()
+            .any(|n| n.id == "qa-mesh" && n.name == "研发验证组" && n.auth_mode == "group_psk"),
+        "status report must immediately reflect newly added Overlay network group"
+    );
+
+    //2.端口冲突失败回滚保护:故意配置已被外部占用的-L转发端口，验证apply_config报错后引擎与原网关100%自动恢复且磁盘不被脏写
+    let occupied_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let occupied_port = occupied_listener.local_addr().unwrap().port();
+    let mut cfg_conflict = ctrl_a.effective_config().await;
+    cfg_conflict
+        .peers
+        .get_mut("office-mac")
+        .unwrap()
+        .forwards
+        .push(format!("tcp:127.0.0.1:{occupied_port}:127.0.0.1:22"));
+
+    let conflict_res = ctrl_a.apply_config(cfg_conflict, true).await;
+    assert!(
+        conflict_res.is_err(),
+        "conflicting forward port must return clean error"
+    );
+    drop(occupied_listener);
+
+    let disk_after_fail = XlinkConfig::load(&cfg_a_path).unwrap();
+    assert!(
+        disk_after_fail.peers["office-mac"].forwards.is_empty(),
+        "failed apply_config must not persist broken forward rule to disk"
+    );
+    let mux_after_rollback = ctrl_a
+        .runtime()
+        .await
+        .pool
+        .get_or_connect(peer_b_id)
+        .await
+        .expect("engine must remain healthy and connected after automatic rollback");
+    assert!(Arc::ptr_eq(&mux_before, &mux_after_rollback));
+    assert!(ctrl_a.runtime().await.socks5_addr.is_some());
+    drop(mux_before);
+    drop(mux_after);
+    drop(mux_after_rollback);
+
+    //3.全量底层QUIC端点重绑路径:修改底层transport参数并连续触发3次rebind_for_network_roam，验证固定端口零os error 48
+    let mut cfg_rebind = ctrl_a.effective_config().await;
+    cfg_rebind.node.clean_dns_servers = vec!["1.1.1.1".parse().unwrap()];
+    ctrl_a
+        .apply_config(cfg_rebind, true)
+        .await
+        .expect("full transport rebind on fixed bind_port must release old UDP socket first without EADDRINUSE");
+
+    for round in 1..=3 {
+        //模拟GUI后台轮询并发读取status快照
+        let snap_ctrl = ctrl_a.clone();
+        let snap_handle = tokio::spawn(async move {
+            let rt = snap_ctrl.runtime().await;
+            let _ = rt.status().await;
+        });
+        ctrl_a
+            .rebind_for_network_roam()
+            .await
+            .unwrap_or_else(|e| panic!("roaming rebind round {round} on fixed port failed: {e:#}"));
+        let _ = snap_handle.await;
+    }
+
+    let mux_rebound = ctrl_a
+        .runtime()
+        .await
+        .pool
+        .get_or_connect(peer_b_id)
+        .await
+        .expect("QUIC connection must recover cleanly after full endpoint rebinds");
+    mux_rebound
+        .ping(Some("shared-global-psk-001"))
+        .await
+        .expect("ping after full endpoint rebind must succeed");
+
+    ctrl_a.shutdown_all().await;
+    ctrl_b.shutdown_all().await;
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

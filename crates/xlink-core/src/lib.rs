@@ -20,13 +20,14 @@ use std::{
     time::Duration,
 };
 
-use anyhow::Result;
+use anyhow::{Context, Result};
+use iroh::{EndpointAddr, EndpointId, RelayUrl};
 use tokio::{sync::Notify, task::JoinHandle};
 
 use crate::{
     config::{
-        AclPolicy, PeerRouter, PortMappingRule, XlinkConfig, default_state_dir,
-        load_or_create_secret_key,
+        AclPolicy, OverlayNetworkConfig, PeerRouter, PortMappingRule, RelayStrategy, XlinkConfig,
+        default_state_dir, load_or_create_secret_key,
     },
     endpoint::bind_xlink_endpoint,
     ingress::{
@@ -36,13 +37,23 @@ use crate::{
         ula_dns::{SystemDnsRegistrationGuard, UlaPlan, spawn_ula_dns_server},
         ula_tun::spawn_ula_tun_engine,
     },
-    net_bypass::spawn_roaming_watcher,
+    net_bypass::{PhysicalInterfaceProfile, spawn_roaming_watcher},
     pool::{NodeStatusReport, PeerPool, VirtualDnsStatus},
 };
 
 struct VirtualDnsResources {
     _reg_guard: Option<SystemDnsRegistrationGuard>,
     tasks: Vec<JoinHandle<()>>,
+}
+
+pub(crate) struct PreparedTopologyModels {
+    pub node_name: String,
+    pub effective_nets: BTreeMap<String, OverlayNetworkConfig>,
+    pub resolved_peers: BTreeMap<String, EndpointAddr>,
+    pub ula_plan: Arc<UlaPlan>,
+    pub acl: AclPolicy,
+    pub router: Arc<PeerRouter>,
+    pub outbound_token: Option<String>,
 }
 
 /// High-level running instance of an `xlink` peer node (embeddable in CLI, tests, or Tauri GUI).
@@ -54,26 +65,31 @@ pub struct XlinkRuntime {
     config: XlinkConfig,
     roam_rebind_notify: Arc<Notify>,
     virtual_dns_res: StdMutex<Option<VirtualDnsResources>>,
-    tasks: Vec<JoinHandle<()>>,
+    tasks: StdMutex<Vec<JoinHandle<()>>>,
 }
 
 impl XlinkRuntime {
-    /// Boots a complete `xlink` peer daemon from `XlinkConfig`.
-    pub async fn start(cfg: XlinkConfig) -> Result<Self> {
-        let key_path = cfg
-            .node
-            .key_file
-            .clone()
-            .unwrap_or_else(|| default_state_dir().join("node.key"));
-        let secret_key = load_or_create_secret_key(&key_path)?;
+    ///在停止现有运行态之前预先校验新配置的拓扑、ULA网段、路由规则、端口映射语法与自定义中继URL
+    pub(crate) fn prepare_topology_models(
+        local_id: EndpointId,
+        cfg: &XlinkConfig,
+    ) -> Result<PreparedTopologyModels> {
+        if cfg.node.relay_mode == RelayStrategy::Custom {
+            let url_str = cfg
+                .node
+                .relay_url
+                .as_deref()
+                .context("relay_mode='custom' requires `relay_url` to be configured")?;
+            let _: RelayUrl = url_str
+                .parse()
+                .with_context(|| format!("Invalid custom relay_url '{url_str}'"))?;
+        }
+
         let node_name = cfg
             .node
             .name
             .clone()
-            .unwrap_or_else(|| format!("xlink-{}", secret_key.public().fmt_short()));
-
-        let bound = bind_xlink_endpoint(secret_key, &cfg.node).await?;
-        let initial_nic = bound.physical_nic.clone();
+            .unwrap_or_else(|| format!("xlink-{}", local_id.fmt_short()));
 
         let effective_nets = cfg.effective_networks();
         let mut resolved_peers = BTreeMap::new();
@@ -83,10 +99,16 @@ impl XlinkRuntime {
                 continue;
             }
             resolved_peers.insert(alias.clone(), pcfg.to_endpoint_addr()?);
+            for f_spec in &pcfg.forwards {
+                let _ = PortMappingRule::from_str(f_spec)?;
+            }
+            for r_spec in &pcfg.reverse_forwards {
+                let _ = PortMappingRule::from_str(r_spec)?;
+            }
         }
 
         let ula_plan = Arc::new(UlaPlan::build_multi_network(
-            bound.endpoint.id(),
+            local_id,
             &node_name,
             cfg.virtual_dns.ula_prefix.as_deref(),
             &effective_nets,
@@ -102,30 +124,70 @@ impl XlinkRuntime {
                 .as_ref()
                 .and_then(|s| s.default_peer.as_deref()),
         )?);
+        let outbound_token = cfg
+            .security
+            .token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+
+        Ok(PreparedTopologyModels {
+            node_name,
+            effective_nets,
+            resolved_peers,
+            ula_plan,
+            acl,
+            router,
+            outbound_token,
+        })
+    }
+
+    /// Boots a complete `xlink` peer daemon from `XlinkConfig`.
+    pub async fn start(cfg: XlinkConfig) -> Result<Self> {
+        let key_path = cfg
+            .node
+            .key_file
+            .clone()
+            .unwrap_or_else(|| default_state_dir().join("node.key"));
+        let secret_key = load_or_create_secret_key(&key_path)?;
+        //绑定底层套接字前先校验配置语法，避免端口重绑中途因静态规则错误半途退出
+        let _precheck = Self::prepare_topology_models(secret_key.public(), &cfg)?;
+
+        let bound = bind_xlink_endpoint(secret_key, &cfg.node).await?;
+        let initial_nic = bound.physical_nic.clone();
+        let models = Self::prepare_topology_models(bound.endpoint.id(), &cfg)?;
 
         let pool = PeerPool::new_with_networks(
-            node_name.clone(),
+            models.node_name.clone(),
             bound,
-            acl,
-            cfg.security
-                .token
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string),
-            effective_nets,
+            models.acl.clone(),
+            models.outbound_token.clone(),
+            models.effective_nets.clone(),
             &cfg.peers,
-            resolved_peers.clone(),
-            ula_plan.clone(),
+            models.resolved_peers.clone(),
+            models.ula_plan.clone(),
         );
 
-        let mut tasks = Vec::new();
+        match Self::boot_around_pool(cfg, pool.clone(), models, initial_nic).await {
+            Ok(rt) => Ok(rt),
+            Err(err) => {
+                pool.shutdown().await;
+                Err(err)
+            }
+        }
+    }
+
+    ///围绕既有存活的`Arc<PeerPool>`启动或重建外围接入网关、虚拟DNS网卡、端口转发与网卡漫游监听
+    pub(crate) async fn boot_around_pool(
+        cfg: XlinkConfig,
+        pool: Arc<PeerPool>,
+        models: PreparedTopologyModels,
+        initial_nic: PhysicalInterfaceProfile,
+    ) -> Result<Self> {
+        let mut tasks: Vec<JoinHandle<()>> = Vec::new();
         let roam_rebind_notify = Arc::new(Notify::new());
 
-        // Watch physical network roaming changes when VPN bypass is enabled.
-        // Because UDP sockets are pinned directly to the active physical NIC IP to bypass host TUN
-        // routes, an IP or adapter change (e.g. DHCP renewal or Wi-Fi -> Hotspot switch) requires
-        // rebinding the endpoint socket rather than merely updating the display snapshot.
         if !cfg.node.loopback_only && cfg.node.bypass_vpn {
             let bound_nic = initial_nic.clone();
             let (mut roam_rx, roam_task) =
@@ -147,17 +209,13 @@ impl XlinkRuntime {
                     {
                         rebind_signal.notify_one();
                     } else {
-                        // Interface recovered back onto the same IP after sleep/wake: refresh STUN/QAD & QUIC paths
                         pool_roam.endpoint().network_change().await;
                     }
                 }
             }));
         }
 
-        // Background peer auto-connect & UDP NAT hole-punching keep-warm reconciler:
-        // Periodically dials disconnected peers so mutual Cone NATs punch simultaneously without a relay
-        // and router UDP NAT mapping tables never expire while idle.
-        if !cfg.node.loopback_only && cfg.node.auto_connect && !resolved_peers.is_empty() {
+        if !cfg.node.loopback_only && cfg.node.auto_connect {
             let pool_auto = pool.clone();
             tasks.push(tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_millis(250)).await;
@@ -184,44 +242,68 @@ impl XlinkRuntime {
             }));
         }
 
-        // Start local SOCKS5 / HTTP Connect transparent gateway if configured
         let mut socks5_addr = None;
         if let Some(s5) = &cfg.socks5 {
-            let (actual, handle) =
-                spawn_hybrid_socks5_gateway(s5.listen, pool.clone(), router).await?;
-            socks5_addr = Some(actual);
-            pool.record_event(
-                "info",
-                "network",
-                format!("本地透明网关已监听 {actual} (支持SOCKS5/HTTP及*.xlink路由)"),
-            );
-            tasks.push(handle);
+            match spawn_hybrid_socks5_gateway(s5.listen, pool.clone(), models.router).await {
+                Ok((actual, handle)) => {
+                    socks5_addr = Some(actual);
+                    pool.record_event(
+                        "info",
+                        "network",
+                        format!("本地透明网关已监听 {actual} (支持SOCKS5/HTTP及*.xlink路由)"),
+                    );
+                    tasks.push(handle);
+                }
+                Err(err) => {
+                    abort_and_await_handles(&mut tasks).await;
+                    return Err(err);
+                }
+            }
         }
 
-        // Start pure-IPv6 ULA (`fd00::/8`) + `.xlink` Split-DNS native access if enabled
-        let (virtual_dns_status, virtual_dns_res) =
-            setup_virtual_dns_subsystem(&cfg, ula_plan, &pool).await;
+        let (virtual_dns_status, mut virtual_dns_res) =
+            setup_virtual_dns_subsystem(&cfg, models.ula_plan, &pool).await;
 
-        // Start static forward (-L) and reverse forward (-R) port mappings
         let mut bound_forwards = Vec::new();
         for (alias, pcfg) in &cfg.peers {
-            let Some(resolved) = resolved_peers.get(alias) else {
+            let Some(resolved) = models.resolved_peers.get(alias) else {
                 continue;
             };
             let peer_id = resolved.id;
             for f_spec in &pcfg.forwards {
-                let rule = PortMappingRule::from_str(f_spec)?;
-                let (actual, handle) =
-                    spawn_forward_listener(pool.clone(), peer_id, rule.clone()).await?;
-                let desc = format!(
-                    "-L {}://{} -> [{}] {}:{}",
-                    rule.proto, actual, alias, rule.target_host, rule.target_port
-                );
-                bound_forwards.push((desc, actual));
-                tasks.push(handle);
+                let rule = match PortMappingRule::from_str(f_spec) {
+                    Ok(r) => r,
+                    Err(err) => {
+                        teardown_virtual_dns_resources(&mut virtual_dns_res).await;
+                        abort_and_await_handles(&mut tasks).await;
+                        return Err(err);
+                    }
+                };
+                match spawn_forward_listener(pool.clone(), peer_id, rule.clone()).await {
+                    Ok((actual, handle)) => {
+                        let desc = format!(
+                            "-L {}://{} -> [{}] {}:{}",
+                            rule.proto, actual, alias, rule.target_host, rule.target_port
+                        );
+                        bound_forwards.push((desc, actual));
+                        tasks.push(handle);
+                    }
+                    Err(err) => {
+                        teardown_virtual_dns_resources(&mut virtual_dns_res).await;
+                        abort_and_await_handles(&mut tasks).await;
+                        return Err(err);
+                    }
+                }
             }
             for r_spec in &pcfg.reverse_forwards {
-                let rule = PortMappingRule::from_str(r_spec)?;
+                let rule = match PortMappingRule::from_str(r_spec) {
+                    Ok(r) => r,
+                    Err(err) => {
+                        teardown_virtual_dns_resources(&mut virtual_dns_res).await;
+                        abort_and_await_handles(&mut tasks).await;
+                        return Err(err);
+                    }
+                };
                 let desc = format!(
                     "-R [{}] {}://{} -> {}:{}",
                     alias, rule.proto, rule.listen_addr, rule.target_host, rule.target_port
@@ -239,7 +321,7 @@ impl XlinkRuntime {
             config: cfg,
             roam_rebind_notify,
             virtual_dns_res: StdMutex::new(virtual_dns_res),
-            tasks,
+            tasks: StdMutex::new(tasks),
         })
     }
 
@@ -264,22 +346,43 @@ impl XlinkRuntime {
             .await
     }
 
+    ///仅卸载外围接入网关、端口转发、虚拟网卡与后台巡检协程，保留底层QUIC套接字与已连通P2P直连隧道
+    pub async fn abort_outer_ingress_only(&self) {
+        let mut vd_res = self
+            .virtual_dns_res
+            .lock()
+            .expect("mutex poisoned")
+            .take();
+        teardown_virtual_dns_resources(&mut vd_res).await;
+
+        let mut outer_tasks = std::mem::take(&mut *self.tasks.lock().expect("mutex poisoned"));
+        abort_and_await_handles(&mut outer_tasks).await;
+    }
+
     pub async fn abort_all(&self) {
-        //热重载重建前优先卸载旧虚拟网卡、释放19853 DNS端口并清理系统resolver/hosts受控块
-        if let Some(res) = self.virtual_dns_res.lock().expect("mutex poisoned").take() {
-            for t in &res.tasks {
-                t.abort();
-            }
-            drop(res);
-        }
-        for t in &self.tasks {
-            t.abort();
-        }
+        self.abort_outer_ingress_only().await;
         self.pool.shutdown().await;
     }
 
     pub async fn shutdown(self) {
         self.abort_all().await;
+    }
+}
+
+async fn abort_and_await_handles(handles: &mut Vec<JoinHandle<()>>) {
+    let drained = std::mem::take(handles);
+    for h in &drained {
+        h.abort();
+    }
+    for h in drained {
+        let _ = h.await;
+    }
+}
+
+async fn teardown_virtual_dns_resources(res_slot: &mut Option<VirtualDnsResources>) {
+    if let Some(mut res) = res_slot.take() {
+        abort_and_await_handles(&mut res.tasks).await;
+        drop(res);
     }
 }
 

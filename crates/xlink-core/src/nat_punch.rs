@@ -245,6 +245,16 @@ impl DirectLinkRegistry {
         self.wake_receiver();
     }
 
+    ///关闭或重绑底层端点时清空全部已打通物理UDP套接字句柄，立即释放内核端口占用
+    pub fn clear_all(&self) {
+        self.by_remote_custom
+            .write()
+            .expect("rwlock poisoned")
+            .clear();
+        self.ordered.write().expect("rwlock poisoned").clear();
+        self.wake_receiver();
+    }
+
     pub fn get_by_remote_custom(&self, addr: &CustomAddr) -> Option<Arc<PunchedUdpLink>> {
         self.by_remote_custom
             .read()

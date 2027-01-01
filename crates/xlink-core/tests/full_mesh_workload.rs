@@ -298,7 +298,7 @@ async fn zero_server_full_mesh_forward_reverse_socks5_and_acl() {
             .open_tcp_stream(
                 "10.88.77.66",
                 80,
-                laptop_rt.pool.outbound_token(),
+                laptop_rt.pool.outbound_token().as_deref(),
                 StreamPriority::Normal,
             )
             .await

@@ -29,7 +29,7 @@
 
   //全局前端状态快照
   const appState = {
-    version: "0.1.14",
+    version: "0.1.15",
     mode: "stopped",
     daemonPid: null,
     configPath: "",
@@ -803,6 +803,10 @@
           net.discovered_peers > 0
             ? `<span class="mini-chip">发现 ${net.discovered_peers}</span>`
             : "";
+        const zoneText =
+          net.dns_zone && net.dns_zone !== "*.xlink"
+            ? net.dns_zone
+            : `${net.id} / ${net.dns_zone}`;
         return `
           <div class="net-group-card ${isSel ? "is-selected" : ""}" data-select-net="${escapeHtml(net.id)}">
             <div class="net-card-top">
@@ -811,7 +815,7 @@
             </div>
             <div class="net-card-addr" data-tooltip="RFC 4193虚拟ULA /64子网">${escapeHtml(net.ula_subnet)}</div>
             <div class="net-card-stats">
-              <code>${escapeHtml(net.id)} / ${escapeHtml(net.dns_zone)}</code>
+              <code data-tooltip="网络组标识 ${escapeHtml(net.id)}">${escapeHtml(zoneText)}</code>
               <span class="seg-badges"><span>在线 ${net.online_peers}/${net.members.length}</span>${discBadge}</span>
             </div>
             <div class="net-card-actions">
@@ -824,7 +828,11 @@
       })
       .join("");
 
-    listEl.innerHTML = allCardHtml + cardsHtml;
+    const nextListHtml = allCardHtml + cardsHtml;
+    if (listEl.dataset.renderedHtml !== nextListHtml) {
+      listEl.dataset.renderedHtml = nextListHtml;
+      listEl.innerHTML = nextListHtml;
+    }
 
     //2.更新主舞台顶栏作用域信息
     const visibleNets =
@@ -1868,7 +1876,7 @@
       error: "",
     };
 
-    const curVer = normalizeVer(u.current_version || appState.version || "0.1.14");
+    const curVer = normalizeVer(u.current_version || appState.version || "0.1.15");
     const curSem = parseSemver(curVer);
     const repo = u.repo || appState.config?.update?.repo || "Xy718/xlink";
     const repoTextEl = $("upd-repo-text");
@@ -2302,7 +2310,7 @@
           } else if (st.has_update && st.latest_version) {
             showToast(`检查完成，发现新版本v${normalizeVer(st.latest_version)}`);
           } else {
-            const cur = normalizeVer(st.current_version || appState.version || "0.1.14");
+            const cur = normalizeVer(st.current_version || appState.version || "0.1.15");
             showToast(`检查完成，当前v${cur}已是最新正式版`);
           }
         }

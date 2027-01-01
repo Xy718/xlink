@@ -2,7 +2,7 @@ use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{
-        Arc, RwLock, Weak,
+        Arc, Mutex as StdMutex, RwLock, Weak,
         atomic::{AtomicU16, AtomicU32, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -19,6 +19,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream, UdpSocket},
     sync::{Mutex, mpsc},
+    task::JoinHandle,
 };
 use tracing::{debug, info, warn};
 
@@ -257,7 +258,7 @@ impl Drop for UdpSessionHandle {
 pub struct ConnectionMux {
     local_id: EndpointId,
     conn: Connection,
-    acl: Arc<AclPolicy>,
+    acl: Arc<RwLock<Arc<AclPolicy>>>,
     events: DiagEventLog,
     pool_weak: Option<Weak<PeerPool>>,
     direct_registry: Option<Arc<DirectLinkRegistry>>,
@@ -265,6 +266,7 @@ pub struct ConnectionMux {
     reverse_acceptors: Arc<RwLock<HashMap<u16, mpsc::Sender<(SendStream, RecvStream)>>>>,
     next_session_id: AtomicU16,
     rate_snapshot: Mutex<(Instant, u64, u64)>,
+    bg_tasks: StdMutex<Vec<JoinHandle<()>>>,
 }
 
 impl ConnectionMux {
@@ -274,13 +276,20 @@ impl ConnectionMux {
         acl: Arc<AclPolicy>,
         events: DiagEventLog,
     ) -> Arc<Self> {
-        Self::spawn_with_pool(local_id, conn, acl, events, None, None)
+        Self::spawn_with_pool(
+            local_id,
+            conn,
+            Arc::new(RwLock::new(acl)),
+            events,
+            None,
+            None,
+        )
     }
 
     pub fn spawn_with_pool(
         local_id: EndpointId,
         conn: Connection,
-        acl: Arc<AclPolicy>,
+        acl: Arc<RwLock<Arc<AclPolicy>>>,
         events: DiagEventLog,
         pool_weak: Option<Weak<PeerPool>>,
         direct_registry: Option<Arc<DirectLinkRegistry>>,
@@ -297,11 +306,38 @@ impl ConnectionMux {
             reverse_acceptors: Arc::new(RwLock::new(HashMap::new())),
             next_session_id: AtomicU16::new(1),
             rate_snapshot: Mutex::new((Instant::now(), stats.udp_tx.bytes, stats.udp_rx.bytes)),
+            bg_tasks: StdMutex::new(Vec::new()),
         });
 
-        Self::spawn_datagram_demux_loop(mux.clone());
-        Self::spawn_stream_accept_loop(mux.clone());
+        let dgram_task = Self::spawn_datagram_demux_loop(mux.clone());
+        let stream_task = Self::spawn_stream_accept_loop(mux.clone());
+        {
+            let mut guard = mux.bg_tasks.lock().expect("mutex poisoned");
+            guard.push(dgram_task);
+            guard.push(stream_task);
+        }
         mux
+    }
+
+    fn current_acl(&self) -> Arc<AclPolicy> {
+        self.acl.read().expect("rwlock poisoned").clone()
+    }
+
+    pub async fn shutdown(&self) {
+        self.conn.close(0u32.into(), b"shutdown");
+        self.datagram_sessions
+            .write()
+            .expect("rwlock poisoned")
+            .clear();
+        self.reverse_acceptors
+            .write()
+            .expect("rwlock poisoned")
+            .clear();
+        let handles = std::mem::take(&mut *self.bg_tasks.lock().expect("mutex poisoned"));
+        for h in handles {
+            h.abort();
+            let _ = h.await;
+        }
     }
 
     pub fn conn(&self) -> &Connection {
@@ -793,8 +829,9 @@ impl ConnectionMux {
     }
 
     fn verify_incoming_request(&self, req: &OpenRequest) -> Result<String, OpenResponse> {
+        let acl = self.current_acl();
         let remote_id = self.conn.remote_id();
-        if !self.acl.is_peer_allowed(&remote_id) {
+        if !acl.is_peer_allowed(&remote_id) {
             return Err(OpenResponse::err(
                 ResponseStatus::AuthFailed,
                 "Peer EndpointId not in allow_peers whitelist",
@@ -802,7 +839,7 @@ impl ConnectionMux {
         }
 
         let ctx = OpenRequest::auth_context(req.command, &req.target_host, req.target_port);
-        let Some(matched_net) = self.acl.verify_auth_proof(
+        let Some(matched_net) = acl.verify_auth_proof(
             &req.auth_proof,
             remote_id.as_bytes(),
             self.local_id.as_bytes(),
@@ -816,7 +853,7 @@ impl ConnectionMux {
         Ok(matched_net)
     }
 
-    fn spawn_datagram_demux_loop(mux: Arc<Self>) {
+    fn spawn_datagram_demux_loop(mux: Arc<Self>) -> JoinHandle<()> {
         tokio::spawn(async move {
             let mut reassembler = UdpReassembler::new();
             while let Ok(dgram) = mux.conn.read_datagram().await {
@@ -832,10 +869,10 @@ impl ConnectionMux {
                     }
                 }
             }
-        });
+        })
     }
 
-    fn spawn_stream_accept_loop(mux: Arc<Self>) {
+    fn spawn_stream_accept_loop(mux: Arc<Self>) -> JoinHandle<()> {
         tokio::spawn(async move {
             while let Ok((send, recv)) = mux.conn.accept_bi().await {
                 let peer_mux = mux.clone();
@@ -845,7 +882,7 @@ impl ConnectionMux {
                     }
                 });
             }
-        });
+        })
     }
 
     async fn handle_incoming_stream(
@@ -982,8 +1019,8 @@ impl ConnectionMux {
                 send.finish()?;
             }
             StreamCommand::TcpConnect => {
-                let target_sa = match self
-                    .acl
+                let acl = self.current_acl();
+                let target_sa = match acl
                     .resolve_authorized_target(&req.target_host, req.target_port)
                     .await
                 {
@@ -1035,8 +1072,8 @@ impl ConnectionMux {
                 .await;
             }
             StreamCommand::UdpDatagramSession => {
-                let target_sa = match self
-                    .acl
+                let acl = self.current_acl();
+                let target_sa = match acl
                     .resolve_authorized_target(&req.target_host, req.target_port)
                     .await
                 {
@@ -1119,8 +1156,8 @@ impl ConnectionMux {
                 self.unregister_datagram_session(sid);
             }
             StreamCommand::UdpReliableStream => {
-                let target_sa = match self
-                    .acl
+                let acl = self.current_acl();
+                let target_sa = match acl
                     .resolve_authorized_target(&req.target_host, req.target_port)
                     .await
                 {
@@ -1156,15 +1193,15 @@ impl ConnectionMux {
                 pump_reliable_udp_stream(udp, Some(target_sa), send, recv).await;
             }
             StreamCommand::ReverseTcpBind => {
-                if !self.acl.allow_remote_bind {
+                let acl = self.current_acl();
+                if !acl.allow_remote_bind {
                     OpenResponse::err(ResponseStatus::AclDenied, "Remote bind disabled by policy")
                         .write_to(&mut send)
                         .await?;
                     let _ = send.finish();
                     return Ok(());
                 }
-                let bind_sa = match self
-                    .acl
+                let bind_sa = match acl
                     .resolve_authorized_target(&req.target_host, req.target_port)
                     .await
                 {
@@ -1376,7 +1413,7 @@ struct PeerSlot {
     forward_count: usize,
     route_count: usize,
     addr: RwLock<EndpointAddr>,
-    mux_lock: Mutex<Option<Arc<ConnectionMux>>>,
+    mux_lock: Arc<Mutex<Option<Arc<ConnectionMux>>>>,
 }
 
 #[derive(Debug, Default)]
@@ -1388,7 +1425,7 @@ struct PeerPunchState {
 
 /// Central peer connection pool and inbound connection acceptor for an `xlink` node.
 pub struct PeerPool {
-    node_name: String,
+    node_name: RwLock<String>,
     endpoint: Endpoint,
     direct_endpoint: Endpoint,
     direct_registry: Arc<DirectLinkRegistry>,
@@ -1397,16 +1434,17 @@ pub struct PeerPool {
     physical_nic: RwLock<PhysicalInterfaceProfile>,
     nat_profile: NatProfile,
     ticket: XlinkTicket,
-    acl: Arc<AclPolicy>,
-    outbound_token: Option<String>,
-    networks: BTreeMap<String, OverlayNetworkConfig>,
-    ula_plan: Arc<UlaPlan>,
+    acl: Arc<RwLock<Arc<AclPolicy>>>,
+    outbound_token: RwLock<Option<String>>,
+    networks: RwLock<BTreeMap<String, OverlayNetworkConfig>>,
+    ula_plan: RwLock<Arc<UlaPlan>>,
     events: DiagEventLog,
     slots: RwLock<HashMap<EndpointId, Arc<PeerSlot>>>,
     alias_to_id: RwLock<BTreeMap<String, EndpointId>>,
     inbound_muxes: Arc<RwLock<HashMap<EndpointId, Arc<ConnectionMux>>>>,
     inbound_meta: RwLock<HashMap<EndpointId, InboundPeerMeta>>,
     discovered_members: RwLock<HashMap<(String, EndpointId), DiscoveredPeerMeta>>,
+    acceptor_tasks: StdMutex<Vec<JoinHandle<()>>>,
 }
 
 impl PeerPool {
@@ -1478,7 +1516,7 @@ impl PeerPool {
                     forward_count,
                     route_count,
                     addr: RwLock::new(addr),
-                    mux_lock: Mutex::new(None),
+                    mux_lock: Arc::new(Mutex::new(None)),
                 }),
             );
         }
@@ -1498,7 +1536,7 @@ impl PeerPool {
         );
 
         let pool = Arc::new(Self {
-            node_name,
+            node_name: RwLock::new(node_name),
             endpoint: bound.endpoint,
             direct_endpoint: bound.direct_endpoint,
             direct_registry: bound.direct_registry,
@@ -1507,21 +1545,145 @@ impl PeerPool {
             physical_nic: RwLock::new(bound.physical_nic),
             nat_profile: bound.nat_profile,
             ticket: bound.ticket,
-            acl: Arc::new(acl),
-            outbound_token,
-            networks,
-            ula_plan,
+            acl: Arc::new(RwLock::new(Arc::new(acl))),
+            outbound_token: RwLock::new(outbound_token),
+            networks: RwLock::new(networks),
+            ula_plan: RwLock::new(ula_plan),
             events,
             slots: RwLock::new(slots),
             alias_to_id: RwLock::new(alias_to_id),
             inbound_muxes: Arc::new(RwLock::new(HashMap::new())),
             inbound_meta: RwLock::new(HashMap::new()),
             discovered_members: RwLock::new(HashMap::new()),
+            acceptor_tasks: StdMutex::new(Vec::new()),
         });
 
-        Self::spawn_inbound_acceptor(pool.clone(), pool.endpoint.clone(), false);
-        Self::spawn_inbound_acceptor(pool.clone(), pool.direct_endpoint.clone(), true);
+        let acc1 = Self::spawn_inbound_acceptor(pool.clone(), pool.endpoint.clone(), false);
+        let acc2 = Self::spawn_inbound_acceptor(pool.clone(), pool.direct_endpoint.clone(), true);
+        {
+            let mut guard = pool.acceptor_tasks.lock().expect("mutex poisoned");
+            guard.push(acc1);
+            guard.push(acc2);
+        }
         pool
+    }
+
+    ///在不关闭底层QUIC套接字与现有P2P直连隧道的前提下，原地热更新Overlay网络组、对等节点、PSK鉴权与ULA规划
+    #[allow(clippy::too_many_arguments)]
+    pub async fn reconfigure_topology(
+        self: &Arc<Self>,
+        node_name: String,
+        acl: AclPolicy,
+        outbound_token: Option<String>,
+        networks: BTreeMap<String, OverlayNetworkConfig>,
+        peer_configs: &BTreeMap<String, PeerConfig>,
+        configured_peers: BTreeMap<String, EndpointAddr>,
+        ula_plan: Arc<UlaPlan>,
+    ) {
+        let next_acl = Arc::new(acl);
+        *self.node_name.write().expect("rwlock poisoned") = node_name;
+        *self.acl.write().expect("rwlock poisoned") = next_acl.clone();
+        *self.outbound_token.write().expect("rwlock poisoned") = outbound_token;
+        *self.networks.write().expect("rwlock poisoned") = networks.clone();
+        *self.ula_plan.write().expect("rwlock poisoned") = ula_plan;
+
+        let mut next_slots = HashMap::new();
+        let mut next_alias_to_id = BTreeMap::new();
+        let mut newly_added_ids = Vec::new();
+        let mut evicted_muxes: Vec<Arc<ConnectionMux>> = Vec::new();
+
+        {
+            let mut prev_slots = self.slots.write().expect("rwlock poisoned");
+            for (alias, mut addr) in configured_peers {
+                let peer_id = addr.id;
+                next_alias_to_id.insert(alias.to_ascii_lowercase(), peer_id);
+                let pcfg = peer_configs.get(&alias);
+                let net_id = pcfg
+                    .map(PeerConfig::effective_network_id)
+                    .unwrap_or_else(|| DEFAULT_NETWORK_ID.to_string());
+                let custom_token = networks
+                    .get(&net_id)
+                    .and_then(|n| n.token.as_deref())
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                    .map(ToString::to_string);
+                let forward_count = pcfg
+                    .map(|p| p.forwards.len() + p.reverse_forwards.len())
+                    .unwrap_or(0);
+                let route_count = pcfg.map(|p| p.routes.len()).unwrap_or(0);
+
+                let mux_lock = if let Some(prev_slot) = prev_slots.remove(&peer_id) {
+                    let prev_addr = prev_slot.addr.read().expect("rwlock poisoned").clone();
+                    for a in prev_addr.addrs {
+                        addr.addrs.insert(a);
+                    }
+                    prev_slot.mux_lock.clone()
+                } else {
+                    newly_added_ids.push(peer_id);
+                    Arc::new(Mutex::new(None))
+                };
+
+                next_slots.insert(
+                    peer_id,
+                    Arc::new(PeerSlot {
+                        alias,
+                        network_id: net_id,
+                        custom_token,
+                        forward_count,
+                        route_count,
+                        addr: RwLock::new(addr),
+                        mux_lock,
+                    }),
+                );
+            }
+
+            for (_removed_id, removed_slot) in prev_slots.drain() {
+                if let Ok(mut g) = removed_slot.mux_lock.try_lock()
+                    && let Some(mux) = g.take()
+                {
+                    evicted_muxes.push(mux);
+                }
+            }
+            *prev_slots = next_slots;
+        }
+
+        *self.alias_to_id.write().expect("rwlock poisoned") = next_alias_to_id;
+
+        //清理已不在ACL白名单内的入站连接以及已删除网络组的动态发现缓存
+        {
+            let mut in_guard = self.inbound_muxes.write().expect("rwlock poisoned");
+            in_guard.retain(|pid, mux| {
+                if !next_acl.is_peer_allowed(pid) {
+                    evicted_muxes.push(mux.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        {
+            let mut disc = self.discovered_members.write().expect("rwlock poisoned");
+            disc.retain(|(nid, _), _| networks.get(nid).is_some_and(|n| n.enabled));
+        }
+
+        for mux in evicted_muxes {
+            mux.shutdown().await;
+        }
+
+        //对新加入的对等节点立即发起后台预连接，对仍在线的既有节点异步同步最新Mesh成员表
+        let configured = self.configured_peers();
+        for (_alias, pid) in configured {
+            if newly_added_ids.contains(&pid) {
+                let p = self.clone();
+                tokio::spawn(async move {
+                    let _ = tokio::time::timeout(Duration::from_secs(8), p.get_or_connect(pid)).await;
+                });
+            } else if self.is_peer_connected(pid).await
+                && let Ok(mux) = self.get_or_connect(pid).await
+            {
+                self.spawn_background_mesh_sync(pid, mux);
+            }
+        }
     }
 
     pub fn record_event(&self, level: &str, category: &str, message: impl Into<String>) {
@@ -1590,8 +1752,8 @@ impl PeerPool {
         &self.ticket
     }
 
-    pub fn outbound_token(&self) -> Option<&str> {
-        self.outbound_token.as_deref()
+    pub fn outbound_token(&self) -> Option<String> {
+        self.outbound_token.read().expect("rwlock poisoned").clone()
     }
 
     ///查询发往指定对等节点的有效PSK密钥(优先取该节点所属Overlay网络组独立PSK，否则回退全局PSK)
@@ -1601,17 +1763,23 @@ impl PeerPool {
         {
             return Some(ct.clone());
         }
-        self.outbound_token.clone()
+        self.outbound_token()
     }
 
-    pub fn ula_plan(&self) -> &Arc<UlaPlan> {
-        &self.ula_plan
+    pub fn ula_plan(&self) -> Arc<UlaPlan> {
+        self.ula_plan.read().expect("rwlock poisoned").clone()
+    }
+
+    fn current_acl(&self) -> Arc<AclPolicy> {
+        self.acl.read().expect("rwlock poisoned").clone()
     }
 
     fn build_local_mesh_payload(&self, network_id: &str) -> MeshSyncPayload {
         let nid = normalize_network_id(network_id);
         let net_name = self
             .networks
+            .read()
+            .expect("rwlock poisoned")
             .get(&nid)
             .map(|n| n.name.clone())
             .unwrap_or_else(|| nid.clone());
@@ -1663,7 +1831,7 @@ impl PeerPool {
 
         MeshSyncPayload {
             node_id: self.endpoint.id().to_string(),
-            node_name: self.node_name.clone(),
+            node_name: self.node_name.read().expect("rwlock poisoned").clone(),
             network_id: nid,
             network_name: net_name,
             ticket: self.ticket.encode().ok(),
@@ -1677,11 +1845,13 @@ impl PeerPool {
         authenticated_net_id: &str,
         incoming: MeshSyncPayload,
     ) -> MeshSyncPayload {
-        let effective_net = if !incoming.network_id.trim().is_empty()
+        let has_incoming_net = !incoming.network_id.trim().is_empty()
             && self
                 .networks
-                .contains_key(&normalize_network_id(&incoming.network_id))
-        {
+                .read()
+                .expect("rwlock poisoned")
+                .contains_key(&normalize_network_id(&incoming.network_id));
+        let effective_net = if has_incoming_net {
             normalize_network_id(&incoming.network_id)
         } else {
             normalize_network_id(authenticated_net_id)
@@ -1711,10 +1881,12 @@ impl PeerPool {
     ) {
         let group_token = self
             .networks
+            .read()
+            .expect("rwlock poisoned")
             .get(net_id)
             .and_then(|n| n.token.clone())
             .filter(|t| !t.trim().is_empty())
-            .or_else(|| self.outbound_token.clone());
+            .or_else(|| self.outbound_token());
 
         let mut targets: Vec<(EndpointId, Arc<ConnectionMux>)> = Vec::new();
         {
@@ -1942,7 +2114,7 @@ impl PeerPool {
                     forward_count: 0,
                     route_count: 0,
                     addr: RwLock::new(addr),
-                    mux_lock: Mutex::new(None),
+                    mux_lock: Arc::new(Mutex::new(None)),
                 }),
             );
         }
@@ -2363,6 +2535,11 @@ impl PeerPool {
             .cloned()
             .collect();
 
+        let ula_plan = self.ula_plan();
+        let networks = self.networks.read().expect("rwlock poisoned").clone();
+        let has_global_psk = self.outbound_token().is_some();
+        let node_name = self.node_name.read().expect("rwlock poisoned").clone();
+
         let mut peers = Vec::new();
         let mut seen_ids = Vec::new();
         let mut members_by_net: BTreeMap<String, Vec<OverlayMemberReport>> = BTreeMap::new();
@@ -2406,7 +2583,7 @@ impl PeerPool {
             };
 
             let lower_alias = slot.alias.to_ascii_lowercase();
-            let ula_entry = self.ula_plan.by_alias.get(&lower_alias);
+            let ula_entry = ula_plan.by_alias.get(&lower_alias);
             let domain = format!("{lower_alias}{VIRTUAL_DOMAIN_SUFFIX}");
             let network_domain = format!("{lower_alias}.{}{VIRTUAL_DOMAIN_SUFFIX}", slot.network_id);
             let ticket = XlinkTicket::from_endpoint_addr(&addr).encode().ok();
@@ -2532,21 +2709,21 @@ impl PeerPool {
         }
 
         let mut overlay_networks = Vec::new();
-        for (nid, ncfg) in &self.networks {
-            let slice = self.ula_plan.network_slices.get(nid);
+        for (nid, ncfg) in &networks {
+            let slice = ula_plan.network_slices.get(nid);
             let ula_subnet = slice
                 .map(|s| s.subnet_cidr.clone())
                 .or_else(|| ncfg.ula_subnet.clone())
-                .unwrap_or_else(|| self.ula_plan.subnet_cidr.clone());
+                .unwrap_or_else(|| ula_plan.subnet_cidr.clone());
             let local_ula = slice
                 .map(|s| s.local_ula.to_string())
-                .unwrap_or_else(|| self.ula_plan.local_ula.to_string());
+                .unwrap_or_else(|| ula_plan.local_ula.to_string());
             let dns_zone = slice
                 .map(|s| format!("*.{}", s.dns_zone))
                 .unwrap_or_else(|| "*.xlink".to_string());
             let auth_mode = if ncfg.token.as_ref().is_some_and(|t| !t.trim().is_empty()) {
                 "group_psk".to_string()
-            } else if self.outbound_token.is_some() {
+            } else if has_global_psk {
                 "global_psk".to_string()
             } else {
                 "locked".to_string()
@@ -2584,7 +2761,7 @@ impl PeerPool {
 
         NodeStatusReport {
             version: env!("CARGO_PKG_VERSION").to_string(),
-            node_name: self.node_name.clone(),
+            node_name,
             node_id: self.endpoint.id().to_string(),
             ticket: self.ticket.encode().unwrap_or_default(),
             bound_addrs: self.endpoint.bound_sockets(),
@@ -2600,11 +2777,48 @@ impl PeerPool {
     }
 
     pub async fn shutdown(&self) {
-        self.endpoint.close().await;
-        self.direct_endpoint.close().await;
+        //1.先终止并等待后台入站accept协程退出，立即释放它们持有的Arc<PeerPool>与Endpoint克隆句柄
+        let acceptors = std::mem::take(&mut *self.acceptor_tasks.lock().expect("mutex poisoned"));
+        for h in acceptors {
+            h.abort();
+            let _ = h.await;
+        }
+
+        //2.关闭并清空全部入站与出站ConnectionMux，终止流分发协程以释放noq::Connection对底层socket的引用
+        let inbound: Vec<Arc<ConnectionMux>> = self
+            .inbound_muxes
+            .write()
+            .expect("rwlock poisoned")
+            .drain()
+            .map(|(_, m)| m)
+            .collect();
+        let slot_list: Vec<Arc<PeerSlot>> = self
+            .slots
+            .read()
+            .expect("rwlock poisoned")
+            .values()
+            .cloned()
+            .collect();
+        let mut outbound = Vec::new();
+        for s in slot_list {
+            if let Some(m) = s.mux_lock.lock().await.take() {
+                outbound.push(m);
+            }
+        }
+        for mux in inbound.into_iter().chain(outbound) {
+            mux.shutdown().await;
+        }
+
+        //3.清空所有已打通物理UDP套接字并完整执行双QUIC端点close(严禁中途timeout取消close future以免iroh runtime泄漏socket)
+        self.direct_registry.clear_all();
+        tokio::join!(self.endpoint.close(), self.direct_endpoint.close());
     }
 
-    fn spawn_inbound_acceptor(pool: Arc<Self>, accept_ep: Endpoint, is_direct_custom: bool) {
+    fn spawn_inbound_acceptor(
+        pool: Arc<Self>,
+        accept_ep: Endpoint,
+        is_direct_custom: bool,
+    ) -> JoinHandle<()> {
         tokio::spawn(async move {
             while let Some(incoming) = accept_ep.accept().await {
                 let accepting = match incoming.accept() {
@@ -2619,7 +2833,7 @@ impl PeerPool {
                     match accepting.await {
                         Ok(conn) => {
                             let remote_id = conn.remote_id();
-                            if !pool_clone.acl.is_peer_allowed(&remote_id) {
+                            if !pool_clone.current_acl().is_peer_allowed(&remote_id) {
                                 warn!(
                                     remote = %remote_id,
                                     "Closing connection from non-whitelisted peer"
@@ -2691,7 +2905,7 @@ impl PeerPool {
                     }
                 });
             }
-        });
+        })
     }
 }
 

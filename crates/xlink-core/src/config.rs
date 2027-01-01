@@ -402,6 +402,22 @@ pub struct NodeSection {
     pub loopback_only: bool,
 }
 
+impl NodeSection {
+    ///判断两次配置变更是否可复用现有底层QUIC监听套接字与STUN/DHT端点而不必重绑端口
+    pub fn same_transport_binding(&self, other: &Self) -> bool {
+        self.key_file == other.key_file
+            && self.bind_port == other.bind_port
+            && self.bind_interface == other.bind_interface
+            && self.bypass_vpn == other.bypass_vpn
+            && self.clean_dns_servers == other.clean_dns_servers
+            && self.enable_dht == other.enable_dht
+            && self.enable_pkarr_https == other.enable_pkarr_https
+            && self.relay_mode == other.relay_mode
+            && self.relay_url == other.relay_url
+            && self.loopback_only == other.loopback_only
+    }
+}
+
 impl Default for NodeSection {
     fn default() -> Self {
         Self {
