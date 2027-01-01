@@ -9,48 +9,41 @@ use anyhow::{Context, Result};
 use iroh::{
     Endpoint, RelayMap, RelayMode, RelayUrl, SecretKey, TransportAddr,
     address_lookup::{AddrFilter, DnsAddressLookup, PkarrPublisher, PkarrResolver},
-    dns::{DnsResolver, NameserverConfig},
+    dns::DnsResolver,
     endpoint::{BindOpts, MtuDiscoveryConfig, QuicTransportConfig, VarInt, presets},
 };
 use iroh_mainline_address_lookup::DhtAddressLookup;
+use n0_mainline::DhtBuilder;
 use noq_proto::congestion::Bbr3Config;
 use tracing::{info, warn};
 
 use crate::{
+    clean_dns::PhysicalNicDnsResolver,
     config::{NodeSection, RelayStrategy, XLINK_ALPN, XlinkTicket},
+    nat_punch::{DirectLinkRegistry, PhysicalDirectTransport, bind_direct_custom_endpoint},
     net_bypass::{
-        PhysicalInterfaceProfile, is_fake_or_virtual_ipv4, is_usable_global_ipv6,
-        select_physical_interface,
+        PhysicalInterfaceProfile, bind_udp_on_physical_nic, is_fake_or_virtual_ipv4,
+        is_usable_global_ipv6, select_physical_interface,
     },
     stun::{NatProfile, probe_nat_profile},
 };
 
-/// Balanced domestic + global public DNS servers used when bypassing host Fake-IP / TUN DNS.
-const DEFAULT_CLEAN_DNS_IPS: &[IpAddr] = &[
-    IpAddr::V4(Ipv4Addr::new(223, 5, 5, 5)),
-    IpAddr::V4(Ipv4Addr::new(119, 29, 29, 29)),
-    IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
-    IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
-];
-
-/// Builds a multi-provider UDP + TCP DNS resolver immune to `/etc/resolv.conf` Fake-IP hijacking.
+///构建直接绑定物理网卡硬件接口的UDP+TCP纯净DNS解析器(彻底免疫宿主机TUN与Fake-IP劫持)
 pub fn build_clean_dns_resolver(custom_servers: &[IpAddr]) -> DnsResolver {
-    let servers: &[IpAddr] = if custom_servers.is_empty() {
-        DEFAULT_CLEAN_DNS_IPS
-    } else {
-        custom_servers
-    };
-    let udp_primary = servers.iter().copied().map(NameserverConfig::udp);
-    let tcp_fallback = servers.iter().copied().map(NameserverConfig::tcp);
-
-    DnsResolver::builder()
-        .add_nameserver_configs(udp_primary)
-        .fallback_nameserver_configs(tcp_fallback)
-        .build()
+    build_clean_dns_resolver_on_interface(custom_servers, None)
 }
 
-/// Filters out loopback, link-local, and Fake-IP/VPN virtual addresses before publishing to DHT/Pkarr,
-/// while prioritizing Global IPv6 > Public/STUN IPv4 > Private LAN IPv4 > Relay URLs.
+///构建指定优先物理网卡的UDP+TCP纯净DNS解析器
+pub fn build_clean_dns_resolver_on_interface(
+    custom_servers: &[IpAddr],
+    preferred_interface: Option<&str>,
+) -> DnsResolver {
+    PhysicalNicDnsResolver::new(preferred_interface.map(ToString::to_string), custom_servers)
+        .into_iroh_resolver()
+}
+
+/// Filters out loopback, link-local, internal custom transport IDs, and Fake-IP/VPN virtual addresses
+/// before publishing to DHT/Pkarr, while prioritizing Global IPv6 > Public/STUN IPv4 > Private LAN IPv4 > Relay URLs.
 pub fn build_clean_publish_addr_filter() -> AddrFilter {
     AddrFilter::new(|addrs| {
         let mut filtered: Vec<TransportAddr> = addrs
@@ -63,9 +56,12 @@ pub fn build_clean_publish_addr_filter() -> AddrFilter {
                         && !ip.is_link_local()
                         && !is_fake_or_virtual_ipv4(ip)
                 }
-                TransportAddr::Ip(SocketAddr::V6(v6)) => is_usable_global_ipv6(*v6.ip()),
+                TransportAddr::Ip(SocketAddr::V6(v6)) => {
+                    v6.port() != 0 && is_usable_global_ipv6(*v6.ip())
+                }
                 TransportAddr::Relay(_) => true,
-                _ => true,
+                //严禁将内部CustomTransport穿透句柄泄露到公共DHT或Pkarr目录
+                _ => false,
             })
             .cloned()
             .collect();
@@ -81,9 +77,11 @@ pub fn build_clean_publish_addr_filter() -> AddrFilter {
     })
 }
 
-/// Active bound P2P QUIC node together with its physical interface and NAT diagnostics.
+/// Active bound P2P QUIC node together with its physical interface, direct custom QUIC transport, and NAT diagnostics.
 pub struct BoundXlinkEndpoint {
     pub endpoint: Endpoint,
+    pub direct_endpoint: Endpoint,
+    pub direct_registry: Arc<DirectLinkRegistry>,
     pub physical_nic: PhysicalInterfaceProfile,
     pub nat_profile: NatProfile,
     pub ticket: XlinkTicket,
@@ -118,6 +116,10 @@ pub async fn bind_xlink_endpoint(
     secret_key: SecretKey,
     node_cfg: &NodeSection,
 ) -> Result<BoundXlinkEndpoint> {
+    let direct_registry = DirectLinkRegistry::new();
+    let direct_transport = PhysicalDirectTransport::new(secret_key.public(), direct_registry.clone());
+    let direct_endpoint = bind_direct_custom_endpoint(secret_key.clone(), direct_transport).await?;
+
     let mut builder = Endpoint::builder(presets::Minimal)
         .secret_key(secret_key)
         .alpns(vec![XLINK_ALPN.to_vec()])
@@ -134,9 +136,15 @@ pub async fn bind_xlink_endpoint(
                 .set_is_default_route(true),
         )?;
     } else if node_cfg.bypass_vpn {
-        builder = builder.dns_resolver(build_clean_dns_resolver(&node_cfg.clean_dns_servers));
-
         physical_nic = select_physical_interface(node_cfg.bind_interface.as_deref())?;
+        builder = builder.dns_resolver(build_clean_dns_resolver_on_interface(
+            &node_cfg.clean_dns_servers,
+            physical_nic
+                .interface_name
+                .as_deref()
+                .or(node_cfg.bind_interface.as_deref()),
+        ));
+
         if !physical_nic.skipped_virtual_interfaces.is_empty() {
             info!(
                 skipped = ?physical_nic.skipped_virtual_interfaces,
@@ -177,7 +185,9 @@ pub async fn bind_xlink_endpoint(
                         .set_is_default_route(true),
                 )?;
 
-                if let Some(ext_v4) = nat_profile.external_v4 {
+                if let Some(ext_v4) = nat_profile.external_v4
+                    && ext_v4.port() != 0
+                {
                     info!(
                         interface = ?physical_nic.interface_name,
                         local_v4 = %SocketAddr::new(IpAddr::V4(v4), bind_port),
@@ -190,21 +200,45 @@ pub async fn bind_xlink_endpoint(
             }
 
             if let Some(v6) = physical_nic.ipv6 {
-                let v6_addr = SocketAddr::new(IpAddr::V6(v6), node_cfg.bind_port);
+                //当bind_port为0时预先在物理IPv6接口上分配确定性的非零端口，防止把[v6]:0注册进external_addr
+                let resolved_v6_port = if node_cfg.bind_port != 0 {
+                    node_cfg.bind_port
+                } else {
+                    let preferred_v6_port = nat_profile.local_port;
+                    bind_udp_on_physical_nic(
+                        SocketAddr::new(IpAddr::V6(v6), preferred_v6_port),
+                        physical_nic.interface_name.as_deref(),
+                        true,
+                        64 * 1024,
+                    )
+                    .or_else(|_| {
+                        bind_udp_on_physical_nic(
+                            SocketAddr::new(IpAddr::V6(v6), 0),
+                            physical_nic.interface_name.as_deref(),
+                            true,
+                            64 * 1024,
+                        )
+                    })
+                    .and_then(|s| Ok(s.local_addr()?.port()))
+                    .unwrap_or(0)
+                };
+
+                let v6_addr = SocketAddr::new(IpAddr::V6(v6), resolved_v6_port);
                 info!(
                     interface = ?physical_nic.interface_name,
                     global_v6 = %v6_addr,
                     "Bound directly to physical Global Unicast IPv6 interface"
                 );
-                builder = builder
-                    .bind_addr_with_opts(
-                        v6_addr,
-                        BindOpts::default()
-                            .set_prefix_len(0)
-                            .set_is_default_route(true)
-                            .set_is_required(false),
-                    )?
-                    .external_addr(v6_addr);
+                builder = builder.bind_addr_with_opts(
+                    v6_addr,
+                    BindOpts::default()
+                        .set_prefix_len(0)
+                        .set_is_default_route(true)
+                        .set_is_required(false),
+                )?;
+                if v6_addr.port() != 0 {
+                    builder = builder.external_addr(v6_addr);
+                }
             }
         } else {
             warn!(
@@ -236,7 +270,15 @@ pub async fn bind_xlink_endpoint(
         builder = builder.addr_filter(publish_filter.clone());
 
         if node_cfg.enable_dht {
+            let mut dht_builder = DhtBuilder::default();
+            if let Some(SocketAddr::V4(ext_v4)) = nat_profile.external_v4
+                && !ext_v4.ip().is_private()
+                && !is_fake_or_virtual_ipv4(*ext_v4.ip())
+            {
+                dht_builder.public_ip(*ext_v4.ip());
+            }
             let dht_lookup = DhtAddressLookup::builder()
+                .dht_builder(dht_builder)
                 .addr_filter(publish_filter.clone())
                 .republish_delay(Duration::from_secs(300));
             builder = builder.address_lookup(dht_lookup);
@@ -273,6 +315,8 @@ pub async fn bind_xlink_endpoint(
 
     Ok(BoundXlinkEndpoint {
         endpoint,
+        direct_endpoint,
+        direct_registry,
         physical_nic,
         nat_profile,
         ticket,
@@ -292,6 +336,8 @@ mod tests {
             TransportAddr::Ip("127.0.0.1:19820".parse().unwrap()),
             TransportAddr::Ip("198.18.0.2:19820".parse().unwrap()),
             TransportAddr::Ip("[fe80::1]:19820".parse().unwrap()),
+            TransportAddr::Ip("[2606:4700:4700::1111]:0".parse().unwrap()),
+            TransportAddr::Custom(iroh_base::CustomAddr::from_parts(0x584C_4E4B, &[1, 2, 3, 4])),
             TransportAddr::Ip("192.168.1.50:19820".parse().unwrap()),
             TransportAddr::Ip("203.0.113.42:30049".parse().unwrap()),
             TransportAddr::Ip("[2606:4700:4700::1111]:19820".parse().unwrap()),

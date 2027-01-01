@@ -11,7 +11,10 @@ use serde::{Deserialize, Serialize};
 use tokio::net::UdpSocket;
 use tracing::debug;
 
-use crate::net_bypass::{bind_udp_on_physical_nic, is_fake_or_virtual_ipv4};
+use crate::{
+    clean_dns::resolve_ipv4_on_physical_nic,
+    net_bypass::{bind_udp_on_physical_nic, is_fake_or_virtual_ipv4},
+};
 
 const STUN_MAGIC_COOKIE: u32 = 0x2112_A442;
 const STUN_BINDING_REQUEST: u16 = 0x0001;
@@ -210,7 +213,9 @@ pub async fn resolve_clean_ipv4(
     bind_ip: Ipv4Addr,
     interface_name: Option<&str>,
 ) -> Result<Ipv4Addr> {
-    if let Ok(ip) = host.parse::<Ipv4Addr>() {
+    if let Ok(ip) = resolve_ipv4_on_physical_nic(host, bind_ip, interface_name).await
+        && !is_fake_or_virtual_ipv4(ip)
+    {
         return Ok(ip);
     }
 

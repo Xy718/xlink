@@ -29,6 +29,10 @@ use crate::{
     },
     endpoint::BoundXlinkEndpoint,
     ingress::ula_dns::{PeerDomainMapping, UlaPlan},
+    nat_punch::{
+        DirectLinkRegistry, PunchEnvironmentOverrides, run_initiator_coordinated_punch,
+        run_responder_coordinated_punch,
+    },
     net_bypass::{HIGH_BANDWIDTH_UDP_BUF_BYTES, PhysicalInterfaceProfile, bind_udp_on_physical_nic},
     protocol::{
         DatagramBenchStats, MeshMemberBrief, MeshSyncPayload, OpenRequest, OpenResponse,
@@ -256,6 +260,7 @@ pub struct ConnectionMux {
     acl: Arc<AclPolicy>,
     events: DiagEventLog,
     pool_weak: Option<Weak<PeerPool>>,
+    direct_registry: Option<Arc<DirectLinkRegistry>>,
     datagram_sessions: Arc<RwLock<HashMap<u16, mpsc::Sender<Bytes>>>>,
     reverse_acceptors: Arc<RwLock<HashMap<u16, mpsc::Sender<(SendStream, RecvStream)>>>>,
     next_session_id: AtomicU16,
@@ -269,7 +274,7 @@ impl ConnectionMux {
         acl: Arc<AclPolicy>,
         events: DiagEventLog,
     ) -> Arc<Self> {
-        Self::spawn_with_pool(local_id, conn, acl, events, None)
+        Self::spawn_with_pool(local_id, conn, acl, events, None, None)
     }
 
     pub fn spawn_with_pool(
@@ -278,6 +283,7 @@ impl ConnectionMux {
         acl: Arc<AclPolicy>,
         events: DiagEventLog,
         pool_weak: Option<Weak<PeerPool>>,
+        direct_registry: Option<Arc<DirectLinkRegistry>>,
     ) -> Arc<Self> {
         let stats = conn.stats();
         let mux = Arc::new(Self {
@@ -286,6 +292,7 @@ impl ConnectionMux {
             acl,
             events,
             pool_weak,
+            direct_registry,
             datagram_sessions: Arc::new(RwLock::new(HashMap::new())),
             reverse_acceptors: Arc::new(RwLock::new(HashMap::new())),
             next_session_id: AtomicU16::new(1),
@@ -728,6 +735,20 @@ impl ConnectionMux {
                             .trim_end_matches('/')
                             .to_string(),
                     ),
+                    TransportAddr::Custom(custom_addr) => {
+                        if let Some(ref reg) = self.direct_registry
+                            && let Some((real_sa, _class)) =
+                                reg.resolve_real_socket_addr(custom_addr)
+                        {
+                            let k = match real_sa {
+                                SocketAddr::V6(_) => "DIRECT_IPV6",
+                                SocketAddr::V4(_) => "DIRECT_IPV4",
+                            };
+                            (k.to_string(), real_sa.to_string())
+                        } else {
+                            ("CUSTOM".to_string(), custom_addr.to_string())
+                        }
+                    }
                     other => ("CUSTOM".to_string(), other.to_string()),
                 };
                 let rtt = Some(p.rtt().as_secs_f64() * 1000.0);
@@ -736,6 +757,15 @@ impl ConnectionMux {
             None => ("NEGOTIATING".to_string(), None, None),
         };
         (kind, addr_str, rtt_ms, self.conn.max_datagram_size())
+    }
+
+    pub fn is_relay_path(&self) -> bool {
+        self.inspect_path_summary().0 == "RELAY"
+    }
+
+    pub fn is_direct_path(&self) -> bool {
+        let kind = self.inspect_path_summary().0;
+        kind == "DIRECT_IPV4" || kind == "DIRECT_IPV6"
     }
 
     fn build_auth_request(
@@ -1235,6 +1265,36 @@ impl ConnectionMux {
                 send.write_all(&out).await?;
                 send.finish()?;
             }
+            StreamCommand::NatPunch => {
+                let _ = send.set_priority(StreamPriority::Interactive as i32);
+                let Some(pool) = self.pool_weak.as_ref().and_then(Weak::upgrade) else {
+                    OpenResponse::err(ResponseStatus::ConnectFailed, "PeerPool unavailable")
+                        .write_to(&mut send)
+                        .await?;
+                    let _ = send.finish();
+                    return Ok(());
+                };
+                if !pool.try_acquire_punch_guard(self.conn.remote_id(), true) {
+                    OpenResponse::err(ResponseStatus::ConnectFailed, "NAT punch already in flight")
+                        .write_to(&mut send)
+                        .await?;
+                    let _ = send.finish();
+                    return Ok(());
+                }
+                OpenResponse::ok().write_to(&mut send).await?;
+                let remote_id = self.conn.remote_id();
+                let res = pool
+                    .handle_incoming_nat_punch(remote_id, &mut send, &mut recv)
+                    .await;
+                pool.release_punch_guard(remote_id, false);
+                let _ = send.finish();
+                if let Err(err) = res {
+                    debug!(
+                        remote = %remote_id.fmt_short(),
+                        "Responder NAT punch finished without direct upgrade: {err:#}"
+                    );
+                }
+            }
         }
 
         Ok(())
@@ -1319,10 +1379,21 @@ struct PeerSlot {
     mux_lock: Mutex<Option<Arc<ConnectionMux>>>,
 }
 
+#[derive(Debug, Default)]
+struct PeerPunchState {
+    in_flight: bool,
+    last_attempt: Option<Instant>,
+    legacy_unsupported_until: Option<Instant>,
+}
+
 /// Central peer connection pool and inbound connection acceptor for an `xlink` node.
 pub struct PeerPool {
     node_name: String,
     endpoint: Endpoint,
+    direct_endpoint: Endpoint,
+    direct_registry: Arc<DirectLinkRegistry>,
+    punch_overrides: RwLock<Option<PunchEnvironmentOverrides>>,
+    punch_states: RwLock<HashMap<EndpointId, PeerPunchState>>,
     physical_nic: RwLock<PhysicalInterfaceProfile>,
     nat_profile: NatProfile,
     ticket: XlinkTicket,
@@ -1429,6 +1500,10 @@ impl PeerPool {
         let pool = Arc::new(Self {
             node_name,
             endpoint: bound.endpoint,
+            direct_endpoint: bound.direct_endpoint,
+            direct_registry: bound.direct_registry,
+            punch_overrides: RwLock::new(None),
+            punch_states: RwLock::new(HashMap::new()),
             physical_nic: RwLock::new(bound.physical_nic),
             nat_profile: bound.nat_profile,
             ticket: bound.ticket,
@@ -1444,7 +1519,8 @@ impl PeerPool {
             discovered_members: RwLock::new(HashMap::new()),
         });
 
-        Self::spawn_inbound_acceptor(pool.clone());
+        Self::spawn_inbound_acceptor(pool.clone(), pool.endpoint.clone(), false);
+        Self::spawn_inbound_acceptor(pool.clone(), pool.direct_endpoint.clone(), true);
         pool
     }
 
@@ -1875,18 +1951,6 @@ impl PeerPool {
     /// Singleflight connection acquisition: returns an alive `ConnectionMux` or establishes a new
     /// P2P QUIC connection while coalescing concurrent callers for the same peer.
     pub async fn get_or_connect(self: &Arc<Self>, peer_id: EndpointId) -> Result<Arc<ConnectionMux>> {
-        // Check if an active inbound connection from this peer already exists and is healthy
-        if let Some(in_mux) = self
-            .inbound_muxes
-            .read()
-            .expect("rwlock poisoned")
-            .get(&peer_id)
-            .cloned()
-            && in_mux.is_alive()
-        {
-            return Ok(in_mux);
-        }
-
         let slot = {
             let slots = self.slots.read().expect("rwlock poisoned");
             slots.get(&peer_id).cloned()
@@ -1902,11 +1966,28 @@ impl PeerPool {
                 .expect("just registered peer slot")
         });
 
-        let mut guard = slot.mux_lock.lock().await;
-        if let Some(existing) = guard.as_ref()
-            && existing.is_alive()
+        //快速无锁路径:若inbound_muxes中已存在活跃的物理直连Mux，直接返回
+        let inbound_candidate = self
+            .inbound_muxes
+            .read()
+            .expect("rwlock poisoned")
+            .get(&peer_id)
+            .cloned()
+            .filter(|m| m.is_alive());
+        if let Some(ref in_mux) = inbound_candidate
+            && in_mux.is_direct_path()
         {
-            return Ok(existing.clone());
+            return Ok(in_mux.clone());
+        }
+
+        let mut guard = slot.mux_lock.lock().await;
+        let slot_candidate = guard.as_ref().cloned().filter(|m| m.is_alive());
+        if let Some(best) = select_best_alive_mux(slot_candidate.as_ref(), inbound_candidate.as_ref())
+        {
+            if best.is_relay_path() {
+                self.maybe_spawn_direct_upgrade(peer_id, best.clone());
+            }
+            return Ok(best);
         }
 
         let target_addr = slot.addr.read().expect("rwlock poisoned").clone();
@@ -1941,6 +2022,7 @@ impl PeerPool {
             self.acl.clone(),
             self.events.clone(),
             Some(Arc::downgrade(self)),
+            Some(self.direct_registry.clone()),
         );
         let (path_kind, sel_addr, rtt, mtu) = mux.inspect_path_summary();
         info!(
@@ -1965,8 +2047,296 @@ impl PeerPool {
         );
 
         *guard = Some(mux.clone());
+        drop(guard);
         self.spawn_background_mesh_sync(peer_id, mux.clone());
+        if mux.is_relay_path() {
+            self.maybe_spawn_direct_upgrade(peer_id, mux.clone());
+        }
         Ok(mux)
+    }
+
+    pub fn set_punch_environment_overrides(&self, overrides: Option<PunchEnvironmentOverrides>) {
+        *self.punch_overrides.write().expect("rwlock poisoned") = overrides;
+    }
+
+    fn try_acquire_punch_guard(&self, peer_id: EndpointId, is_responder: bool) -> bool {
+        let mut states = self.punch_states.write().expect("rwlock poisoned");
+        let entry = states.entry(peer_id).or_default();
+        if entry.in_flight {
+            return false;
+        }
+        if !is_responder {
+            if entry
+                .legacy_unsupported_until
+                .is_some_and(|until| Instant::now() < until)
+            {
+                return false;
+            }
+            let cooldown = if self.punch_overrides.read().expect("rwlock poisoned").is_some() {
+                Duration::from_millis(600)
+            } else {
+                Duration::from_secs(25)
+            };
+            if entry
+                .last_attempt
+                .is_some_and(|last| last.elapsed() < cooldown)
+            {
+                return false;
+            }
+            entry.last_attempt = Some(Instant::now());
+        }
+        entry.in_flight = true;
+        true
+    }
+
+    fn release_punch_guard(&self, peer_id: EndpointId, mark_legacy_unsupported: bool) {
+        let mut states = self.punch_states.write().expect("rwlock poisoned");
+        let entry = states.entry(peer_id).or_default();
+        entry.in_flight = false;
+        if mark_legacy_unsupported {
+            entry.legacy_unsupported_until = Some(Instant::now() + Duration::from_secs(600));
+        }
+    }
+
+    pub fn is_punch_in_flight(&self, peer_id: EndpointId) -> bool {
+        self.punch_states
+            .read()
+            .expect("rwlock poisoned")
+            .get(&peer_id)
+            .is_some_and(|s| s.in_flight)
+    }
+
+    async fn handle_incoming_nat_punch(
+        &self,
+        remote_id: EndpointId,
+        send: &mut SendStream,
+        recv: &mut RecvStream,
+    ) -> Result<()> {
+        let nic = self.physical_nic_snapshot();
+        let overrides = self.punch_overrides.read().expect("rwlock poisoned").clone();
+        let _link = run_responder_coordinated_punch(
+            self.endpoint.id(),
+            remote_id,
+            &nic,
+            &self.nat_profile,
+            &self.direct_registry,
+            overrides.as_ref(),
+            send,
+            recv,
+        )
+        .await?;
+        Ok(())
+    }
+
+    ///当检测到对等节点当前仅通过RELAY中继连通时，后台异步触发协调式自适应NAT穿透并热切换至物理直连QUIC连接
+    pub fn maybe_spawn_direct_upgrade(
+        self: &Arc<Self>,
+        peer_id: EndpointId,
+        relay_mux: Arc<ConnectionMux>,
+    ) {
+        if !relay_mux.is_alive() || !relay_mux.is_relay_path() {
+            return;
+        }
+        let pool = self.clone();
+        tokio::spawn(async move {
+            //对称双端同时上线时让EndpointId较大的一方延迟350ms，避免双端同时发起NatPunch信令碰撞
+            if pool.endpoint.id().as_bytes() > peer_id.as_bytes() {
+                tokio::time::sleep(Duration::from_millis(350)).await;
+            }
+            let _ = pool.upgrade_peer_to_direct(peer_id, Some(relay_mux)).await;
+        });
+    }
+
+    pub async fn upgrade_peer_to_direct(
+        self: &Arc<Self>,
+        peer_id: EndpointId,
+        relay_mux_hint: Option<Arc<ConnectionMux>>,
+    ) -> Result<Option<Arc<ConnectionMux>>> {
+        //若已经有活跃直连路径则无需重复穿透
+        if let Some(in_mux) = self
+            .inbound_muxes
+            .read()
+            .expect("rwlock poisoned")
+            .get(&peer_id)
+            .cloned()
+            && in_mux.is_alive()
+            && in_mux.is_direct_path()
+        {
+            return Ok(Some(in_mux));
+        }
+
+        let Some(slot) = self
+            .slots
+            .read()
+            .expect("rwlock poisoned")
+            .get(&peer_id)
+            .cloned()
+        else {
+            return Ok(None);
+        };
+
+        let relay_mux = match relay_mux_hint {
+            Some(m) if m.is_alive() => m,
+            _ => {
+                let guard = slot.mux_lock.lock().await;
+                let in_cand = self
+                    .inbound_muxes
+                    .read()
+                    .expect("rwlock poisoned")
+                    .get(&peer_id)
+                    .cloned()
+                    .filter(|m| m.is_alive());
+                let slot_cand = guard.as_ref().cloned().filter(|m| m.is_alive());
+                match select_best_alive_mux(slot_cand.as_ref(), in_cand.as_ref()) {
+                    Some(m) if m.is_direct_path() => return Ok(Some(m)),
+                    Some(m) => m,
+                    None => return Ok(None),
+                }
+            }
+        };
+
+        if !self.try_acquire_punch_guard(peer_id, false) {
+            return Ok(None);
+        }
+
+        let token = self.outbound_token_for_peer(peer_id);
+        let outcome = self
+            .execute_initiator_direct_upgrade(&slot, peer_id, &relay_mux, token.as_deref())
+            .await;
+
+        match outcome {
+            Ok((direct_mux, mark_legacy)) => {
+                self.release_punch_guard(peer_id, mark_legacy);
+                Ok(direct_mux)
+            }
+            Err(err) => {
+                self.release_punch_guard(peer_id, false);
+                debug!(
+                    alias = %slot.alias,
+                    peer = %peer_id.fmt_short(),
+                    "Background RELAY -> DIRECT upgrade attempt skipped: {err:#}"
+                );
+                Err(err)
+            }
+        }
+    }
+
+    async fn execute_initiator_direct_upgrade(
+        self: &Arc<Self>,
+        slot: &Arc<PeerSlot>,
+        peer_id: EndpointId,
+        relay_mux: &Arc<ConnectionMux>,
+        token: Option<&str>,
+    ) -> Result<(Option<Arc<ConnectionMux>>, bool)> {
+        let (mut send, mut recv) = relay_mux
+            .conn()
+            .open_bi()
+            .await
+            .context("Failed to open NatPunch control stream")?;
+        let _ = send.set_priority(StreamPriority::Interactive as i32);
+
+        let req = relay_mux.build_auth_request(StreamCommand::NatPunch, 0, "nat-punch", 0, token);
+        req.write_to(&mut send).await?;
+        let resp = match OpenResponse::read_from(&mut recv).await {
+            Ok(r) => r,
+            Err(eof_err) => {
+                //兼容尚未升级至自适应穿透协议的旧版本(<v0.1.12)对端节点:静默标记并保持既有中继连接零中断
+                debug!(
+                    alias = %slot.alias,
+                    error = %eof_err,
+                    "Remote peer closed NatPunch stream (likely legacy peer); keeping relay connection"
+                );
+                return Ok((None, true));
+            }
+        };
+        if resp.status != ResponseStatus::Ok {
+            bail!("Remote peer declined NatPunch: {}", resp.message);
+        }
+
+        let nic = self.physical_nic_snapshot();
+        let overrides = self.punch_overrides.read().expect("rwlock poisoned").clone();
+        let link = run_initiator_coordinated_punch(
+            self.endpoint.id(),
+            peer_id,
+            &nic,
+            &self.nat_profile,
+            &self.direct_registry,
+            overrides.as_ref(),
+            &mut send,
+            &mut recv,
+        )
+        .await?;
+        let _ = send.finish();
+
+        let direct_target = EndpointAddr::from_parts(
+            peer_id,
+            [TransportAddr::Custom(link.remote_custom_addr.clone())],
+        );
+        let direct_conn = match tokio::time::timeout(
+            Duration::from_secs(4),
+            self.direct_endpoint.connect(direct_target, XLINK_ALPN),
+        )
+        .await
+        {
+            Ok(Ok(c)) => c,
+            Ok(Err(e)) => {
+                self.direct_registry.remove_peer_links(peer_id);
+                return Err(e).context("Direct QUIC connect over punched link failed");
+            }
+            Err(_) => {
+                self.direct_registry.remove_peer_links(peer_id);
+                bail!("Direct QUIC connect over punched link timed out");
+            }
+        };
+
+        let direct_mux = ConnectionMux::spawn_with_pool(
+            self.direct_endpoint.id(),
+            direct_conn,
+            self.acl.clone(),
+            self.events.clone(),
+            Some(Arc::downgrade(self)),
+            Some(self.direct_registry.clone()),
+        );
+
+        let direct_rtt = tokio::time::timeout(Duration::from_secs(2), direct_mux.ping(token))
+            .await
+            .context("Direct QUIC ping verification timed out")??;
+
+        {
+            let mut guard = slot.mux_lock.lock().await;
+            *guard = Some(direct_mux.clone());
+        }
+        {
+            let mut in_guard = self.inbound_muxes.write().expect("rwlock poisoned");
+            if in_guard
+                .get(&peer_id)
+                .is_some_and(|prev| !prev.is_alive() || prev.is_relay_path())
+            {
+                in_guard.insert(peer_id, direct_mux.clone());
+            }
+        }
+
+        let rtt_ms = direct_rtt.as_secs_f64() * 1000.0;
+        info!(
+            alias = %slot.alias,
+            mode = %link.path_class.label(),
+            remote_addr = %link.remote_addr,
+            rtt_ms,
+            "Upgraded RELAY connection to direct physical QUIC link"
+        );
+        self.events.push(
+            "info",
+            "nat_punch",
+            format!(
+                "节点 {} 已由中继无缝升级为物理直连: 模式={} 地址={} RTT={:.1}ms",
+                slot.alias,
+                link.path_class.label(),
+                link.remote_addr,
+                rtt_ms
+            ),
+        );
+
+        Ok((Some(direct_mux), false))
     }
 
     pub async fn collect_status(
@@ -1990,13 +2360,20 @@ impl PeerPool {
         for slot in slots {
             let addr = slot.addr.read().expect("rwlock poisoned").clone();
             seen_ids.push(addr.id);
-            let maybe_mux = slot.mux_lock.lock().await.clone().or_else(|| {
-                self.inbound_muxes
-                    .read()
-                    .expect("rwlock poisoned")
-                    .get(&addr.id)
-                    .cloned()
-            });
+            let slot_cand = slot
+                .mux_lock
+                .lock()
+                .await
+                .clone()
+                .filter(|m| m.is_alive());
+            let in_cand = self
+                .inbound_muxes
+                .read()
+                .expect("rwlock poisoned")
+                .get(&addr.id)
+                .cloned()
+                .filter(|m| m.is_alive());
+            let maybe_mux = select_best_alive_mux(slot_cand.as_ref(), in_cand.as_ref());
 
             let telem = if let Some(mux) = maybe_mux
                 && mux.is_alive()
@@ -2214,11 +2591,12 @@ impl PeerPool {
 
     pub async fn shutdown(&self) {
         self.endpoint.close().await;
+        self.direct_endpoint.close().await;
     }
 
-    fn spawn_inbound_acceptor(pool: Arc<Self>) {
+    fn spawn_inbound_acceptor(pool: Arc<Self>, accept_ep: Endpoint, is_direct_custom: bool) {
         tokio::spawn(async move {
-            while let Some(incoming) = pool.endpoint.accept().await {
+            while let Some(incoming) = accept_ep.accept().await {
                 let accepting = match incoming.accept() {
                     Ok(a) => a,
                     Err(e) => {
@@ -2249,6 +2627,7 @@ impl PeerPool {
                             }
                             info!(
                                 remote = %remote_id.fmt_short(),
+                                is_direct_custom,
                                 "Accepted incoming P2P QUIC connection"
                             );
                             let mux = ConnectionMux::spawn_with_pool(
@@ -2257,11 +2636,12 @@ impl PeerPool {
                                 pool_clone.acl.clone(),
                                 pool_clone.events.clone(),
                                 Some(Arc::downgrade(&pool_clone)),
+                                Some(pool_clone.direct_registry.clone()),
                             );
                             let (path_kind, sel_addr, _, _) = mux.inspect_path_summary();
                             pool_clone.events.push(
                                 "info",
-                                "peer",
+                                if is_direct_custom { "nat_punch" } else { "peer" },
                                 format!(
                                     "接受对端节点 {} 入站连接 路径={} 地址={}",
                                     remote_id.fmt_short(),
@@ -2269,11 +2649,31 @@ impl PeerPool {
                                     sel_addr.as_deref().unwrap_or("-")
                                 ),
                             );
-                            pool_clone
-                                .inbound_muxes
-                                .write()
-                                .expect("rwlock poisoned")
-                                .insert(remote_id, mux);
+                            {
+                                let mut in_guard =
+                                    pool_clone.inbound_muxes.write().expect("rwlock poisoned");
+                                let keep_existing_direct = !mux.is_direct_path()
+                                    && in_guard
+                                        .get(&remote_id)
+                                        .is_some_and(|prev| prev.is_alive() && prev.is_direct_path());
+                                if !keep_existing_direct {
+                                    in_guard.insert(remote_id, mux.clone());
+                                }
+                            }
+                            if mux.is_direct_path()
+                                && let Some(slot) = pool_clone
+                                    .slots
+                                    .read()
+                                    .expect("rwlock poisoned")
+                                    .get(&remote_id)
+                                    .cloned()
+                                && let Ok(mut guard) = slot.mux_lock.try_lock()
+                                && guard
+                                    .as_ref()
+                                    .is_none_or(|prev| !prev.is_alive() || prev.is_relay_path())
+                            {
+                                *guard = Some(mux);
+                            }
                         }
                         Err(e) => {
                             debug!("Incoming QUIC handshake failed: {e:#}");
@@ -2282,5 +2682,25 @@ impl PeerPool {
                 });
             }
         });
+    }
+}
+
+fn select_best_alive_mux(
+    slot_mux: Option<&Arc<ConnectionMux>>,
+    inbound_mux: Option<&Arc<ConnectionMux>>,
+) -> Option<Arc<ConnectionMux>> {
+    match (slot_mux, inbound_mux) {
+        (Some(s), Some(i)) => {
+            if s.is_direct_path() && !i.is_direct_path() {
+                Some(s.clone())
+            } else if i.is_direct_path() && !s.is_direct_path() {
+                Some(i.clone())
+            } else {
+                Some(s.clone())
+            }
+        }
+        (Some(s), None) => Some(s.clone()),
+        (None, Some(i)) => Some(i.clone()),
+        (None, None) => None,
     }
 }

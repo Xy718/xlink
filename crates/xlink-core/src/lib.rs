@@ -1,8 +1,10 @@
+pub mod clean_dns;
 pub mod config;
 pub mod doctor;
 pub mod endpoint;
 pub mod ingress;
 pub mod ipc;
+pub mod nat_punch;
 pub mod net_bypass;
 pub mod pool;
 pub mod protocol;

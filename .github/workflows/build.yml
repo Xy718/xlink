@@ -59,6 +59,7 @@ jobs:
         run: |
           cargo test -p xlink-core --lib
           cargo test -p xlink-core --test pure_ipv6_ula_native_dns
+          cargo test -p xlink-core --test universal_nat_and_dns
           cargo test --release -p xlink-core --test full_mesh_workload
           cargo test -p xlink-gui --bins
           cargo check -p xlink-cli --all-targets
@@ -118,6 +119,7 @@ jobs:
         run: |
           cargo test -p xlink-core --lib
           cargo test -p xlink-core --test pure_ipv6_ula_native_dns
+          cargo test -p xlink-core --test universal_nat_and_dns
           cargo test -p xlink-gui --bins
 
       - name: Build xlink CLI daemon
@@ -286,8 +288,8 @@ jobs:
           body: |
             ## Xlink ${{ github.ref_name }}
 
-            ### 安全加固与界面优化
-            - **彻底移除开放无密钥临时网络模式**：新装首次启动及旧版无密钥存量配置自动生成并落盘160位密码学随机PSK，设置保存与`xlknet1:`入组邀请码导出/导入全链路拒绝空密钥。
-            - **修复独立组PSK与停用默认组的空口令回退漏洞**：重构`AclPolicy`入站校验，仅匹配已启用且具备非空有效PSK的Overlay网络组，彻底阻断全局密钥留空或默认组覆盖/停用时的回退绕过。
-            - **拓扑节点卡片视觉与丝滑拖拽交互优化**：优化拓扑节点卡片层级质感、完整地址展示、一键复制交互与自由拖拽连线跟随体验。
-            - **UI四合一规范门禁闭环**：全面清除界面圆括号承载数据并接入`no-paren-data`与`no-open-keyless`静态门禁，计数胶囊、进程PID芯片、协议标签与表单约束提示统一拆分为结构化子组件。
+            ### 跨平台自适应NAT穿透、反Fake-IP纯净DNS与自适应视口优化
+            - **全拓扑自适应P2P穿透引擎与物理直连QUIC传输层**：支持锥型NAT与顺序步长或随机端口对称型NAT4两阶段自适应打洞、可预测步长双NAT4窄窗口穿透、双栈全局单播IPv6防火墙双向对穿，连接池检测到中继链路后自动在后台完成穿透并无感热升级为物理直连。
+            - **路由器NAT Hairpin回环失效绕行与多物理网卡发现**：自动交换活跃物理网卡局域网候选地址并赋予亚毫秒内网抢占优先级，规避同路由器或企业多VLAN环境下WAN口U-turn回环丢包。
+            - **物理网卡硬件直绑UDP/TCP纯净DNS解析器**：基于跨平台硬件接口索引将UDP与TCP查询直接绑定物理网卡，全记录类型自动识别并剔除Clash、Mihomo、Sing-box等虚拟TUN网卡的Fake-IP污染应答，遇UDP截断或封禁时无缝切换物理网卡TCP-53。
+            - **全视口弹性自适应布局**：重构桌面端首屏与各子视图弹性高度分配，彻底消除默认窗口尺寸下的外层纵向滚动条与底部属性栏裁切。

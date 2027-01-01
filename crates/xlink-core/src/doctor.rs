@@ -183,7 +183,7 @@ pub async fn run_network_doctor(
                 id: "nat_matrix".to_string(),
                 title: "NAT穿透与公网可达性".to_string(),
                 status: "ok".to_string(),
-                detail: "当前网络为对称型NAT4，已启用中继策略提供打洞信令与盲转兜底".to_string(),
+                detail: "当前网络为对称型NAT4，已启用中继信令，支持与锥型NAT对端或顺序步长NAT4对端自动多端口穿透直连，并在双端严格随机NAT4时自动平滑回退中继".to_string(),
                 action_hint: None,
             });
         }
@@ -299,7 +299,7 @@ async fn probe_single_peer(
 
     let connect_res =
         tokio::time::timeout(Duration::from_secs(7), runtime.pool.get_or_connect(peer_id)).await;
-    let mux = match connect_res {
+    let mut mux = match connect_res {
         Ok(Ok(m)) => m,
         Ok(Err(e)) => {
             return PeerProbeResult {
@@ -329,6 +329,23 @@ async fn probe_single_peer(
             };
         }
     };
+
+    //若刚建立中继连接且后台自适应NAT穿透正在并发执行，等待最多2.6秒以展示升级后的真实物理直连状态
+    if mux.is_relay_path() {
+        let wait_deadline = tokio::time::Instant::now() + Duration::from_millis(2600);
+        while tokio::time::Instant::now() < wait_deadline {
+            if let Ok(latest) = runtime.pool.get_or_connect(peer_id).await
+                && latest.is_direct_path()
+            {
+                mux = latest;
+                break;
+            }
+            if !runtime.pool.is_punch_in_flight(peer_id) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+    }
 
     let (path_kind, selected_addr, path_rtt, datagram_mtu) = mux.inspect_path_summary();
     let tok = runtime.pool.outbound_token_for_peer(peer_id);

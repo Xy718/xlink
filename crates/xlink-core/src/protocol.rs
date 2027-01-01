@@ -1,7 +1,11 @@
+use std::net::{Ipv4Addr, SocketAddr};
+
 use anyhow::{Result, bail};
 use bytes::{BufMut, Bytes, BytesMut};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+use crate::stun::NatKind;
 
 pub const STREAM_MAGIC: &[u8; 4] = b"XLK1";
 const DATAGRAM_MAGIC: u8 = 0xD1;
@@ -41,6 +45,7 @@ pub enum StreamCommand {
     BenchStream = 0x07,
     BenchDatagram = 0x08,
     MeshSync = 0x09,
+    NatPunch = 0x0A,
 }
 
 impl TryFrom<u8> for StreamCommand {
@@ -57,6 +62,7 @@ impl TryFrom<u8> for StreamCommand {
             0x07 => Ok(Self::BenchStream),
             0x08 => Ok(Self::BenchDatagram),
             0x09 => Ok(Self::MeshSync),
+            0x0A => Ok(Self::NatPunch),
             other => bail!("Unknown XLK1 stream command: 0x{other:02x}"),
         }
     }
@@ -228,6 +234,46 @@ pub struct MeshSyncPayload {
     pub ticket: Option<String>,
     #[serde(default)]
     pub members: Vec<MeshMemberBrief>,
+}
+
+///双向自适应NAT穿透协商报文(通过已鉴权的QUIC控制流双向交换)
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct NatPunchOffer {
+    pub protocol_version: u8,
+    pub nat_kind: NatKind,
+    ///本机活跃物理网卡绑定的局域网直连候选地址(用于同网段/跨子网内网直连及规避路由器NAT Hairpin/U-turn回环失效)
+    #[serde(default)]
+    pub lan_addrs: Vec<SocketAddr>,
+    ///本机物理网卡绑定的全局单播IPv6候选地址(双端并发双向穿透状态化IPv6防火墙)
+    #[serde(default)]
+    pub global_v6_addrs: Vec<SocketAddr>,
+    ///当本机具备公网IPv4或锥型NAT(NAT1~NAT3)时，专用穿透套接字实时测得的固定公网IPv4:Port
+    #[serde(default)]
+    pub cone_external_v4: Option<SocketAddr>,
+    ///当本机为对称型NAT(NAT4)时，实时STUN测得的公网出口IPv4
+    #[serde(default)]
+    pub sym_public_ipv4: Option<Ipv4Addr>,
+    ///当本机为对称型NAT(NAT4)时，连续探测套接字测得的基准公网端口与全量采样端口
+    #[serde(default)]
+    pub sym_base_port: Option<u16>,
+    #[serde(default)]
+    pub sym_sample_ports: Vec<u16>,
+    ///连续相邻套接字测得的端口步长(p2 - p1)；绝对值1..=64表示顺序可预测NAT4，其余表示随机端口NAT4
+    #[serde(default)]
+    pub sym_port_stride: Option<i32>,
+    ///16字节一次性随机会话盐值，双方合成BLAKE3会话密钥为所有UDP探测帧计算128位MAC防伪造
+    pub punch_nonce: [u8; 16],
+    ///本次穿透链路的单调递增代数ID，编码进CustomAddr以支持网络漫游后无缝重建新直连路径
+    pub link_generation: u64,
+}
+
+///穿透双向确认信号(确保双端均已注册PunchedUdpLink后再发起直连QUIC握手，彻底消除首包竞态)
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct NatPunchCommit {
+    pub ready: bool,
+    pub path_label: String,
+    #[serde(default)]
+    pub observed_remote: Option<SocketAddr>,
 }
 
 /// Encodes an application UDP packet into one or more QUIC RFC 9221 Datagram frames
