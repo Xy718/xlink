@@ -29,7 +29,7 @@
 
   //全局前端状态快照
   const appState = {
-    version: "0.1.16",
+    version: "0.1.17",
     mode: "stopped",
     daemonPid: null,
     configPath: "",
@@ -412,6 +412,54 @@
     }
   }
 
+  //按宿主操作系统切换一体化顶栏自定义窗口控制组(Windows/Linux隐藏系统原生标题栏，macOS保留系统红黄绿控件)
+  function detectInitialHostOs() {
+    const raw = `${navigator.userAgentData?.platform || ""} ${navigator.platform || ""} ${navigator.userAgent || ""}`.toLowerCase();
+    if (raw.includes("win")) return "windows";
+    if (raw.includes("linux")) return "linux";
+    return "macos";
+  }
+
+  function syncMaximizedButtonState(isMaximized) {
+    const maxFlag = Boolean(isMaximized);
+    document.body.classList.toggle("is-window-maximized", maxFlag);
+    const maxBtn = $("btn-win-max");
+    if (!maxBtn) return;
+    const iconName = maxFlag ? "window-restore" : "window-maximize";
+    const label = maxFlag ? "向下还原" : "最大化";
+    maxBtn.setAttribute("aria-label", label);
+    maxBtn.innerHTML = iconSvg(iconName, "sm");
+    if (window.XlinkTooltip && typeof window.XlinkTooltip.set === "function") {
+      window.XlinkTooltip.set(maxBtn, label, { pos: "bottom" });
+    } else {
+      maxBtn.setAttribute("data-tooltip", label);
+    }
+  }
+
+  async function refreshWindowMaximizedState() {
+    if (appState.hostOs === "macos") return;
+    try {
+      const isMax = await invokeCmd("gui_window_control", { action: "is_maximized" });
+      if (typeof isMax === "boolean") {
+        syncMaximizedButtonState(isMax);
+      }
+    } catch (_) {}
+  }
+
+  function syncPlatformWindowChrome(hostOs) {
+    const useCustom = hostOs === "windows" || hostOs === "linux";
+    document.body.classList.toggle("has-custom-titlebar", useCustom);
+    const winCtrls = $("window-controls");
+    if (winCtrls) {
+      winCtrls.classList.toggle("hidden", !useCustom);
+    }
+    if (useCustom) {
+      refreshWindowMaximizedState();
+    } else {
+      document.body.classList.remove("is-window-maximized");
+    }
+  }
+
   //将后端bootstrap完整快照同步至界面
   function applyBootstrapPayload(payload) {
     appState.version = payload.version || payload.status?.version || appState.version;
@@ -420,6 +468,7 @@
     appState.configPath = payload.config_path;
     appState.cliBinaryPath = payload.cli_binary_path;
     appState.hostOs = payload.host_os || "macos";
+    syncPlatformWindowChrome(appState.hostOs);
     appState.networkInventory = payload.network_inventory || appState.networkInventory;
     appState.config = payload.config;
     appState.status = payload.status;
@@ -1900,7 +1949,7 @@
       error: "",
     };
 
-    const curVer = normalizeVer(u.current_version || appState.version || "0.1.16");
+    const curVer = normalizeVer(u.current_version || appState.version || "0.1.17");
     const curSem = parseSemver(curVer);
     const repo = u.repo || appState.config?.update?.repo || "Xy718/xlink";
     const repoTextEl = $("upd-repo-text");
@@ -2307,7 +2356,7 @@
           } else if (st.has_update && st.latest_version) {
             showToast(`检查完成，发现新版本v${normalizeVer(st.latest_version)}`);
           } else {
-            const cur = normalizeVer(st.current_version || appState.version || "0.1.16");
+            const cur = normalizeVer(st.current_version || appState.version || "0.1.17");
             showToast(`检查完成，当前v${cur}已是最新正式版`);
           }
         }
@@ -3816,6 +3865,55 @@
       showToast("已清除自定义访问令牌");
     });
 
+    const winMinBtn = $("btn-win-min");
+    if (winMinBtn) {
+      winMinBtn.addEventListener("click", async () => {
+        if (window.XlinkTooltip) window.XlinkTooltip.hide();
+        try {
+          await invokeCmd("gui_window_control", { action: "minimize" });
+        } catch (err) {
+          showToast(String(err));
+        }
+      });
+    }
+
+    const winMaxBtn = $("btn-win-max");
+    if (winMaxBtn) {
+      winMaxBtn.addEventListener("click", async () => {
+        if (window.XlinkTooltip) window.XlinkTooltip.hide();
+        try {
+          const isMax = await invokeCmd("gui_window_control", { action: "toggle_maximize" });
+          if (typeof isMax === "boolean") {
+            syncMaximizedButtonState(isMax);
+          }
+        } catch (err) {
+          showToast(String(err));
+        }
+      });
+    }
+
+    const winCloseBtn = $("btn-win-close");
+    if (winCloseBtn) {
+      winCloseBtn.addEventListener("click", async () => {
+        if (window.XlinkTooltip) window.XlinkTooltip.hide();
+        try {
+          await invokeCmd("gui_window_control", { action: "close" });
+        } catch (err) {
+          showToast(String(err));
+        }
+      });
+    }
+
+    let winResizeSyncTimer = null;
+    window.addEventListener("resize", () => {
+      if (appState.hostOs === "macos") return;
+      if (winResizeSyncTimer) clearTimeout(winResizeSyncTimer);
+      winResizeSyncTimer = setTimeout(() => {
+        winResizeSyncTimer = null;
+        refreshWindowMaximizedState();
+      }, 120);
+    });
+
     //监听系统托盘发来的复制凭证、版本更新与状态刷新事件
     if (tauriEvent && typeof tauriEvent.listen === "function") {
       tauriEvent.listen("tray://copy-ticket", () => {
@@ -3834,6 +3932,8 @@
   }
 
   async function boot() {
+    appState.hostOs = detectInitialHostOs();
+    syncPlatformWindowChrome(appState.hostOs);
     bindEvents();
     try {
       const payload = await invokeCmd("gui_bootstrap");

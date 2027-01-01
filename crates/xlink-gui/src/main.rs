@@ -23,7 +23,7 @@ use crate::state::{
     gui_open_external_url, gui_poll_status, gui_quit_app, gui_render_service, gui_run_bench,
     gui_run_doctor, gui_run_ping, gui_start_embedded, gui_stop_engine, gui_update_apply,
     gui_update_check, gui_update_gh_login, gui_update_gh_login_cancel, gui_update_status,
-    gui_validate_mapping,
+    gui_validate_mapping, gui_window_control,
 };
 
 fn main() {
@@ -53,6 +53,11 @@ fn main() {
     tauri::Builder::default()
         .manage(shared_state.clone())
         .setup(move |app| {
+            #[cfg(not(target_os = "macos"))]
+            if let Some(main_win) = app.get_webview_window("main") {
+                //Windows与Linux移除冗余系统原生标题栏，统一复用WebView一体化顶栏拖拽与窗口控制
+                let _ = main_win.set_decorations(false);
+            }
             setup_system_tray(app.handle(), shared_state.clone())?;
             Ok(())
         })
@@ -92,6 +97,7 @@ fn main() {
             gui_update_gh_login_cancel,
             gui_open_external_url,
             gui_elevate_native_daemon,
+            gui_window_control,
             gui_quit_app,
         ])
         .run(tauri::generate_context!())

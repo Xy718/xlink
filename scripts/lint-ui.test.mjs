@@ -783,3 +783,46 @@ test("版本更新弹窗严禁暴露无意义的GitHub CLI授权栏或gh_cli状�
   assert.doesNotMatch(html, /GitHub CLI|upd-gh-cli-row|upd-gh-device-box/);
   assert.doesNotMatch(appJs, /GitHub CLI|upd-gh-cli-row|gh_cli/);
 });
+
+test("Windows打包配置与顶栏必须移除冗余系统原生标题栏并具备完整Tauri拖拽与窗口控制契约", () => {
+  const winConfPath = path.resolve(realUiDir, "../tauri.windows.bundle.json");
+  const baseConfPath = path.resolve(realUiDir, "../tauri.conf.json");
+  const capPath = path.resolve(realUiDir, "../capabilities/default.json");
+
+  const winConf = JSON.parse(fs.readFileSync(winConfPath, "utf8"));
+  const baseConf = JSON.parse(fs.readFileSync(baseConfPath, "utf8"));
+  const cap = JSON.parse(fs.readFileSync(capPath, "utf8"));
+
+  const winMain = winConf?.app?.windows?.[0];
+  const baseMain = baseConf?.app?.windows?.[0];
+  assert.ok(winMain, "tauri.windows.bundle.json必须声明main窗口无边框覆盖配置");
+  assert.equal(winMain.decorations, false, "Windows窗口必须禁用冗余系统原生蓝色标题栏");
+  assert.equal(winMain.shadow, true, "Windows无边框窗口必须开启DWM原生阴影与Win11圆角");
+  assert.equal(winMain.acceptFirstMouse, true);
+  assert.equal(winMain.width, baseMain.width);
+  assert.equal(winMain.height, baseMain.height);
+  assert.equal(winMain.minWidth, baseMain.minWidth);
+  assert.equal(winMain.minHeight, baseMain.minHeight);
+
+  const perms = new Set(cap.permissions || []);
+  for (const reqPerm of [
+    "core:window:allow-start-dragging",
+    "core:window:allow-minimize",
+    "core:window:allow-maximize",
+    "core:window:allow-unmaximize",
+    "core:window:allow-toggle-maximize",
+    "core:window:allow-close",
+  ]) {
+    assert.ok(perms.has(reqPerm), `capabilities/default.json缺少窗口控制权限: ${reqPerm}`);
+  }
+
+  const html = fs.readFileSync(path.join(realUiDir, "index.html"), "utf8");
+  assert.match(
+    html,
+    /<header[^>]*class="topbar"[^>]*data-tauri-drag-region="deep"/,
+    ".topbar必须声明data-tauri-drag-region=\"deep\"以支持空白区拖拽与双击最大化"
+  );
+  for (const btnId of ["btn-win-min", "btn-win-max", "btn-win-close"]) {
+    assert.ok(html.includes(`id="${btnId}"`), `index.html必须包含窗口控制按钮#${btnId}`);
+  }
+});

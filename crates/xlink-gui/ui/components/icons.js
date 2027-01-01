@@ -11,6 +11,9 @@
     close: "M4.25 4.25L11.75 11.75M11.75 4.25L4.25 11.75",
     refresh: "M13 8A5 5 0 1 1 11.6 4.5M13 2.75V5.5H10.25",
     copy: "M5.75 5.75H12.25V12.25H5.75ZM3.75 10.25H3.25V3.25H10.25V3.75",
+    "window-minimize": "M3.5 8H12.5",
+    "window-maximize": "M3.75 3.75H12.25V12.25H3.75Z",
+    "window-restore": "M3.5 5.75H10.25V12.5H3.5ZM5.75 5.75V3.5H12.5V10.25H10.25",
   };
 
   const VALID_SIZES = new Set(["xs", "sm", "md"]);

@@ -6291,7 +6291,7 @@ dependencies = [
 
 [[package]]
 name = "xlink-cli"
-version = "0.1.16"
+version = "0.1.17"
 dependencies = [
  "anyhow",
  "clap",
@@ -6308,7 +6308,7 @@ dependencies = [
 
 [[package]]
 name = "xlink-core"
-version = "0.1.16"
+version = "0.1.17"
 dependencies = [
  "anyhow",
  "blake3",
@@ -6346,7 +6346,7 @@ dependencies = [
 
 [[package]]
 name = "xlink-gui"
-version = "0.1.16"
+version = "0.1.17"
 dependencies = [
  "anyhow",
  "libc",

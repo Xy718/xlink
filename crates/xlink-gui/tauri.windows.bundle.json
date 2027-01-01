@@ -1,4 +1,21 @@
 {
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "Xlink",
+        "width": 1080,
+        "height": 740,
+        "minWidth": 900,
+        "minHeight": 620,
+        "resizable": true,
+        "center": true,
+        "decorations": false,
+        "shadow": true,
+        "acceptFirstMouse": true
+      }
+    ]
+  },
   "bundle": {
     "targets": ["nsis", "msi"],
     "resources": {

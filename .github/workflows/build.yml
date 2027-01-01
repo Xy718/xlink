@@ -193,7 +193,7 @@ jobs:
 
           $unProc = Start-Process -FilePath (Join-Path $instDir "uninstall.exe") -ArgumentList "/S" -Wait -PassThru
           if ($unProc.ExitCode -ne 0) { throw "NSIS silent uninstall failed with exit code $($unProc.ExitCode)" }
-          for ($i = 0; $i -lt 20; $i++) {
+          for ($i = 0; $i -lt 90; $i++) {
             if (-not (Test-Path -LiteralPath (Join-Path $instDir "xlink-gui.exe"))) { break }
             Start-Sleep -Milliseconds 500
           }
@@ -288,7 +288,7 @@ jobs:
           body: |
             ## Xlink ${{ github.ref_name }}
 
-            ### 三通道自适应在线更新、字面量IP加密DoH防53端口劫持与首屏一键提权交互
-            - **代理与TUN环境三通道自适应更新检查**：在线更新请求按`系统代理 -> 系统原生/TUN透明分流DNS -> 反污染纯净DNS`顺序自动切换，原生读取Windows注册表`Internet Settings`、macOS系统代理与环境变量，彻底解决Clash/Mihomo/Sing-box TUN开启53端口Fake-IP劫持时检查更新与下载安装包DNS超时的问题。
-            - **字面量IP加密DoH防53端口劫持与Windows网卡索引锁定**：当物理网卡上的UDP-53与TCP-53查询均被本机TUN防火墙拦截返回Fake-IP时，自动升级至无需前置域名解析的字面量IP HTTPS 443端口DoH并发竞速取回真实公网地址，并在Windows `bind`后二次锁定`IP_UNICAST_IF`出口网卡索引，确保代理环境下STUN公网NAT探测稳定就绪。
-            - **首屏`ULA待提权`一键直达与更新弹窗精简**：首屏右上角`本地接入网关`卡片与底部属性栏支持直接点击`ULA待提权`完成特权守护授权切换，取消授权时自动无损恢复原内嵌引擎；移除公开仓库版本更新弹窗中冗余的GitHub CLI凭证栏。
+            ### Windows与Linux一体化无边框顶栏、原生拖拽控制与窄屏拓扑防截断优化
+            - **移除冗余系统原生标题栏**：Windows与Linux桌面端关闭系统原生标题栏装饰，消除双标题栏割裂感，同时完整保留Windows DWM原生窗口阴影、Win11圆角、四边拖拽缩放与系统分屏贴靠手势。
+            - **一体化顶栏拖拽与SVG窗口控制组**：应用顶栏空白区原生支持按住拖动窗口与双击切换最大化，右上角集成统一光学线宽的SVG`最小化`、`最大化/向下还原`、`关闭至托盘`控件组及自定义悬浮提示，并在`900px`最窄窗口下自适应保持单行零折行。
+            - **拓扑本机卡片多字符网卡名防截断**：拓宽首屏拓扑本机端点列宽，确保Windows多字符网卡标识与`IPv4:端口`并排完整显示不贴边。

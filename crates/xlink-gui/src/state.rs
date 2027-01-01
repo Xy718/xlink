@@ -1851,6 +1851,50 @@ pub async fn gui_elevate_native_daemon(
 }
 
 #[tauri::command]
+pub fn gui_window_control(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, Arc<GuiAppState>>,
+    action: String,
+) -> Result<bool, String> {
+    match action.trim() {
+        "minimize" => {
+            window.minimize().map_err(|e| format!("最小化窗口失败: {e}"))?;
+            Ok(false)
+        }
+        "toggle_maximize" => {
+            let maximized = window
+                .is_maximized()
+                .map_err(|e| format!("查询窗口最大化状态失败: {e}"))?;
+            if maximized {
+                window
+                    .unmaximize()
+                    .map_err(|e| format!("还原窗口尺寸失败: {e}"))?;
+                Ok(false)
+            } else {
+                window
+                    .maximize()
+                    .map_err(|e| format!("最大化窗口失败: {e}"))?;
+                Ok(true)
+            }
+        }
+        "is_maximized" => window
+            .is_maximized()
+            .map_err(|e| format!("查询窗口最大化状态失败: {e}")),
+        "close" => {
+            if !state.should_allow_exit() {
+                window
+                    .hide()
+                    .map_err(|e| format!("隐藏窗口至系统托盘失败: {e}"))?;
+            } else {
+                window.close().map_err(|e| format!("关闭窗口失败: {e}"))?;
+            }
+            Ok(false)
+        }
+        other => Err(format!("不支持的窗口控制动作: {other}")),
+    }
+}
+
+#[tauri::command]
 pub async fn gui_quit_app(
     app: tauri::AppHandle,
     state: tauri::State<'_, Arc<GuiAppState>>,

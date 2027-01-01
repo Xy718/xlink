@@ -45,6 +45,7 @@ export const XLINK_REQUIRED_ROUNDED_SELECTORS = [
   ".nav-tab",
   ".sub-tab",
   ".btn",
+  ".win-ctrl-btn",
   ".chip-btn",
   ".domain-chip",
   ".mini-chip",
