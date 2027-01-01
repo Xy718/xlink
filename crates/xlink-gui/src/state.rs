@@ -36,6 +36,38 @@ pub struct GuiAppState {
     pub allow_exit: Arc<AtomicBool>,
 }
 
+enum RuntimeDispatch {
+    Attached(PathBuf),
+    Embedded(Arc<DaemonController>),
+    Inactive,
+}
+
+enum SnapshotDispatch {
+    Attached(PathBuf),
+    Embedded(Arc<DaemonController>),
+    Stopped {
+        config_path: PathBuf,
+        config: XlinkConfig,
+        last_error: Option<String>,
+    },
+    Uninitialized,
+}
+
+enum UpdaterDispatch {
+    Attached(PathBuf),
+    Embedded(Arc<DaemonController>),
+    Standalone,
+}
+
+enum UpdateCheckDispatch {
+    Attached {
+        ipc_path: PathBuf,
+        mutated_creds: bool,
+    },
+    Embedded(Arc<DaemonController>),
+    Standalone,
+}
+
 enum EngineMode {
     Uninitialized,
     Attached {
@@ -186,6 +218,7 @@ impl GuiAppState {
     }
 
     pub async fn poll_status(&self) -> Result<GuiPollPayload, String> {
+        let inventory = list_host_network_inventory();
         let mut guard = self.engine.lock().await;
         if matches!(*guard, EngineMode::Uninitialized) {
             *guard = initialize_dual_mode_engine().await;
@@ -201,7 +234,6 @@ impl GuiAppState {
             *guard = attached;
         }
 
-        let inventory = list_host_network_inventory();
         match &*guard {
             EngineMode::Attached {
                 ipc_path,
@@ -212,6 +244,7 @@ impl GuiAppState {
                 let ipc_p = ipc_path.clone();
                 let cp = config_path.clone();
                 let cfg = cached_config.clone();
+                drop(guard);
                 match call_daemon_ipc(&ipc_p, IpcRequest::Status).await {
                     Ok(IpcResponse::Status { report, pid, .. }) => Ok(GuiPollPayload {
                         version: report.version.clone(),
@@ -224,12 +257,20 @@ impl GuiAppState {
                     _ => {
                         //守护进程可能刚完成热重启并切换了本地IPC端口，优先立即探测新ipc.addr
                         if let Some(reattached) = try_attach_external_daemon().await {
-                            *guard = reattached;
-                            if let EngineMode::Attached {
-                                ipc_path: new_ipc, ..
-                            } = &*guard
+                            let new_ipc = match &reattached {
+                                EngineMode::Attached { ipc_path, .. } => Some(ipc_path.clone()),
+                                _ => None,
+                            };
+                            {
+                                let mut relock = self.engine.lock().await;
+                                if matches!(&*relock, EngineMode::Attached { ipc_path, .. } if *ipc_path == ipc_p)
+                                {
+                                    *relock = reattached;
+                                }
+                            }
+                            if let Some(n_ipc) = new_ipc
                                 && let Ok(IpcResponse::Status { report, pid, .. }) =
-                                    call_daemon_ipc(new_ipc, IpcRequest::Status).await
+                                    call_daemon_ipc(&n_ipc, IpcRequest::Status).await
                             {
                                 return Ok(GuiPollPayload {
                                     version: report.version.clone(),
@@ -242,12 +283,18 @@ impl GuiAppState {
                             }
                         }
 
-                        *guard = EngineMode::Stopped {
-                            config_path: cp,
-                            config: cfg,
-                            last_error: None,
-                            manual_stop: false,
-                        };
+                        {
+                            let mut relock = self.engine.lock().await;
+                            if matches!(&*relock, EngineMode::Attached { ipc_path, .. } if *ipc_path == ipc_p)
+                            {
+                                *relock = EngineMode::Stopped {
+                                    config_path: cp,
+                                    config: cfg,
+                                    last_error: None,
+                                    manual_stop: false,
+                                };
+                            }
+                        }
                         Ok(GuiPollPayload {
                             version: XLINK_VERSION.to_string(),
                             mode: "stopped".to_string(),
@@ -260,7 +307,9 @@ impl GuiAppState {
                 }
             }
             EngineMode::Embedded { controller, .. } => {
-                let rt = controller.runtime().await;
+                let ctrl = controller.clone();
+                drop(guard);
+                let rt = ctrl.runtime().await;
                 let report = rt.status().await;
                 Ok(GuiPollPayload {
                     version: report.version.clone(),
@@ -271,14 +320,18 @@ impl GuiAppState {
                     last_error: None,
                 })
             }
-            EngineMode::Stopped { last_error, .. } => Ok(GuiPollPayload {
-                version: XLINK_VERSION.to_string(),
-                mode: "stopped".to_string(),
-                daemon_pid: None,
-                status: None,
-                network_inventory: inventory,
-                last_error: last_error.clone(),
-            }),
+            EngineMode::Stopped { last_error, .. } => {
+                let err = last_error.clone();
+                drop(guard);
+                Ok(GuiPollPayload {
+                    version: XLINK_VERSION.to_string(),
+                    mode: "stopped".to_string(),
+                    daemon_pid: None,
+                    status: None,
+                    network_inventory: inventory,
+                    last_error: err,
+                })
+            }
             EngineMode::Uninitialized => unreachable!(),
         }
     }
@@ -434,11 +487,33 @@ impl GuiAppState {
         build_bootstrap_payload(&mut guard, &self.standalone_updater).await
     }
 
-    pub async fn run_ping(&self, peer: String, count: u32) -> Result<PingResultPayload, String> {
+    async fn runtime_dispatch(&self) -> RuntimeDispatch {
         let guard = self.engine.lock().await;
-        let (peer_id, path_kind, samples_ms) = match &*guard {
-            EngineMode::Attached { ipc_path, .. } => {
-                match call_daemon_ipc(ipc_path, IpcRequest::Ping { peer, count })
+        match &*guard {
+            EngineMode::Attached { ipc_path, .. } => RuntimeDispatch::Attached(ipc_path.clone()),
+            EngineMode::Embedded { controller, .. } => {
+                RuntimeDispatch::Embedded(controller.clone())
+            }
+            _ => RuntimeDispatch::Inactive,
+        }
+    }
+
+    async fn updater_dispatch(&self) -> UpdaterDispatch {
+        let guard = self.engine.lock().await;
+        match &*guard {
+            EngineMode::Attached { ipc_path, .. } => UpdaterDispatch::Attached(ipc_path.clone()),
+            EngineMode::Embedded { controller, .. } => {
+                UpdaterDispatch::Embedded(controller.clone())
+            }
+            _ => UpdaterDispatch::Standalone,
+        }
+    }
+
+    pub async fn run_ping(&self, peer: String, count: u32) -> Result<PingResultPayload, String> {
+        let target = self.runtime_dispatch().await;
+        let (peer_id, path_kind, samples_ms) = match target {
+            RuntimeDispatch::Attached(ipc_path) => {
+                match call_daemon_ipc(&ipc_path, IpcRequest::Ping { peer, count })
                     .await
                     .map_err(|e| format!("{e:#}"))?
                 {
@@ -451,13 +526,15 @@ impl GuiAppState {
                     _ => return Err("非预期的IPC Ping响应".to_string()),
                 }
             }
-            EngineMode::Embedded { controller, .. } => {
+            RuntimeDispatch::Embedded(controller) => {
                 let rt = controller.runtime().await;
                 execute_ping(&rt, &peer, count)
                     .await
                     .map_err(|e| format!("{e:#}"))?
             }
-            _ => return Err("引擎未启动，请先启动内嵌引擎或接管后台服务".to_string()),
+            RuntimeDispatch::Inactive => {
+                return Err("引擎未启动，请先启动内嵌引擎或接管后台服务".to_string());
+            }
         };
 
         let (min_ms, avg_ms, max_ms) = if samples_ms.is_empty() {
@@ -485,11 +562,10 @@ impl GuiAppState {
         duration_secs: u64,
         udp_mbps: u64,
     ) -> Result<BenchmarkReport, String> {
-        let guard = self.engine.lock().await;
-        match &*guard {
-            EngineMode::Attached { ipc_path, .. } => {
+        match self.runtime_dispatch().await {
+            RuntimeDispatch::Attached(ipc_path) => {
                 match call_daemon_ipc(
-                    ipc_path,
+                    &ipc_path,
                     IpcRequest::Bench {
                         peer,
                         duration_secs,
@@ -504,21 +580,22 @@ impl GuiAppState {
                     _ => Err("非预期的IPC压测响应".to_string()),
                 }
             }
-            EngineMode::Embedded { controller, .. } => {
+            RuntimeDispatch::Embedded(controller) => {
                 let rt = controller.runtime().await;
                 execute_bench(&rt, &peer, duration_secs, udp_mbps)
                     .await
                     .map_err(|e| format!("{e:#}"))
             }
-            _ => Err("引擎未启动，请先启动内嵌引擎或接管后台服务".to_string()),
+            RuntimeDispatch::Inactive => {
+                Err("引擎未启动，请先启动内嵌引擎或接管后台服务".to_string())
+            }
         }
     }
 
     pub async fn run_doctor(&self, peer: Option<String>) -> Result<NetworkDoctorReport, String> {
-        let guard = self.engine.lock().await;
-        match &*guard {
-            EngineMode::Attached { ipc_path, .. } => {
-                match call_daemon_ipc(ipc_path, IpcRequest::Doctor { peer })
+        match self.runtime_dispatch().await {
+            RuntimeDispatch::Attached(ipc_path) => {
+                match call_daemon_ipc(&ipc_path, IpcRequest::Doctor { peer })
                     .await
                     .map_err(|e| format!("{e:#}"))?
                 {
@@ -527,19 +604,43 @@ impl GuiAppState {
                     _ => Err("非预期的IPC自检响应".to_string()),
                 }
             }
-            EngineMode::Embedded { controller, .. } => {
+            RuntimeDispatch::Embedded(controller) => {
                 let rt = controller.runtime().await;
                 Ok(run_network_doctor(&rt, peer.as_deref()).await)
             }
-            _ => Err("引擎未启动，请先启动内嵌引擎或接管后台服务".to_string()),
+            RuntimeDispatch::Inactive => {
+                Err("引擎未启动，请先启动内嵌引擎或接管后台服务".to_string())
+            }
         }
     }
 
     pub async fn export_snapshot(&self) -> Result<String, String> {
-        let guard = self.engine.lock().await;
-        let val = match &*guard {
-            EngineMode::Attached { ipc_path, .. } => {
-                match call_daemon_ipc(ipc_path, IpcRequest::ExportSnapshot)
+        let dispatch = {
+            let guard = self.engine.lock().await;
+            match &*guard {
+                EngineMode::Attached { ipc_path, .. } => {
+                    SnapshotDispatch::Attached(ipc_path.clone())
+                }
+                EngineMode::Embedded { controller, .. } => {
+                    SnapshotDispatch::Embedded(controller.clone())
+                }
+                EngineMode::Stopped {
+                    config_path,
+                    config,
+                    last_error,
+                    ..
+                } => SnapshotDispatch::Stopped {
+                    config_path: config_path.clone(),
+                    config: config.clone(),
+                    last_error: last_error.clone(),
+                },
+                EngineMode::Uninitialized => SnapshotDispatch::Uninitialized,
+            }
+        };
+
+        let val = match dispatch {
+            SnapshotDispatch::Attached(ipc_path) => {
+                match call_daemon_ipc(&ipc_path, IpcRequest::ExportSnapshot)
                     .await
                     .map_err(|e| format!("{e:#}"))?
                 {
@@ -548,16 +649,15 @@ impl GuiAppState {
                     _ => return Err("非预期的IPC快照响应".to_string()),
                 }
             }
-            EngineMode::Embedded { controller, .. } => {
+            SnapshotDispatch::Embedded(controller) => {
                 let rt = controller.runtime().await;
                 let doc = run_network_doctor(&rt, None).await;
                 export_diagnostic_snapshot(&rt, "gui_embedded", Some(&doc)).await
             }
-            EngineMode::Stopped {
+            SnapshotDispatch::Stopped {
                 config_path,
                 config,
                 last_error,
-                ..
             } => serde_json::json!({
                 "xlink_version": env!("CARGO_PKG_VERSION"),
                 "os": std::env::consts::OS,
@@ -568,37 +668,84 @@ impl GuiAppState {
                 "network_inventory": list_host_network_inventory(),
                 "last_error": last_error,
             }),
-            EngineMode::Uninitialized => return Err("状态尚未初始化".to_string()),
+            SnapshotDispatch::Uninitialized => return Err("状态尚未初始化".to_string()),
         };
 
         serde_json::to_string_pretty(&val).map_err(|e| e.to_string())
     }
 
     pub async fn update_status(&self) -> Result<UpdateStatus, String> {
-        let guard = self.engine.lock().await;
-        match &*guard {
-            EngineMode::Attached { ipc_path, .. } => {
-                match call_daemon_ipc(ipc_path, IpcRequest::UpdateStatus).await {
+        match self.updater_dispatch().await {
+            UpdaterDispatch::Attached(ipc_path) => {
+                match call_daemon_ipc(&ipc_path, IpcRequest::UpdateStatus).await {
                     Ok(IpcResponse::Update { status }) => Ok(*status),
                     Ok(IpcResponse::Error { message }) => Err(message),
                     _ => Ok(self.standalone_updater.snapshot().await),
                 }
             }
-            EngineMode::Embedded { controller, .. } => Ok(controller.updater().snapshot().await),
-            _ => Ok(self.standalone_updater.snapshot().await),
+            UpdaterDispatch::Embedded(controller) => Ok(controller.updater().snapshot().await),
+            UpdaterDispatch::Standalone => Ok(self.standalone_updater.snapshot().await),
         }
     }
 
     pub async fn update_check(&self, input: UpdateCheckInput) -> Result<UpdateStatus, String> {
-        let mut guard = self.engine.lock().await;
-        match &mut *guard {
-            EngineMode::Attached {
+        let mutated_creds =
+            input.clear_token || input.github_token.is_some() || input.repo.is_some();
+        //仅在毫秒级短锁内提取句柄或落盘Stopped配置，立即释放self.engine避免阻塞状态轮询与立即更新
+        let dispatch = {
+            let mut guard = self.engine.lock().await;
+            match &mut *guard {
+                EngineMode::Attached { ipc_path, .. } => UpdateCheckDispatch::Attached {
+                    ipc_path: ipc_path.clone(),
+                    mutated_creds,
+                },
+                EngineMode::Embedded { controller, .. } => {
+                    UpdateCheckDispatch::Embedded(controller.clone())
+                }
+                EngineMode::Stopped {
+                    config_path,
+                    config,
+                    ..
+                } => {
+                    if input.clear_token {
+                        config.update.github_token = None;
+                    } else if let Some(ref tok) = input.github_token {
+                        let t = tok.trim();
+                        if t != "***redacted***" && t != "••••••••" {
+                            config.update.github_token = if t.is_empty() {
+                                None
+                            } else {
+                                Some(t.to_string())
+                            };
+                        }
+                    }
+                    if let Some(ref r) = input.repo
+                        && !r.trim().is_empty()
+                    {
+                        config.update.repo = r.trim().to_string();
+                    }
+                    if mutated_creds {
+                        let _ = config.save(config_path);
+                    }
+                    self.standalone_updater
+                        .sync_update_config(config.update.clone());
+                    self.standalone_updater.invalidate_gh_cache();
+                    UpdateCheckDispatch::Standalone
+                }
+                EngineMode::Uninitialized => {
+                    self.standalone_updater.invalidate_gh_cache();
+                    UpdateCheckDispatch::Standalone
+                }
+            }
+        };
+
+        match dispatch {
+            UpdateCheckDispatch::Attached {
                 ipc_path,
-                cached_config,
-                ..
+                mutated_creds,
             } => {
                 match call_daemon_ipc(
-                    ipc_path,
+                    &ipc_path,
                     IpcRequest::UpdateCheck {
                         github_token: input.github_token,
                         clear_token: input.clear_token,
@@ -609,10 +756,20 @@ impl GuiAppState {
                 .map_err(|e| format!("{e:#}"))?
                 {
                     IpcResponse::Update { status } => {
-                        if let Ok(IpcResponse::Config { config, .. }) =
-                            call_daemon_ipc(ipc_path, IpcRequest::GetConfig).await
+                        if mutated_creds
+                            && let Ok(IpcResponse::Config { config, .. }) =
+                                call_daemon_ipc(&ipc_path, IpcRequest::GetConfig).await
                         {
-                            *cached_config = *config;
+                            let mut guard = self.engine.lock().await;
+                            if let EngineMode::Attached {
+                                ipc_path: cur_ipc,
+                                cached_config,
+                                ..
+                            } = &mut *guard
+                                && *cur_ipc == ipc_path
+                            {
+                                *cached_config = *config;
+                            }
                         }
                         Ok(*status)
                     }
@@ -620,7 +777,7 @@ impl GuiAppState {
                     _ => Err("非预期的IPC更新检查响应".to_string()),
                 }
             }
-            EngineMode::Embedded { controller, .. } => {
+            UpdateCheckDispatch::Embedded(controller) => {
                 controller
                     .update_credentials(input.github_token, input.clear_token, input.repo)
                     .await
@@ -632,38 +789,7 @@ impl GuiAppState {
                     .await
                     .map_err(|e| format!("{e:#}"))
             }
-            EngineMode::Stopped {
-                config_path,
-                config,
-                ..
-            } => {
-                if input.clear_token {
-                    config.update.github_token = None;
-                } else if let Some(tok) = input.github_token {
-                    let t = tok.trim();
-                    if t != "***redacted***" && t != "••••••••" {
-                        config.update.github_token = if t.is_empty() {
-                            None
-                        } else {
-                            Some(t.to_string())
-                        };
-                    }
-                }
-                if let Some(r) = input.repo
-                    && !r.trim().is_empty()
-                {
-                    config.update.repo = r.trim().to_string();
-                }
-                let _ = config.save(config_path);
-                self.standalone_updater
-                    .sync_update_config(config.update.clone());
-                self.standalone_updater.invalidate_gh_cache();
-                self.standalone_updater
-                    .check_for_updates()
-                    .await
-                    .map_err(|e| format!("{e:#}"))
-            }
-            EngineMode::Uninitialized => self
+            UpdateCheckDispatch::Standalone => self
                 .standalone_updater
                 .check_for_updates()
                 .await
@@ -676,10 +802,9 @@ impl GuiAppState {
         target_version: Option<String>,
     ) -> Result<UpdateStatus, String> {
         self.mark_allow_exit();
-        let guard = self.engine.lock().await;
-        match &*guard {
-            EngineMode::Attached { ipc_path, .. } => {
-                match call_daemon_ipc(ipc_path, IpcRequest::UpdateApply { target_version })
+        match self.updater_dispatch().await {
+            UpdaterDispatch::Attached(ipc_path) => {
+                match call_daemon_ipc(&ipc_path, IpcRequest::UpdateApply { target_version })
                     .await
                     .map_err(|e| format!("{e:#}"))?
                 {
@@ -688,12 +813,12 @@ impl GuiAppState {
                     _ => Err("非预期的IPC更新执行响应".to_string()),
                 }
             }
-            EngineMode::Embedded { controller, .. } => controller
+            UpdaterDispatch::Embedded(controller) => controller
                 .updater()
                 .start_apply_update(target_version)
                 .await
                 .map_err(|e| format!("{e:#}")),
-            _ => self
+            UpdaterDispatch::Standalone => self
                 .standalone_updater
                 .start_apply_update(target_version)
                 .await
@@ -702,10 +827,9 @@ impl GuiAppState {
     }
 
     pub async fn update_gh_login(&self) -> Result<UpdateStatus, String> {
-        let guard = self.engine.lock().await;
-        match &*guard {
-            EngineMode::Attached { ipc_path, .. } => {
-                match call_daemon_ipc(ipc_path, IpcRequest::UpdateGhLogin)
+        match self.updater_dispatch().await {
+            UpdaterDispatch::Attached(ipc_path) => {
+                match call_daemon_ipc(&ipc_path, IpcRequest::UpdateGhLogin)
                     .await
                     .map_err(|e| format!("{e:#}"))?
                 {
@@ -714,12 +838,12 @@ impl GuiAppState {
                     _ => Err("非预期的IPC GitHub登录响应".to_string()),
                 }
             }
-            EngineMode::Embedded { controller, .. } => controller
+            UpdaterDispatch::Embedded(controller) => controller
                 .updater()
                 .start_gh_login()
                 .await
                 .map_err(|e| format!("{e:#}")),
-            _ => self
+            UpdaterDispatch::Standalone => self
                 .standalone_updater
                 .start_gh_login()
                 .await
@@ -728,10 +852,9 @@ impl GuiAppState {
     }
 
     pub async fn update_gh_login_cancel(&self) -> Result<UpdateStatus, String> {
-        let guard = self.engine.lock().await;
-        match &*guard {
-            EngineMode::Attached { ipc_path, .. } => {
-                match call_daemon_ipc(ipc_path, IpcRequest::UpdateGhLoginCancel)
+        match self.updater_dispatch().await {
+            UpdaterDispatch::Attached(ipc_path) => {
+                match call_daemon_ipc(&ipc_path, IpcRequest::UpdateGhLoginCancel)
                     .await
                     .map_err(|e| format!("{e:#}"))?
                 {
@@ -740,10 +863,10 @@ impl GuiAppState {
                     _ => Err("非预期的IPC取消登录响应".to_string()),
                 }
             }
-            EngineMode::Embedded { controller, .. } => {
+            UpdaterDispatch::Embedded(controller) => {
                 Ok(controller.updater().cancel_gh_login().await)
             }
-            _ => Ok(self.standalone_updater.cancel_gh_login().await),
+            UpdaterDispatch::Standalone => Ok(self.standalone_updater.cancel_gh_login().await),
         }
     }
 
@@ -1787,5 +1910,175 @@ mod tests {
         .unwrap();
         let preview = gui_inspect_network_invite(valid_invite).unwrap();
         assert!(preview.has_token);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn update_check_never_blocks_concurrent_update_status_or_poll_in_embedded_and_attached_modes() {
+        use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+        use std::time::{Duration, Instant};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use xlink_core::config::RelayStrategy;
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "xlink-gui-upd-lock-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        let slow_mode = Arc::new(AtomicBool::new(true));
+        let slow_flag = slow_mode.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let srv_addr = listener.local_addr().unwrap();
+
+        let srv_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let is_slow = slow_flag.load(AtomicOrdering::Acquire);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = sock.read(&mut buf).await;
+                    if is_slow {
+                        tokio::time::sleep(Duration::from_millis(550)).await;
+                    }
+                    let asset_name = match (std::env::consts::OS, std::env::consts::ARCH) {
+                        ("macos", "aarch64") => "xlink-macos-arm64.tar.gz",
+                        ("macos", _) => "xlink-macos-x64.tar.gz",
+                        ("windows", _) => "xlink-windows-x64-portable.zip",
+                        _ => "xlink-linux-x64.tar.gz",
+                    };
+                    let body = serde_json::json!([
+                        {
+                            "tag_name": "v9.9.9",
+                            "name": "Xlink v9.9.9",
+                            "body": "- 零阻塞更新交互验证",
+                            "draft": false,
+                            "prerelease": false,
+                            "published_at": "2027-01-01T11:00:00Z",
+                            "html_url": "https://github.com/Xy718/xlink/releases/tag/v9.9.9",
+                            "assets": [
+                                {
+                                    "id": 1,
+                                    "name": asset_name,
+                                    "url": format!("http://{srv_addr}/assets/1"),
+                                    "browser_download_url": format!("http://{srv_addr}/dl/{asset_name}"),
+                                    "size": 1024
+                                }
+                            ]
+                        }
+                    ])
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let mut cfg = XlinkConfig::default();
+        cfg.node.name = Some("gui-lock-test".to_string());
+        cfg.node.key_file = Some(tmp_dir.join("node.key"));
+        cfg.node.bind_port = 0;
+        cfg.node.loopback_only = true;
+        cfg.node.enable_dht = false;
+        cfg.node.enable_pkarr_https = false;
+        cfg.node.auto_connect = false;
+        cfg.node.relay_mode = RelayStrategy::Disabled;
+        cfg.socks5 = None;
+        cfg.update.auto_check = false;
+
+        let cfg_path = tmp_dir.join("xlink.toml");
+        cfg.save(&cfg_path).unwrap();
+        let ipc_path = tmp_dir.join("ipc.addr");
+
+        let rt = Arc::new(XlinkRuntime::start(cfg.clone()).await.unwrap());
+        let (controller, _shutdown_rx) = DaemonController::new(rt, Some(cfg_path.clone()));
+        controller.updater().configure_for_test(
+            format!("http://{srv_addr}"),
+            tmp_dir.join("install"),
+            "0.1.0",
+        );
+        let (_ipc_addr, ipc_task) =
+            start_ipc_server(controller.clone(), None, ipc_path.clone())
+                .await
+                .unwrap();
+
+        //1.验证Embedded内嵌引擎模式下慢速update_check不阻塞update_status与poll_status
+        let embedded_state = Arc::new(GuiAppState {
+            engine: Mutex::new(EngineMode::Embedded {
+                controller: controller.clone(),
+                ipc_path: ipc_path.clone(),
+                ipc_task: tokio::spawn(async {}),
+                config_path: cfg_path.clone(),
+            }),
+            standalone_updater: XlinkUpdater::new(cfg.update.clone()),
+            allow_exit: Arc::new(AtomicBool::new(false)),
+        });
+
+        let s_chk = embedded_state.clone();
+        let chk_handle = tokio::spawn(async move {
+            s_chk.update_check(UpdateCheckInput::default()).await.unwrap()
+        });
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        let t0 = Instant::now();
+        let live_upd = embedded_state.update_status().await.unwrap();
+        let status_elapsed = t0.elapsed();
+        assert_eq!(live_upd.phase, "checking", "前端轮询必须立即观测到checking阶段");
+        assert!(
+            status_elapsed < Duration::from_millis(200),
+            "update_status不得被update_check全局锁阻塞: {status_elapsed:?}"
+        );
+
+        let t1 = Instant::now();
+        let live_poll = embedded_state.poll_status().await.unwrap();
+        let poll_elapsed = t1.elapsed();
+        assert_eq!(live_poll.mode, "embedded");
+        assert!(
+            poll_elapsed < Duration::from_millis(200),
+            "poll_status不得被update_check全局锁阻塞: {poll_elapsed:?}"
+        );
+
+        let finished_embedded = chk_handle.await.unwrap();
+        assert!(finished_embedded.has_update);
+        assert_eq!(finished_embedded.latest_version, "9.9.9");
+
+        //2.验证Attached后台服务IPC接管模式下慢速update_check同样不阻塞并发update_status
+        let attached_state = Arc::new(GuiAppState {
+            engine: Mutex::new(EngineMode::Attached {
+                ipc_path: ipc_path.clone(),
+                daemon_pid: std::process::id(),
+                config_path: cfg_path.clone(),
+                cached_config: cfg.clone(),
+            }),
+            standalone_updater: XlinkUpdater::new(cfg.update.clone()),
+            allow_exit: Arc::new(AtomicBool::new(false)),
+        });
+
+        let a_chk = attached_state.clone();
+        let achk_handle = tokio::spawn(async move {
+            a_chk.update_check(UpdateCheckInput::default()).await.unwrap()
+        });
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        let t2 = Instant::now();
+        let attached_upd = attached_state.update_status().await.unwrap();
+        let attached_elapsed = t2.elapsed();
+        assert_eq!(attached_upd.phase, "checking");
+        assert!(
+            attached_elapsed < Duration::from_millis(200),
+            "Attached模式update_status不得被update_check阻塞: {attached_elapsed:?}"
+        );
+
+        let finished_attached = achk_handle.await.unwrap();
+        assert_eq!(finished_attached.latest_version, "9.9.9");
+
+        ipc_task.abort();
+        srv_task.abort();
+        controller.shutdown_all().await;
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

@@ -29,7 +29,7 @@
 
   //全局前端状态快照
   const appState = {
-    version: "0.1.13",
+    version: "0.1.14",
     mode: "stopped",
     daemonPid: null,
     configPath: "",
@@ -82,6 +82,14 @@
     selectedUpdateVersion: "",
     userPickedUpdateVersion: "",
     updateModalOpen: false,
+    checkInFlight: false,
+    checkPromise: null,
+    checkManualPending: false,
+    applyInFlight: false,
+    applyTargetVersion: "",
+    topVersionSig: "",
+    updOptionsSig: "",
+    updNotesSig: "",
     prevGhLoginPhase: "idle",
     authFoldAutoOpened: false,
     lastError: null,
@@ -1774,8 +1782,8 @@
   }
 
   function shouldRunFastUpdatePoll() {
+    if (appState.checkInFlight || appState.applyInFlight) return true;
     const u = appState.updateInfo;
-    if (appState.updateModalOpen) return true;
     if (!u) return false;
     if (isActiveUpdatePipelinePhase(u.phase) || u.phase === "checking") return true;
     if (u.gh_login_phase === "starting" || u.gh_login_phase === "waiting_browser") return true;
@@ -1804,15 +1812,19 @@
 
     const topBtn = $("btn-open-update");
     if (topBtn) {
-      topBtn.classList.toggle("has-update", hasUpd);
-      topBtn.innerHTML = hasUpd
-        ? `<span>v${escapeHtml(ver)}</span>${iconSvg("arrow-up", "xs")}`
-        : `<span>v${escapeHtml(ver)}</span>`;
-      setTooltip(
-        topBtn,
-        hasUpd && latest ? `发现新版本v${latest}，点击打开更新面板` : "查看版本与检查更新",
-        { pos: "bottom" }
-      );
+      const sig = `${ver}|${hasUpd ? 1 : 0}|${latest}`;
+      if (appState.topVersionSig !== sig) {
+        appState.topVersionSig = sig;
+        topBtn.classList.toggle("has-update", hasUpd);
+        topBtn.innerHTML = hasUpd
+          ? `<span>v${escapeHtml(ver)}</span>${iconSvg("arrow-up", "xs")}`
+          : `<span>v${escapeHtml(ver)}</span>`;
+        setTooltip(
+          topBtn,
+          hasUpd && latest ? `发现新版本v${latest}，点击打开更新面板` : "查看版本与检查更新",
+          { pos: "bottom" }
+        );
+      }
     }
 
     const setVer = $("set-current-version");
@@ -1856,7 +1868,7 @@
       error: "",
     };
 
-    const curVer = normalizeVer(u.current_version || appState.version || "0.1.13");
+    const curVer = normalizeVer(u.current_version || appState.version || "0.1.14");
     const curSem = parseSemver(curVer);
     const repo = u.repo || appState.config?.update?.repo || "Xy718/xlink";
     const repoTextEl = $("upd-repo-text");
@@ -1900,40 +1912,53 @@
 
     const selRow = $("upd-target-selector-row");
     const selEl = $("select-update-version");
-    const pipelineBusy = isActiveUpdatePipelinePhase(u.phase);
-    const checkingBusy = u.phase === "checking";
+    const pipelineActive = isActiveUpdatePipelinePhase(u.phase);
+    const pipelineBusy = pipelineActive || appState.applyInFlight;
+    const checkingBusy = !pipelineBusy && (u.phase === "checking" || appState.checkInFlight);
 
     if (releases.length > 0) {
       selRow.classList.remove("hidden");
-      selEl.innerHTML = releases
-        .map((r) => {
-          const v = normalizeVer(r.version);
-          let tagText = "";
-          if (r.is_latest && r.relation === "newer") {
-            tagText = " — 最新可升级";
-          } else if (r.relation === "newer") {
-            tagText = " — 可升级";
-          } else if (r.relation === "current") {
-            tagText = " — 当前运行版本";
-          } else {
-            tagText = " — 历史版本";
-          }
-          const datePart = r.published_at ? ` / ${r.published_at}` : "";
-          return `<option value="${escapeHtml(v)}">v${escapeHtml(v)}${escapeHtml(tagText)}${escapeHtml(datePart)}</option>`;
-        })
-        .join("");
+      const optionsSig = releases
+        .map(
+          (r) =>
+            `${normalizeVer(r.version)}:${r.relation}:${r.is_latest ? 1 : 0}:${r.published_at || ""}`
+        )
+        .join("|");
+      if (appState.updOptionsSig !== optionsSig || selEl.options.length !== releases.length) {
+        appState.updOptionsSig = optionsSig;
+        selEl.innerHTML = releases
+          .map((r) => {
+            const v = normalizeVer(r.version);
+            let tagText = "";
+            if (r.is_latest && r.relation === "newer") {
+              tagText = " — 最新可升级";
+            } else if (r.relation === "newer") {
+              tagText = " — 可升级";
+            } else if (r.relation === "current") {
+              tagText = " — 当前运行版本";
+            } else {
+              tagText = " — 历史版本";
+            }
+            const datePart = r.published_at ? ` / ${r.published_at}` : "";
+            return `<option value="${escapeHtml(v)}">v${escapeHtml(v)}${escapeHtml(tagText)}${escapeHtml(datePart)}</option>`;
+          })
+          .join("");
+      }
 
       const newestUpgrade = releases.find((r) => r.relation === "newer");
       const currentEntry = releases.find((r) => r.relation === "current");
+      const activeTargetVer =
+        (pipelineActive && u.target_version) ||
+        (appState.applyInFlight && appState.applyTargetVersion) ||
+        "";
       //默认目标:有新版本时指向最新可升级版，无新版本时始终指向当前运行版本，绝不自动选中历史回退版
-      const defaultTargetVer =
-        pipelineBusy && u.target_version
-          ? normalizeVer(u.target_version)
-          : newestUpgrade
-          ? normalizeVer(newestUpgrade.version)
-          : currentEntry
-          ? normalizeVer(currentEntry.version)
-          : curVer;
+      const defaultTargetVer = activeTargetVer
+        ? normalizeVer(activeTargetVer)
+        : newestUpgrade
+        ? normalizeVer(newestUpgrade.version)
+        : currentEntry
+        ? normalizeVer(currentEntry.version)
+        : curVer;
 
       if (
         appState.userPickedUpdateVersion &&
@@ -1946,11 +1971,16 @@
         appState.userPickedUpdateVersion = "";
         appState.selectedUpdateVersion = defaultTargetVer;
       }
-      selEl.value = appState.selectedUpdateVersion;
-      selEl.disabled = pipelineBusy || checkingBusy;
+      if (selEl.value !== appState.selectedUpdateVersion) {
+        selEl.value = appState.selectedUpdateVersion;
+      }
+      selEl.disabled = pipelineBusy;
     } else {
       selRow.classList.add("hidden");
-      selEl.innerHTML = "";
+      if (appState.updOptionsSig !== "") {
+        appState.updOptionsSig = "";
+        selEl.innerHTML = "";
+      }
     }
 
     const selectedEntry =
@@ -1981,6 +2011,9 @@
     } else if (selectedEntry && selectedEntry.relation === "older") {
       behindTag.className = "tag tag-warn";
       behindTag.textContent = "历史版本回退";
+    } else if (!checkingBusy && u.error && !u.has_update) {
+      behindTag.className = "tag tag-err";
+      behindTag.textContent = "检查异常";
     } else if (u.last_checked_at && !u.error) {
       behindTag.className = "tag";
       behindTag.textContent = "已是最新";
@@ -1988,36 +2021,20 @@
       behindTag.className = "tag hidden";
     }
 
-    //状态摘要副文案与上次检查时间芯片
-    const subEl = $("upd-summary-sub");
+    //右侧上次检查时间芯片与检查更新按钮同行并排
     const checkedChip = $("upd-checked-chip");
     if (checkedChip) {
-      if (!checkingBusy && u.last_checked_at) {
+      if (u.last_checked_at) {
         checkedChip.textContent = `上次检查 ${u.last_checked_at}`;
         checkedChip.classList.remove("hidden");
       } else {
         checkedChip.classList.add("hidden");
       }
     }
-    if (checkingBusy) {
-      subEl.className = "field-feedback";
-      subEl.textContent = u.message || "正在连接GitHub检查正式版发布记录...";
-    } else if (u.has_update && u.latest_version) {
-      subEl.className = "field-feedback is-ok";
-      subEl.textContent = `发现新版本v${normalizeVer(u.latest_version)}`;
-    } else if (u.last_checked_at && !u.error) {
-      subEl.className = "field-feedback";
-      subEl.textContent = "当前已是最新正式版";
-    } else if (u.error) {
-      subEl.className = "field-feedback is-err";
-      subEl.textContent = "检查或更新遇到问题，请查看下方提示";
-    } else {
-      subEl.className = "field-feedback";
-      subEl.textContent = "点击右侧检查更新获取GitHub Releases版本列表";
-    }
 
     const checkBtn = $("btn-check-update");
     checkBtn.disabled = checkingBusy || pipelineBusy;
+    checkBtn.classList.toggle("is-busy", checkingBusy);
     checkBtn.textContent = checkingBusy ? "检查中..." : "检查更新";
 
     //下载校验安装单调进度卡
@@ -2025,10 +2042,17 @@
     const progBytes = $("upd-progress-bytes");
     if (pipelineBusy || u.phase === "done") {
       progBox.classList.remove("hidden");
-      const pct = Math.max(3, Math.min(100, Number(u.progress_pct || 0)));
-      const detailMsg = u.message || "正在执行自动更新...";
+      const startingApply = appState.applyInFlight && !pipelineActive && u.phase !== "done";
+      const pct = startingApply
+        ? 3
+        : Math.max(3, Math.min(100, Number(u.progress_pct || 0)));
+      const detailMsg = startingApply
+        ? appState.applyTargetVersion
+          ? `正在准备下载v${appState.applyTargetVersion}安装包...`
+          : "正在准备自动更新..."
+        : u.message || "正在执行自动更新...";
       if (progBytes) {
-        if (u.phase === "downloading" && u.total_bytes > 0) {
+        if (!startingApply && u.phase === "downloading" && u.total_bytes > 0) {
           progBytes.textContent = `${formatBytes(u.downloaded_bytes)} / ${formatBytes(u.total_bytes)}`;
           progBytes.classList.remove("hidden");
         } else {
@@ -2151,35 +2175,49 @@
           ? `跨${blocks.length}个版本增量更新说明`
           : `v${normalizeVer(selectedEntry.version)} 版本说明`;
 
-      notesList.innerHTML = blocks
-        .map((item) => {
-          const v = normalizeVer(item.version);
-          const badgeCls =
-            item.relation === "newer"
-              ? "tag tag-ok"
-              : item.relation === "older"
-              ? "tag tag-warn"
-              : "tag";
-          return `
-            <div class="release-note-block">
-              <div class="release-note-head">
-                <span class="${badgeCls}">v${escapeHtml(v)}</span>
-                <span class="field-feedback">${escapeHtml(item.published_at || "")}</span>
+      const notesSig = blocks
+        .map(
+          (item) =>
+            `${normalizeVer(item.version)}:${item.relation}:${item.published_at || ""}:${
+              (item.release_notes || "").length
+            }`
+        )
+        .join("|");
+      if (appState.updNotesSig !== notesSig || notesList.childElementCount === 0) {
+        appState.updNotesSig = notesSig;
+        notesList.innerHTML = blocks
+          .map((item) => {
+            const v = normalizeVer(item.version);
+            const badgeCls =
+              item.relation === "newer"
+                ? "tag tag-ok"
+                : item.relation === "older"
+                ? "tag tag-warn"
+                : "tag";
+            return `
+              <div class="release-note-block">
+                <div class="release-note-head">
+                  <span class="${badgeCls}">v${escapeHtml(v)}</span>
+                  <span class="field-feedback">${escapeHtml(item.published_at || "")}</span>
+                </div>
+                <div class="release-note-body">${renderMarkdownNotes(item.release_notes)}</div>
               </div>
-              <div class="release-note-body">${renderMarkdownNotes(item.release_notes)}</div>
-            </div>
-          `;
-        })
-        .join("");
+            `;
+          })
+          .join("");
+      }
     } else {
       notesWrap.classList.add("hidden");
-      notesList.innerHTML = "";
+      if (appState.updNotesSig !== "") {
+        appState.updNotesSig = "";
+        notesList.innerHTML = "";
+      }
     }
 
     //底部主执行按钮
     const applyBtn = $("btn-apply-update");
     if (pipelineBusy) {
-      applyBtn.className = "btn btn-primary";
+      applyBtn.className = "btn btn-primary is-busy";
       applyBtn.disabled = true;
       const phaseTextMap = {
         downloading: "正在下载安装包...",
@@ -2187,39 +2225,114 @@
         installing: "正在替换安装...",
         restarting: "正在自动重启...",
       };
-      applyBtn.textContent = phaseTextMap[u.phase] || "正在更新...";
+      applyBtn.textContent =
+        appState.applyInFlight && !pipelineActive
+          ? "正在启动更新..."
+          : phaseTextMap[u.phase] || "正在更新...";
     } else if (selectedEntry && selectedEntry.relation === "newer") {
       applyBtn.className = "btn btn-primary";
-      applyBtn.disabled = checkingBusy;
+      applyBtn.disabled = false;
       applyBtn.textContent = `立即更新至 v${normalizeVer(selectedEntry.version)}`;
     } else if (selectedEntry && selectedEntry.relation === "older") {
       applyBtn.className = "btn btn-secondary";
-      applyBtn.disabled = checkingBusy;
+      applyBtn.disabled = false;
       applyBtn.textContent = `切换至历史版本 v${normalizeVer(selectedEntry.version)}`;
     } else {
       applyBtn.className = "btn btn-primary hidden";
     }
   }
 
-  async function triggerUpdateCheck(inputObj = {}) {
+  async function triggerUpdateCheck(inputObj = {}, opts = {}) {
+    const isManual = Boolean(opts && opts.manual);
+    const hasCredInput = Boolean(
+      inputObj && (inputObj.github_token || inputObj.clear_token || inputObj.repo)
+    );
+    if (isActiveUpdatePipelinePhase(appState.updateInfo?.phase) || appState.applyInFlight) {
+      if (isManual) {
+        showToast("更新安装正在执行中");
+      }
+      return appState.updateInfo;
+    }
+    if (appState.checkPromise && !hasCredInput) {
+      if (isManual) {
+        appState.checkManualPending = true;
+        if (appState.updateModalOpen) {
+          renderUpdateModal();
+        }
+      }
+      return appState.checkPromise;
+    }
+
     if (!isActiveUpdatePipelinePhase(appState.updateInfo?.phase)) {
       appState.userPickedUpdateVersion = "";
     }
-    updatePollCoord.invalidateInFlight();
-    try {
-      const st = await invokeCmd("gui_update_check", { input: inputObj });
-      applyIncomingUpdateStatus(st);
-      return st;
-    } catch (err) {
-      showToast(String(err));
-      return null;
+    appState.checkInFlight = true;
+    if (isManual) {
+      appState.checkManualPending = true;
     }
+    if (appState.updateInfo && !hasCredInput) {
+      appState.updateInfo = {
+        ...appState.updateInfo,
+        error: "",
+      };
+    }
+    if (appState.updateModalOpen) {
+      renderUpdateModal();
+    }
+    syncFastUpdatePolling();
+    updatePollCoord.invalidateInFlight();
+
+    const startedAt = Date.now();
+    const runPromise = (async () => {
+      try {
+        const st = await invokeCmd("gui_update_check", { input: inputObj });
+        const wantManualToast = appState.checkManualPending;
+        if (wantManualToast) {
+          const elapsed = Date.now() - startedAt;
+          if (elapsed < 220) {
+            await new Promise((resolve) => setTimeout(resolve, 220 - elapsed));
+          }
+        }
+        appState.checkInFlight = false;
+        appState.checkManualPending = false;
+        applyIncomingUpdateStatus(st);
+        if (wantManualToast && !hasCredInput && st) {
+          if (st.error) {
+            showToast("检查更新失败，请查看弹窗提示");
+          } else if (st.has_update && st.latest_version) {
+            showToast(`检查完成，发现新版本v${normalizeVer(st.latest_version)}`);
+          } else {
+            const cur = normalizeVer(st.current_version || appState.version || "0.1.14");
+            showToast(`检查完成，当前v${cur}已是最新正式版`);
+          }
+        }
+        return st;
+      } catch (err) {
+        appState.checkInFlight = false;
+        appState.checkManualPending = false;
+        if (appState.updateModalOpen) {
+          renderUpdateModal();
+        }
+        syncFastUpdatePolling();
+        showToast(String(err));
+        return null;
+      } finally {
+        if (appState.checkPromise === runPromise) {
+          appState.checkPromise = null;
+        }
+      }
+    })();
+
+    appState.checkPromise = runPromise;
+    return runPromise;
   }
 
-  async function openUpdateModal() {
+  async function openUpdateModal(opts = {}) {
+    const forceCheck = Boolean(opts && opts.forceCheck);
+    const manual = Boolean(opts && opts.manual);
     hideTooltip();
     appState.updateModalOpen = true;
-    if (!isActiveUpdatePipelinePhase(appState.updateInfo?.phase)) {
+    if (!isActiveUpdatePipelinePhase(appState.updateInfo?.phase) && !appState.applyInFlight) {
       appState.userPickedUpdateVersion = "";
     }
     $("modal-update").classList.remove("hidden");
@@ -2235,12 +2348,14 @@
     const nowUnix = Math.floor(Date.now() / 1000);
     const stale = !u || !u.last_checked_unix || nowUnix - u.last_checked_unix > 60;
     if (
-      !u ||
-      (!isActiveUpdatePipelinePhase(u.phase) &&
-        u.phase !== "checking" &&
-        (stale || Boolean(u.error) || (u.releases || []).length === 0))
+      !isActiveUpdatePipelinePhase(u?.phase) &&
+      !appState.applyInFlight &&
+      (forceCheck ||
+        !u ||
+        (u.phase !== "checking" &&
+          (stale || Boolean(u.error) || (u.releases || []).length === 0)))
     ) {
-      triggerUpdateCheck({});
+      triggerUpdateCheck({}, { manual });
     }
   }
 
@@ -3547,7 +3662,9 @@
 
     //版本更新弹窗与GitHub授权交互
     $("btn-open-update").addEventListener("click", () => openUpdateModal());
-    $("btn-settings-open-update").addEventListener("click", () => openUpdateModal());
+    $("btn-settings-open-update").addEventListener("click", () =>
+      openUpdateModal({ forceCheck: true, manual: true })
+    );
     $("btn-close-update-x").addEventListener("click", () => closeUpdateModal());
     $("btn-close-update-footer").addEventListener("click", () => closeUpdateModal());
     $("modal-update").addEventListener("click", (e) => {
@@ -3582,21 +3699,39 @@
       renderUpdateModal();
     });
 
-    $("btn-check-update").addEventListener("click", () => triggerUpdateCheck({}));
+    $("btn-check-update").addEventListener("click", () =>
+      triggerUpdateCheck({}, { manual: true })
+    );
 
     $("btn-apply-update").addEventListener("click", async () => {
+      if (appState.applyInFlight || isActiveUpdatePipelinePhase(appState.updateInfo?.phase)) {
+        return;
+      }
       const targetVer = normalizeVer(appState.selectedUpdateVersion);
-      const btn = $("btn-apply-update");
-      btn.disabled = true;
+      appState.applyInFlight = true;
+      appState.applyTargetVersion = targetVer;
+      if (appState.updateInfo) {
+        appState.updateInfo = {
+          ...appState.updateInfo,
+          error: "",
+        };
+      }
+      renderUpdateModal();
+      syncFastUpdatePolling();
       updatePollCoord.invalidateInFlight();
       try {
         const st = await invokeCmd("gui_update_apply", {
           targetVersion: targetVer || null,
         });
+        appState.applyInFlight = false;
         applyIncomingUpdateStatus(st);
       } catch (err) {
+        appState.applyInFlight = false;
+        if (appState.updateModalOpen) {
+          renderUpdateModal();
+        }
+        syncFastUpdatePolling();
         showToast(String(err));
-        btn.disabled = false;
       }
     });
 

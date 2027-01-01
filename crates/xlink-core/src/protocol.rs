@@ -247,24 +247,38 @@ pub struct NatPunchOffer {
     ///本机物理网卡绑定的全局单播IPv6候选地址(双端并发双向穿透状态化IPv6防火墙)
     #[serde(default)]
     pub global_v6_addrs: Vec<SocketAddr>,
-    ///当本机具备公网IPv4或锥型NAT(NAT1~NAT3)时，专用穿透套接字实时测得的固定公网IPv4:Port
+    ///当本机具备公网IPv4或锥型NAT(NAT1~NAT3)时，专用穿透套接字实时测得的主公网IPv4:Port
     #[serde(default)]
     pub cone_external_v4: Option<SocketAddr>,
-    ///当本机为对称型NAT(NAT4)时，实时STUN测得的公网出口IPv4
+    ///多线负载均衡锥型NAT路由器在多条宽带出口上观测到的全部固定公网IPv4:Port候选
+    #[serde(default)]
+    pub cone_candidates_v4: Vec<SocketAddr>,
+    ///当本机为对称型NAT(NAT4)时，实时STUN测得的主公网出口IPv4
     #[serde(default)]
     pub sym_public_ipv4: Option<Ipv4Addr>,
+    ///多WAN企业路由器在多台STUN服务器上观测到的全部去重公网出口IPv4列表
+    #[serde(default)]
+    pub sym_public_ipv4s: Vec<Ipv4Addr>,
     ///当本机为对称型NAT(NAT4)时，连续探测套接字测得的基准公网端口与全量采样端口
     #[serde(default)]
     pub sym_base_port: Option<u16>,
     #[serde(default)]
     pub sym_sample_ports: Vec<u16>,
-    ///连续相邻套接字测得的端口步长(p2 - p1)；绝对值1..=64表示顺序可预测NAT4，其余表示随机端口NAT4
+    ///连续相邻套接字测得的端口步长(p2 - p1)；绝对值1..=128表示顺序可预测NAT4，其余表示随机端口NAT4
     #[serde(default)]
     pub sym_port_stride: Option<i32>,
     ///16字节一次性随机会话盐值，双方合成BLAKE3会话密钥为所有UDP探测帧计算128位MAC防伪造
     pub punch_nonce: [u8; 16],
     ///本次穿透链路的单调递增代数ID，编码进CustomAddr以支持网络漫游后无缝重建新直连路径
     pub link_generation: u64,
+}
+
+///锥型NAT端完成本机多层NAT连接跟踪预热开洞后发给对称型NAT端的起跑同步信号
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct NatPunchGo {
+    pub go: bool,
+    #[serde(default)]
+    pub prewarmed_ports: usize,
 }
 
 ///穿透双向确认信号(确保双端均已注册PunchedUdpLink后再发起直连QUIC握手，彻底消除首包竞态)

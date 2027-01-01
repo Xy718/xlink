@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import vm from "node:vm";
 import { fileURLToPath } from "node:url";
 import { lintUiDirectory } from "./lint-ui.mjs";
 
@@ -315,4 +316,448 @@ test("UI安全门禁必须拦截回退注入的开放无密钥状态文案", () 
       assert.ok(hit, "应检出no-open-keyless违规");
     }
   );
+});
+
+test("Tauri桌面窗口配置必须启用acceptFirstMouse避免macOS失焦首击被吞", () => {
+  const confPath = path.join(repoRoot, "crates/xlink-gui/tauri.conf.json");
+  const conf = JSON.parse(fs.readFileSync(confPath, "utf8"));
+  const windows = conf?.app?.windows || [];
+  assert.ok(windows.length > 0, "tauri.conf.json至少定义一个主窗口");
+  for (const win of windows) {
+    assert.equal(
+      win.acceptFirstMouse,
+      true,
+      `窗口 ${win.label} 必须开启 acceptFirstMouse: true`
+    );
+  }
+});
+
+test("版本更新弹窗点击检查与立即更新必须零延迟反馈、单次点击直达且空闲零DOM重绘", async () => {
+  const htmlRaw = fs.readFileSync(path.join(realUiDir, "index.html"), "utf8");
+  const appJsRaw = fs.readFileSync(path.join(realUiDir, "app.js"), "utf8");
+
+  //轻量级DOM桩:从真实index.html提取所有id元素，驱动真实app.js交互逻辑
+  const elements = new Map();
+  const makeClassList = (el) => {
+    const set = new Set();
+    const sync = () => {
+      el._className = [...set].join(" ");
+    };
+    return {
+      _setFromString(str) {
+        set.clear();
+        String(str || "")
+          .split(/\s+/)
+          .filter(Boolean)
+          .forEach((c) => set.add(c));
+        sync();
+      },
+      add(...cls) {
+        cls.filter(Boolean).forEach((c) => set.add(c));
+        sync();
+      },
+      remove(...cls) {
+        cls.forEach((c) => set.delete(c));
+        sync();
+      },
+      toggle(c, force) {
+        const next = force === undefined ? !set.has(c) : Boolean(force);
+        if (next) set.add(c);
+        else set.delete(c);
+        sync();
+        return next;
+      },
+      contains(c) {
+        return set.has(c);
+      },
+    };
+  };
+
+  function createStubEl(id = "", tag = "div", initialClass = "") {
+    const listeners = new Map();
+    const el = {
+      id,
+      tagName: tag.toUpperCase(),
+      nodeType: 1,
+      disabled: false,
+      checked: false,
+      open: false,
+      value: "",
+      type: "text",
+      placeholder: "",
+      textContent: "",
+      style: {},
+      dataset: {},
+      options: [],
+      children: [],
+      _innerHTML: "",
+      innerHTMLWrites: 0,
+      _className: "",
+      get className() {
+        return this._className;
+      },
+      set className(v) {
+        this.classList._setFromString(v);
+      },
+      get innerHTML() {
+        return this._innerHTML;
+      },
+      set innerHTML(v) {
+        this._innerHTML = String(v);
+        this.innerHTMLWrites += 1;
+        if (this.tagName === "SELECT") {
+          const matches = [...this._innerHTML.matchAll(/<option value="([^"]*)">/g)];
+          this.options = matches.map((m) => ({ value: m[1] }));
+          if (!this.value && this.options[0]) {
+            this.value = this.options[0].value;
+          }
+        } else {
+          this.children = this._innerHTML.trim() ? [{ html: this._innerHTML }] : [];
+        }
+      },
+      get childElementCount() {
+        return this.children.length;
+      },
+      appendChild(child) {
+        this.children.push(child);
+        child.parentElement = this;
+        return child;
+      },
+      remove() {
+        if (this.parentElement) {
+          this.parentElement.children = this.parentElement.children.filter((c) => c !== this);
+        }
+      },
+      focus() {},
+      select() {},
+      setAttribute(k, v) {
+        this[k] = v;
+      },
+      getAttribute(k) {
+        return this[k] || null;
+      },
+      removeAttribute(k) {
+        delete this[k];
+      },
+      hasAttribute(k) {
+        return Object.prototype.hasOwnProperty.call(this, k);
+      },
+      addEventListener(evt, fn) {
+        if (!listeners.has(evt)) listeners.set(evt, []);
+        listeners.get(evt).push(fn);
+      },
+      dispatchEvent(evtObj) {
+        const list = listeners.get(evtObj.type) || [];
+        return list.map((fn) => fn(evtObj));
+      },
+      closest() {
+        return null;
+      },
+      querySelectorAll() {
+        return [];
+      },
+    };
+    el.classList = makeClassList(el);
+    el.classList._setFromString(initialClass);
+    return el;
+  }
+
+  for (const m of htmlRaw.matchAll(/<([a-zA-Z0-9-]+)\b([^>]*)\bid="([^"]+)"([^>]*)>/g)) {
+    const [, tag, before, id, after] = m;
+    const attrs = `${before} ${after}`;
+    const clsMatch = attrs.match(/\bclass="([^"]*)"/);
+    elements.set(id, createStubEl(id, tag, clsMatch ? clsMatch[1] : ""));
+  }
+
+  const activeTimers = new Map();
+  let nextTimerId = 1;
+  const setTimeoutStub = (fn, ms) => {
+    const id = nextTimerId++;
+    activeTimers.set(id, { fn, ms });
+    return id;
+  };
+  const clearTimeoutStub = (id) => {
+    activeTimers.delete(id);
+  };
+
+  let pendingCheckResolve = null;
+  let pendingApplyResolve = null;
+  let currentStatusSnap = {
+    state_seq: 10,
+    pipeline_run_id: 0,
+    current_version: "0.1.11",
+    latest_version: "0.1.12",
+    target_version: "",
+    has_update: true,
+    behind_count: 1,
+    releases: [
+      {
+        version: "0.1.12",
+        tag_name: "v0.1.12",
+        relation: "newer",
+        is_latest: true,
+        published_at: "2027-01-01 11:01",
+        release_url: "https://github.com/Xy718/xlink/releases/tag/v0.1.12",
+        release_notes: "- 跨平台更新交互优化",
+        asset_name: "xlink-macos-arm64.tar.gz",
+        asset_size: 16043210,
+      },
+    ],
+    repo: "Xy718/xlink",
+    auth_source: "public",
+    has_custom_token: false,
+    gh_installed: false,
+    gh_login_phase: "idle",
+    gh_user_code: "",
+    gh_verification_url: "",
+    gh_login_error: "",
+    phase: "idle",
+    progress_pct: 0,
+    downloaded_bytes: 0,
+    total_bytes: 0,
+    message: "",
+    last_checked_at: "19:04:04",
+    last_checked_unix: Math.floor(Date.now() / 1000),
+    error: "",
+  };
+
+  const invokeCalls = [];
+  const invokeStub = (cmd, args) => {
+    invokeCalls.push({ cmd, args });
+    if (cmd === "gui_bootstrap") {
+      return Promise.resolve({
+        version: "0.1.11",
+        mode: "embedded",
+        daemon_pid: 12345,
+        config_path: "/tmp/xlink.toml",
+        cli_binary_path: "/tmp/xlink",
+        host_os: "macos",
+        network_inventory: {
+          physical_candidates: [],
+          skipped_virtual_interfaces: [],
+          detected_lan_subnets: [],
+        },
+        config: {
+          node: { name: "macbook-pro", bind_port: 19820, relay_mode: "public" },
+          security: { token: "0123456789abcdef0123456789abcdef01234567" },
+          socks5: { listen: "127.0.0.1:1080" },
+          update: { repo: "Xy718/xlink", auto_check: true },
+          virtual_dns: { enabled: false, dns_listen: "127.0.0.1:19853" },
+          networks: {},
+          peers: {},
+        },
+        status: {
+          version: "0.1.11",
+          node_name: "dev-workstation",
+          node_id: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+          ticket: "xlk1:test",
+          bound_addrs: ["192.168.10.50:19820"],
+          physical_nic: { interface_name: "en0", ipv4: "192.168.10.50", skipped_virtual_interfaces: [] },
+          nat_profile: { nat_kind: "cone_nat" },
+          socks5_listen: "127.0.0.1:1080",
+          virtual_dns: { enabled: false, active: false, peer_mappings: [] },
+          active_forwards: [],
+          overlay_networks: [],
+          peers: [],
+          recent_events: [],
+        },
+        update: structuredClone(currentStatusSnap),
+        last_error: null,
+      });
+    }
+    if (cmd === "gui_update_status") {
+      return Promise.resolve(structuredClone(currentStatusSnap));
+    }
+    if (cmd === "gui_update_check") {
+      return new Promise((resolve) => {
+        pendingCheckResolve = resolve;
+      });
+    }
+    if (cmd === "gui_update_apply") {
+      return new Promise((resolve) => {
+        pendingApplyResolve = resolve;
+      });
+    }
+    if (cmd === "gui_render_service") {
+      return Promise.resolve("#service");
+    }
+    return Promise.resolve(null);
+  };
+
+  const docListeners = new Map();
+  const winListeners = new Map();
+  const documentStub = {
+    hidden: false,
+    body: createStubEl("body", "body"),
+    getElementById(id) {
+      if (!elements.has(id)) {
+        elements.set(id, createStubEl(id, "div"));
+      }
+      return elements.get(id);
+    },
+    createElement(tag) {
+      return createStubEl("", tag);
+    },
+    querySelector() {
+      return null;
+    },
+    querySelectorAll() {
+      return [];
+    },
+    addEventListener(evt, fn) {
+      docListeners.set(evt, fn);
+    },
+  };
+
+  const windowStub = {
+    __TAURI__: { core: { invoke: invokeStub }, event: { listen() {} } },
+    XlinkTooltip: { set() {}, hide() {} },
+    XlinkIcons: { svg: () => "" },
+    document: documentStub,
+    navigator: { clipboard: { writeText: () => Promise.resolve() } },
+    ResizeObserver: class {
+      observe() {}
+      disconnect() {}
+    },
+    requestAnimationFrame: (fn) => fn(),
+    setTimeout: setTimeoutStub,
+    clearTimeout: clearTimeoutStub,
+    structuredClone,
+    addEventListener(evt, fn) {
+      winListeners.set(evt, fn);
+    },
+  };
+
+  const ctx = vm.createContext({
+    ...windowStub,
+    window: windowStub,
+    document: documentStub,
+    navigator: windowStub.navigator,
+    Event: class {
+      constructor(type) {
+        this.type = type;
+      }
+    },
+  });
+
+  vm.runInContext(appJsRaw, ctx, { filename: "app.js" });
+  await winListeners.get("DOMContentLoaded")();
+
+  //打开更新弹窗(刚检查过未超60s):空闲态不得启动400ms高频轮询
+  elements.get("btn-open-update").dispatchEvent({ type: "click" });
+  await Promise.resolve();
+  await Promise.resolve();
+  const hasIdle400msTimer = [...activeTimers.values()].some((t) => t.ms === 400);
+  assert.equal(hasIdle400msTimer, false, "弹窗空闲态不得启动400ms高频轮询");
+
+  const selWritesBefore = elements.get("select-update-version").innerHTMLWrites;
+  const notesWritesBefore = elements.get("upd-notes-list").innerHTMLWrites;
+
+  //确认已彻底移除冗余的#upd-summary-sub副标题，且上次检查时间位于检查更新按钮左侧同行容器内
+  assert.equal(
+    htmlRaw.includes("upd-summary-sub"),
+    false,
+    "index.html中不得再保留冗余的#upd-summary-sub发现新版本副标题"
+  );
+  assert.match(
+    htmlRaw,
+    /<div class="update-check-actions">\s*<span id="upd-checked-chip"[^>]*><\/span>\s*<button[^>]*id="btn-check-update"/,
+    "上次检查时间芯片必须紧邻在检查更新按钮左侧同行并排"
+  );
+
+  //1.点击检查更新:第0帧同步进入检查中...并禁用按钮，同时开启400ms轮询，而立即更新按钮保持可点击
+  const checkBtn = elements.get("btn-check-update");
+  const applyBtn = elements.get("btn-apply-update");
+  const checkedChip = elements.get("upd-checked-chip");
+  const toastBox = elements.get("toast-container");
+
+  assert.equal(checkedChip.textContent, "上次检查 19:04:04");
+
+  const checkClickRes = checkBtn.dispatchEvent({ type: "click" });
+  assert.equal(checkBtn.disabled, true, "点击检查更新后按钮必须立即禁用防连点");
+  assert.equal(checkBtn.textContent, "检查中...", "点击检查更新后按钮文案必须立即变为检查中...");
+  assert.equal(
+    applyBtn.disabled,
+    false,
+    "已有可用新版本时后台/手动检查不得锁死立即更新按钮"
+  );
+  assert.ok(
+    [...activeTimers.values()].some((t) => t.ms === 400),
+    "进入检查态后应按需启动400ms状态轮询"
+  );
+
+  const flushShortTimers = async () => {
+    await new Promise((r) => setImmediate(r));
+    for (const [tid, t] of [...activeTimers.entries()]) {
+      if (t.ms <= 250) {
+        activeTimers.delete(tid);
+        t.fn();
+      }
+    }
+    await new Promise((r) => setImmediate(r));
+  };
+
+  //释放220ms最短感知延迟定时器并完成检查响应:必须弹出完成Toast且恢复空闲零400ms轮询
+  currentStatusSnap = {
+    ...currentStatusSnap,
+    state_seq: 11,
+    last_checked_at: "19:36:10",
+  };
+  pendingCheckResolve(structuredClone(currentStatusSnap));
+  await flushShortTimers();
+  await checkClickRes[0];
+
+  assert.equal(checkBtn.disabled, false);
+  assert.equal(checkBtn.textContent, "检查更新");
+  assert.equal(checkedChip.textContent, "上次检查 19:36:10");
+  assert.ok(
+    toastBox.children.some((c) => c.textContent.includes("检查完成，发现新版本v0.1.12")),
+    "手动点击检查完成后必须弹出明确结果Toast"
+  );
+  assert.equal(
+    elements.get("select-update-version").innerHTMLWrites,
+    selWritesBefore,
+    "版本列表未变时不得重复重写select.innerHTML"
+  );
+  assert.equal(
+    elements.get("upd-notes-list").innerHTMLWrites,
+    notesWritesBefore,
+    "版本说明未变时不得重复重写notesList.innerHTML"
+  );
+
+  //2.模拟后台检查尚未返回时，用户单次点击立即更新:第1次点击必须立即进入启动态并展开进度条，且后台检查返回idle不得重置按钮
+  checkBtn.dispatchEvent({ type: "click" });
+  assert.ok(pendingCheckResolve, "检查请求在途");
+
+  const applyClickPromise = applyBtn.dispatchEvent({ type: "click" })[0];
+  assert.equal(applyBtn.disabled, true, "单次点击立即更新后必须立即锁定按钮");
+  assert.equal(applyBtn.textContent, "正在启动更新...", "单次点击立即更新后必须立即反馈启动文案");
+  assert.equal(
+    elements.get("upd-progress-box").classList.contains("hidden"),
+    false,
+    "单次点击立即更新后必须立即展开进度条"
+  );
+
+  //后台在途检查先一步返回phase:idle时，严禁把正在启动的立即更新按钮刷回原状
+  pendingCheckResolve(structuredClone(currentStatusSnap));
+  await flushShortTimers();
+  assert.equal(applyBtn.disabled, true, "在途检查返回idle不得覆盖正在启动的更新按钮");
+  assert.equal(applyBtn.textContent, "正在启动更新...");
+
+  //后端gui_update_apply返回downloading后无缝衔接下载进度
+  pendingApplyResolve({
+    ...structuredClone(currentStatusSnap),
+    state_seq: 12,
+    pipeline_run_id: 1,
+    target_version: "0.1.12",
+    phase: "downloading",
+    progress_pct: 18,
+    downloaded_bytes: 2880000,
+    total_bytes: 16043210,
+    message: "正在下载v0.1.12安装包...",
+  });
+  await applyClickPromise;
+  assert.equal(applyBtn.disabled, true);
+  assert.equal(applyBtn.textContent, "正在下载安装包...");
+  assert.equal(elements.get("upd-progress-pct").textContent, "18%");
 });

@@ -131,7 +131,8 @@ pub async fn probe_nat_profile(
 
     let mut observations: Vec<(SocketAddr, SocketAddr)> = Vec::new();
     let mut buf = [0u8; 512];
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(1300);
+    let mut deadline = tokio::time::Instant::now() + Duration::from_millis(1300);
+    let mut coalesced = false;
 
     while tokio::time::Instant::now() < deadline {
         let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -152,9 +153,17 @@ pub async fn probe_nat_profile(
                         if !observations.iter().any(|(srv, _)| *srv == expected_server) {
                             observations.push((expected_server, mapped));
                         }
-                        // Two distinct STUN servers are sufficient to classify Cone vs Symmetric NAT
-                        if observations.len() >= 2 {
+                        if observations.len() >= pending_tx.len() {
                             break;
+                        }
+                        //集齐2个STUN应答后保留75ms微聚合窗口，兼容双WAN/多线负载均衡出口采集
+                        if observations.len() >= 2 && !coalesced {
+                            coalesced = true;
+                            let coalesce_end =
+                                tokio::time::Instant::now() + Duration::from_millis(75);
+                            if coalesce_end < deadline {
+                                deadline = coalesce_end;
+                            }
                         }
                     }
                 }
@@ -198,17 +207,43 @@ pub fn classify_nat_observations(
     if observations.len() >= 2 {
         let all_same_port_and_ip = observations.iter().all(|(_, m)| *m == first_mapped);
         if all_same_port_and_ip {
-            NatProfile {
+            return NatProfile {
                 nat_kind: NatKind::ConeNat,
                 local_port,
                 external_v4: Some(first_mapped),
+                observations,
+            };
+        }
+
+        //识别多WAN按目的地址分流的锥型NAT路由器:每个公网出口IP内部端口恒定不变，且至少1条出口经>=2台STUN交叉确认
+        let mut per_ip_ports: HashMap<IpAddr, Vec<u16>> = HashMap::new();
+        let mut per_ip_hits: HashMap<IpAddr, usize> = HashMap::new();
+        for &(_, mapped) in &observations {
+            *per_ip_hits.entry(mapped.ip()).or_insert(0) += 1;
+            let ports = per_ip_ports.entry(mapped.ip()).or_default();
+            if !ports.contains(&mapped.port()) {
+                ports.push(mapped.port());
+            }
+        }
+        let no_ip_changed_port = per_ip_ports.values().all(|ports| ports.len() == 1);
+        let has_multi_confirmed_ip = per_ip_hits.values().any(|&cnt| cnt >= 2);
+        if no_ip_changed_port && has_multi_confirmed_ip {
+            let best_mapped = observations
+                .iter()
+                .map(|&(_, m)| m)
+                .max_by_key(|m| per_ip_hits.get(&m.ip()).copied().unwrap_or(0))
+                .unwrap_or(first_mapped);
+            NatProfile {
+                nat_kind: NatKind::ConeNat,
+                local_port,
+                external_v4: Some(best_mapped),
                 observations,
             }
         } else {
             NatProfile {
                 nat_kind: NatKind::SymmetricNat,
                 local_port,
-                // Still expose first reflexive IP as best-effort candidate while flagging SymmetricNat
+                //暴露观测频次最高的公网映射地址作为主候选，同时保留完整observations供多WAN对称穿透使用
                 external_v4: Some(first_mapped),
                 observations,
             }

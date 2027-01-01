@@ -564,3 +564,244 @@ async fn clean_dns_defeats_singbox_and_clash_fake_ip_ranges_across_ipv4_and_ipv6
         .collect();
     assert_eq!(out, vec![IpAddr::V4(Ipv4Addr::new(5, 223, 65, 62))]);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn high_latency_relay_prevents_nf_conntrack_premature_poisoning_and_single_stun_nat4_still_punches() {
+    use std::collections::HashSet;
+    use std::sync::Mutex;
+    use iroh::SecretKey;
+    use xlink_core::{
+        nat_punch::{
+            DirectLinkRegistry, run_initiator_coordinated_punch, run_responder_coordinated_punch,
+        },
+        net_bypass::PhysicalInterfaceProfile,
+        stun::{NatKind, NatProfile, classify_nat_observations},
+    };
+
+    //1.验证双WAN多线锥型NAT路由器识别:两条宽带出口各自保持端口恒定且经多STUN确认时，不应误判为SymmetricNat
+    let dual_wan_obs = vec![
+        (
+            "198.51.100.1:3478".parse().unwrap(),
+            "203.0.113.10:24500".parse().unwrap(),
+        ),
+        (
+            "198.51.100.2:3478".parse().unwrap(),
+            "203.0.113.10:24500".parse().unwrap(),
+        ),
+        (
+            "198.51.100.3:3478".parse().unwrap(),
+            "203.0.113.99:31800".parse().unwrap(),
+        ),
+        (
+            "198.51.100.4:3478".parse().unwrap(),
+            "203.0.113.99:31800".parse().unwrap(),
+        ),
+    ];
+    let dual_profile = classify_nat_observations(Ipv4Addr::new(192, 168, 1, 20), 19820, dual_wan_obs);
+    assert_eq!(dual_profile.nat_kind, NatKind::ConeNat);
+
+    //2.模拟跨洋高延迟中继(单向220ms/往返440ms)+Linux nf_conntrack抢跑污染路由器:
+    //若NAT4端在Cone端收到Offer_R并完成开洞前提前向Cone的WAN端口发包，该(sym_port -> cone_wan)元组即被永久标记为POISONED丢弃!
+    let nf_wan_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let nf_wan_v4 = match nf_wan_sock.local_addr().unwrap() {
+        SocketAddr::V4(v4) => v4,
+        _ => unreachable!(),
+    };
+    let cone_hole_ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let poisoned_ports: Arc<Mutex<HashSet<u16>>> = Arc::new(Mutex::new(HashSet::new()));
+    let cone_lan_target: Arc<Mutex<Option<SocketAddr>>> = Arc::new(Mutex::new(None));
+
+    //Cone侧STUN服务器:记录Cone的真实内网端口并返回模拟Linux NAT网关WAN地址nf_wan_v4
+    let lan_slot_1 = cone_lan_target.clone();
+    let lan_slot_2 = cone_lan_target.clone();
+    let cone_stun_1 = spawn_programmable_stun_server(move |src| {
+        *lan_slot_1.lock().unwrap() = Some(src);
+        nf_wan_v4
+    })
+    .await;
+    let cone_stun_2 = spawn_programmable_stun_server(move |src| {
+        *lan_slot_2.lock().unwrap() = Some(src);
+        nf_wan_v4
+    })
+    .await;
+
+    let nf_sock_loop = nf_wan_sock.clone();
+    let ready_flag = cone_hole_ready.clone();
+    let poisoned_loop = poisoned_ports.clone();
+    let lan_lookup = cone_lan_target.clone();
+    let proxy_to_sym_map: Arc<Mutex<BTreeMap<SocketAddr, SocketAddr>>> =
+        Arc::new(Mutex::new(BTreeMap::new()));
+    let proxy_map_loop = proxy_to_sym_map.clone();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        let mut sym_proxies: BTreeMap<SocketAddr, Arc<UdpSocket>> = BTreeMap::new();
+        while let Ok((n, src)) = nf_sock_loop.recv_from(&mut buf).await {
+            //外部NAT4入站包:若此时Cone尚未收到Offer_R并完成预开洞，触发Linux nf_conntrack反向元组污染!
+            if !ready_flag.load(Ordering::SeqCst) {
+                poisoned_loop.lock().unwrap().insert(src.port());
+                continue;
+            }
+            if poisoned_loop.lock().unwrap().contains(&src.port()) {
+                continue;
+            }
+            let Some(cone_sa) = *lan_lookup.lock().unwrap() else {
+                continue;
+            };
+            let proxy_sock = if let Some(existing) = sym_proxies.get(&src) {
+                existing.clone()
+            } else {
+                let ps = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+                let proxy_local = ps.local_addr().unwrap();
+                proxy_map_loop.lock().unwrap().insert(proxy_local, src);
+                sym_proxies.insert(src, ps.clone());
+
+                let ps_ret = ps.clone();
+                let wan_out = nf_sock_loop.clone();
+                let poisoned_ret = poisoned_loop.clone();
+                let sym_dst = src;
+                tokio::spawn(async move {
+                    let mut rbuf = [0u8; 2048];
+                    while let Ok((rn, _)) = ps_ret.recv_from(&mut rbuf).await {
+                        if !poisoned_ret.lock().unwrap().contains(&sym_dst.port()) {
+                            let _ = wan_out.send_to(&rbuf[..rn], sym_dst).await;
+                        }
+                    }
+                });
+                ps
+            };
+            let _ = proxy_sock.send_to(&buf[..n], cone_sa).await;
+        }
+    });
+
+    //同时测试弱网单STUN存活+Cone出站仅本地低TTL预开洞(未直达对端防火墙)场景:
+    //NAT4端第2台STUN完全黑洞，第1台STUN返回低段顺序端口(1200+步长2，不暴露真实OS高端口)，迫使穿透100%经由nf_wan_v4网关完成!
+    let (dead_stun_v4, _keep_dead_stun) = spawn_blackhole_udp_port().await;
+    let fake_nat4_seq = Arc::new(AtomicU16::new(1200));
+    let seq_c = fake_nat4_seq.clone();
+    let sym_alive_stun = spawn_programmable_stun_server(move |_| {
+        let p = seq_c.fetch_add(2, Ordering::SeqCst);
+        SocketAddrV4::new(Ipv4Addr::LOCALHOST, p)
+    })
+    .await;
+
+    //构建单向延迟220ms的模拟跨洋中继控制流；当Cone发出NatPunchGo帧(第2个JSON帧)时标记Cone本机预开洞完成
+    let (c_to_s_w, mut c_to_s_r) = tokio::io::duplex(64 * 1024);
+    let (mut c_in_w, c_in_r) = tokio::io::duplex(64 * 1024);
+    let (s_to_c_w, mut s_to_c_r) = tokio::io::duplex(64 * 1024);
+    let (mut s_in_w, s_in_r) = tokio::io::duplex(64 * 1024);
+
+    let ready_on_go = cone_hole_ready.clone();
+    tokio::spawn(async move {
+        let mut frame_idx = 0usize;
+        loop {
+            let Ok(len) = c_to_s_r.read_u32().await else { break };
+            let mut body = vec![0u8; len as usize];
+            if c_to_s_r.read_exact(&mut body).await.is_err() {
+                break;
+            }
+            frame_idx += 1;
+            if frame_idx == 2 {
+                //第2帧即Cone收到Offer_R并预热连接跟踪后发出的NatPunchGo屏障帧
+                ready_on_go.store(true, Ordering::SeqCst);
+            }
+            tokio::time::sleep(Duration::from_millis(220)).await;
+            if s_in_w.write_u32(len).await.is_err() || s_in_w.write_all(&body).await.is_err() {
+                break;
+            }
+        }
+    });
+    tokio::spawn(async move {
+        loop {
+            let Ok(len) = s_to_c_r.read_u32().await else { break };
+            let mut body = vec![0u8; len as usize];
+            if s_to_c_r.read_exact(&mut body).await.is_err() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(220)).await;
+            if c_in_w.write_u32(len).await.is_err() || c_in_w.write_all(&body).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let sk_cone = SecretKey::from([0x21u8; 32]);
+    let sk_sym = SecretKey::from([0x42u8; 32]);
+    let reg_cone = DirectLinkRegistry::new();
+    let reg_sym = DirectLinkRegistry::new();
+    let nic = PhysicalInterfaceProfile {
+        interface_name: None,
+        ipv4: Some(Ipv4Addr::LOCALHOST),
+        ipv6: None,
+        skipped_virtual_interfaces: Vec::new(),
+    };
+    let cone_fb = NatProfile {
+        nat_kind: NatKind::ConeNat,
+        local_port: 0,
+        external_v4: Some(SocketAddr::V4(nf_wan_v4)),
+        observations: Vec::new(),
+    };
+    let sym_fb = NatProfile {
+        nat_kind: NatKind::SymmetricNat,
+        local_port: 0,
+        external_v4: None,
+        observations: Vec::new(),
+    };
+    let cone_ov = PunchEnvironmentOverrides {
+        bind_ipv4_override: Some(Ipv4Addr::LOCALHOST),
+        stun_servers_override: Some(vec![cone_stun_1, cone_stun_2]),
+        disable_lan_candidates: true,
+    };
+    let sym_ov = PunchEnvironmentOverrides {
+        bind_ipv4_override: Some(Ipv4Addr::LOCALHOST),
+        stun_servers_override: Some(vec![sym_alive_stun, SocketAddr::V4(dead_stun_v4)]),
+        disable_lan_candidates: true,
+    };
+
+    let mut c_send = c_to_s_w;
+    let mut c_recv = c_in_r;
+    let mut s_send = s_to_c_w;
+    let mut s_recv = s_in_r;
+
+    let (cone_res, sym_res) = tokio::join!(
+        run_initiator_coordinated_punch(
+            sk_cone.public(),
+            sk_sym.public(),
+            &nic,
+            &cone_fb,
+            &reg_cone,
+            Some(&cone_ov),
+            &mut c_send,
+            &mut c_recv,
+        ),
+        run_responder_coordinated_punch(
+            sk_sym.public(),
+            sk_cone.public(),
+            &nic,
+            &sym_fb,
+            &reg_sym,
+            Some(&sym_ov),
+            &mut s_send,
+            &mut s_recv,
+        )
+    );
+
+    let cone_link = cone_res.expect("Cone initiator must succeed without nf_conntrack poisoning");
+    let sym_link = sym_res.expect("Symmetric responder must wait for NatPunchGo and succeed");
+
+    assert!(
+        poisoned_ports.lock().unwrap().is_empty(),
+        "Zero premature NAT4 packets may arrive before Cone completes pre-open and emits NatPunchGo"
+    );
+    //验证双端100%锁定到完全一致的单一NAT4获胜套接字端口(零多套接字错配)
+    let mapped_sym_sa = proxy_to_sym_map
+        .lock()
+        .unwrap()
+        .get(&cone_link.remote_addr)
+        .copied()
+        .expect("Cone winner must correspond to a proxied Symmetric socket");
+    assert_eq!(
+        mapped_sym_sa, sym_link.local_addr,
+        "Initiator and Responder must converge onto the exact same winning Symmetric socket"
+    );
+    assert_eq!(sym_link.remote_addr, SocketAddr::V4(nf_wan_v4));
+}

@@ -39,12 +39,18 @@ use crate::{
         HIGH_BANDWIDTH_UDP_BUF_BYTES, PhysicalInterfaceProfile, bind_udp_on_physical_nic,
         collect_local_physical_lan_ips, is_fake_or_virtual_ipv4, is_usable_global_ipv6,
     },
-    protocol::{NatPunchCommit, NatPunchOffer},
+    protocol::{NatPunchCommit, NatPunchGo, NatPunchOffer},
     stun::{DEFAULT_STUN_SERVERS, NatKind, NatProfile, parse_stun_binding_response, resolve_clean_ipv4},
 };
 
 ///Xlink物理网卡直连穿透CustomTransport标识("XLNKDRCT")
 pub const XLINK_DIRECT_TRANSPORT_ID: u64 = 0x584C_4E4B_4452_4354;
+
+///自适应穿透协商协议版本(v2支持锥型NAT低TTL本机连接跟踪预开洞+NatPunchGo防抢跑污染屏障+多WAN出口候选)
+const NAT_PUNCH_PROTOCOL_VERSION: u8 = 2;
+
+///本机多层NAT(家用路由+光猫+运营商CGNAT，至多4跳)低TTL连接跟踪预热跳数，在骨干网自动超时消失而不触达对端防火墙
+const LOCAL_NAT_PREWARM_TTL: u32 = 5;
 
 ///穿透控制帧魔数:首字节0x00确保QUIC固定位(0x40)恒为0，与RFC 9000所有QUIC数据包在O(1)内严格正交
 const PUNCH_FRAME_MAGIC: &[u8; 4] = b"\x00XLP";
@@ -59,9 +65,14 @@ const SPRAY_SOCKET_BUF_BYTES: usize = 128 * 1024;
 const SEQ_NAT4_STAGE_A_SOCKETS: usize = 16;
 const SEQ_NAT4_TOTAL_SOCKETS: usize = 48;
 const RANDOM_NAT4_SOCKETS: usize = 224;
-const MAX_BIRTHDAY_PROBE_PORTS: usize = 4096;
+const STAGE_A_MAX_PORTS: usize = 640;
+const STAGE_A_FORWARD_WINDOW: i32 = 280;
+const STAGE_A_BACKWARD_WINDOW: i32 = 24;
+const MAX_PROBED_STRIDE_ABS: i32 = 128;
+const MAX_BIRTHDAY_PROBE_PORTS: usize = 2048;
 const MICRO_BATCH_PORTS: usize = 18;
 const MICRO_BATCH_INTERVAL: Duration = Duration::from_millis(25);
+const NAT_PUNCH_GO_WAIT_TIMEOUT: Duration = Duration::from_millis(2600);
 const INITIATOR_PUNCH_RACE_TIMEOUT: Duration = Duration::from_millis(6800);
 const RESPONDER_PUNCH_RACE_TIMEOUT: Duration = Duration::from_millis(9200);
 
@@ -141,6 +152,7 @@ impl fmt::Debug for PunchedUdpLink {
 pub struct DirectLinkRegistry {
     by_remote_custom: RwLock<HashMap<CustomAddr, Arc<PunchedUdpLink>>>,
     ordered: RwLock<Vec<Arc<PunchedUdpLink>>>,
+    recent_sym_hints: RwLock<HashMap<EndpointId, (Vec<Ipv4Addr>, u16, Instant)>>,
     recv_waker: Mutex<Option<Waker>>,
     next_generation: AtomicU64,
 }
@@ -167,9 +179,35 @@ impl DirectLinkRegistry {
         Arc::new(Self {
             by_remote_custom: RwLock::new(HashMap::new()),
             ordered: RwLock::new(Vec::new()),
+            recent_sym_hints: RwLock::new(HashMap::new()),
             recv_waker: Mutex::new(None),
             next_generation: AtomicU64::new(seed),
         })
+    }
+
+    pub fn record_remote_sym_hint(&self, peer_id: EndpointId, offer: &NatPunchOffer) {
+        if offer.nat_kind != NatKind::SymmetricNat {
+            return;
+        }
+        let ips = collect_remote_sym_ipv4s(offer);
+        if let Some(base) = offer.sym_base_port
+            && !ips.is_empty()
+        {
+            self.recent_sym_hints
+                .write()
+                .expect("rwlock poisoned")
+                .insert(peer_id, (ips, base, Instant::now()));
+        }
+    }
+
+    pub fn recent_remote_sym_hint(&self, peer_id: EndpointId) -> Option<(Vec<Ipv4Addr>, u16)> {
+        let guard = self.recent_sym_hints.read().expect("rwlock poisoned");
+        let (ips, base, ts) = guard.get(&peer_id)?;
+        if ts.elapsed() <= Duration::from_secs(45) {
+            Some((ips.clone(), *base))
+        } else {
+            None
+        }
     }
 
     pub fn allocate_generation(&self) -> u64 {
@@ -486,14 +524,79 @@ where
     let generation = registry.allocate_generation();
     let rig = prepare_local_punch_rig(physical_nic, fallback_nat, generation, overrides).await?;
 
+    //兼容未升级至v2屏障协议的旧版NAT4对端:若45s内有该对端的历史基准端口提示，先在本机做一次低TTL连接跟踪预开洞
+    if rig.offer.nat_kind != NatKind::SymmetricNat
+        && let Some((hint_ips, hint_base)) = registry.recent_remote_sym_hint(remote_id)
+        && let Some(primary_idx) = rig
+            .sockets
+            .iter()
+            .position(|s| !s.is_ipv6 && !s.is_aux_lan)
+    {
+        let hint_targets = build_hint_prewarm_targets(&hint_ips, hint_base);
+        let dummy_key = [0x5Au8; 32];
+        prewarm_local_nat_conntrack(
+            &rig.sockets[primary_idx].socket,
+            primary_idx as u16,
+            &hint_targets,
+            &dummy_key,
+        )
+        .await;
+    }
+
     write_json_frame(send, &rig.offer).await?;
     let mut remote_offer: NatPunchOffer = read_json_frame(recv).await?;
     remote_offer.link_generation = generation;
+    registry.record_remote_sym_hint(remote_id, &remote_offer);
+
+    //当本机为锥型/单样本反射NAT且对端为对称型NAT4时，先以低TTL预热本机多层NAT连接跟踪表，再发送NatPunchGo放行对端发包，彻底根除抢跑包污染nf_conntrack
+    if rig.offer.nat_kind != NatKind::SymmetricNat && remote_offer.nat_kind == NatKind::SymmetricNat {
+        let session_key = derive_punch_session_key(
+            local_id,
+            rig.offer.punch_nonce,
+            remote_id,
+            remote_offer.punch_nonce,
+        );
+        let (stage_a_targets, stage_b_targets) =
+            build_outbound_nat4_target_schedule(&rig.offer, &remote_offer);
+        let mut prewarmed = 0usize;
+        if let Some(primary_idx) = rig
+            .sockets
+            .iter()
+            .position(|s| !s.is_ipv6 && !s.is_aux_lan)
+        {
+            let sock = &rig.sockets[primary_idx].socket;
+            prewarmed += prewarm_local_nat_conntrack(
+                sock,
+                primary_idx as u16,
+                &stage_a_targets,
+                &session_key,
+            )
+            .await;
+            if remote_offer.sym_port_stride.is_none() && !stage_b_targets.is_empty() {
+                let initial_b = stage_b_targets.len().min(72);
+                prewarmed += prewarm_local_nat_conntrack(
+                    sock,
+                    primary_idx as u16,
+                    &stage_b_targets[..initial_b],
+                    &session_key,
+                )
+                .await;
+            }
+        }
+        if remote_offer.protocol_version >= 2 {
+            let go_msg = NatPunchGo {
+                go: true,
+                prewarmed_ports: prewarmed,
+            };
+            write_json_frame(send, &go_msg).await?;
+        }
+    }
 
     let race_res = execute_bidirectional_punch_race(
         local_id,
         remote_id,
         generation,
+        true,
         rig,
         &remote_offer,
         INITIATOR_PUNCH_RACE_TIMEOUT,
@@ -541,16 +644,66 @@ where
     R: AsyncRead + Unpin,
 {
     let remote_offer: NatPunchOffer = read_json_frame(recv).await?;
+    registry.record_remote_sym_hint(remote_id, &remote_offer);
     let generation = remote_offer.link_generation.max(1);
     let mut rig = prepare_local_punch_rig(physical_nic, fallback_nat, generation, overrides).await?;
     rig.offer.link_generation = generation;
 
+    //对称场景2(发起方为NAT4，响应方为Cone):在回传Offer_R之前先把本机多层NAT连接跟踪表预热完毕，实现零额外RTT防污染同步
+    if rig.offer.nat_kind != NatKind::SymmetricNat && remote_offer.nat_kind == NatKind::SymmetricNat {
+        let session_key = derive_punch_session_key(
+            local_id,
+            rig.offer.punch_nonce,
+            remote_id,
+            remote_offer.punch_nonce,
+        );
+        let (stage_a_targets, stage_b_targets) =
+            build_outbound_nat4_target_schedule(&rig.offer, &remote_offer);
+        if let Some(primary_idx) = rig
+            .sockets
+            .iter()
+            .position(|s| !s.is_ipv6 && !s.is_aux_lan)
+        {
+            let sock = &rig.sockets[primary_idx].socket;
+            let _ = prewarm_local_nat_conntrack(
+                sock,
+                primary_idx as u16,
+                &stage_a_targets,
+                &session_key,
+            )
+            .await;
+            if remote_offer.sym_port_stride.is_none() && !stage_b_targets.is_empty() {
+                let initial_b = stage_b_targets.len().min(72);
+                let _ = prewarm_local_nat_conntrack(
+                    sock,
+                    primary_idx as u16,
+                    &stage_b_targets[..initial_b],
+                    &session_key,
+                )
+                .await;
+            }
+        }
+    }
+
     write_json_frame(send, &rig.offer).await?;
+
+    //对称场景1(发起方为v2 Cone，响应方为NAT4):等待发起方收到Offer_R并完成本机低TTL预开洞回传NatPunchGo后再发包，杜绝高延迟中继下的抢跑污染
+    if rig.offer.nat_kind == NatKind::SymmetricNat
+        && remote_offer.nat_kind != NatKind::SymmetricNat
+        && remote_offer.protocol_version >= 2
+    {
+        let _ = tokio::time::timeout(
+            NAT_PUNCH_GO_WAIT_TIMEOUT,
+            read_json_frame::<_, NatPunchGo>(recv),
+        )
+        .await;
+    }
 
     let race_res = execute_bidirectional_punch_race(
         local_id,
         remote_id,
         generation,
+        false,
         rig,
         &remote_offer,
         RESPONDER_PUNCH_RACE_TIMEOUT,
@@ -589,7 +742,89 @@ async fn send_keepalive_burst(link: &Arc<PunchedUdpLink>) -> io::Result<()> {
     Ok(())
 }
 
-///准备本机专用物理网卡穿透套接字组并实时探测当前映射与NAT4端口步长
+struct V4TtlRestoreGuard<'a> {
+    sock: &'a UdpSocket,
+    original_ttl: u32,
+}
+
+impl Drop for V4TtlRestoreGuard<'_> {
+    fn drop(&mut self) {
+        let _ = SockRef::from(self.sock).set_ttl_v4(self.original_ttl);
+    }
+}
+
+#[inline]
+fn is_public_wan_ipv4(ip: Ipv4Addr) -> bool {
+    !ip.is_loopback()
+        && !ip.is_private()
+        && !ip.is_link_local()
+        && !ip.is_unspecified()
+        && !ip.is_multicast()
+}
+
+///使用低TTL(5跳)发送合法加密STAGE_SYN帧，仅在本机侧多层NAT(家用路由/光猫/运营商CGNAT)注册出站连接跟踪表项，
+///数据包在运营商骨干网自动超时丢弃而不触达对端企业防火墙，既免疫对端防端口扫描策略与ICMP不可达拆洞，又防止对端入站首包污染本机nf_conntrack
+async fn prewarm_local_nat_conntrack(
+    sock: &UdpSocket,
+    sock_idx: u16,
+    targets: &[SocketAddrV4],
+    session_key: &[u8; 32],
+) -> usize {
+    if targets.is_empty() || !targets.iter().any(|t| is_public_wan_ipv4(*t.ip())) {
+        return 0;
+    }
+    let sock_ref = SockRef::from(sock);
+    let orig_ttl = sock_ref.ttl_v4().unwrap_or(64).clamp(32, 255);
+    if sock_ref.set_ttl_v4(LOCAL_NAT_PREWARM_TTL).is_err() {
+        return 0;
+    }
+    let _guard = V4TtlRestoreGuard {
+        sock,
+        original_ttl: orig_ttl,
+    };
+
+    let mut sent = 0usize;
+    for &dst_v4 in targets {
+        if !is_public_wan_ipv4(*dst_v4.ip()) {
+            continue;
+        }
+        let syn = encode_punch_frame(
+            STAGE_SYN,
+            PunchPathClass::WanIpv4,
+            sock_idx,
+            dst_v4.port(),
+            session_key,
+        );
+        if sock.send_to(&syn, SocketAddr::V4(dst_v4)).await.is_ok() {
+            sent += 1;
+        }
+        if sent.is_multiple_of(48) {
+            tokio::task::yield_now().await;
+        }
+    }
+    sent
+}
+
+fn build_hint_prewarm_targets(ips: &[Ipv4Addr], last_base: u16) -> Vec<SocketAddrV4> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for &ip in ips.iter().take(2) {
+        if !is_public_wan_ipv4(ip) {
+            continue;
+        }
+        for delta in -8i32..=320i32 {
+            for port in wrap_nat_candidate_ports(i32::from(last_base) + delta) {
+                let sa = SocketAddrV4::new(ip, port);
+                if seen.insert(sa) {
+                    out.push(sa);
+                }
+            }
+        }
+    }
+    out
+}
+
+///准备本机专用物理网卡穿透套接字组并实时探测当前映射、多WAN公网出口与NAT4端口步长
 async fn prepare_local_punch_rig(
     physical_nic: &PhysicalInterfaceProfile,
     fallback_nat: &NatProfile,
@@ -615,12 +850,14 @@ async fn prepare_local_punch_rig(
 
     let mut nat_kind = fallback_nat.nat_kind;
     let mut cone_external_v4: Option<SocketAddr> = None;
+    let mut cone_candidates_v4: Vec<SocketAddr> = Vec::new();
     let mut sym_public_ipv4: Option<Ipv4Addr> = None;
+    let mut sym_public_ipv4s: Vec<Ipv4Addr> = Vec::new();
     let mut sym_base_port: Option<u16> = None;
     let mut sym_sample_ports: Vec<u16> = Vec::new();
     let mut sym_port_stride: Option<i32> = None;
 
-    //1.主IPv4物理网卡穿透套接字及实时双STUN映射/步长探测
+    //1.主IPv4物理网卡穿透套接字及实时多STUN映射/多WAN分类/步长探测
     if let Some(v4_ip) = bind_v4 {
         let primary_std = bind_udp_on_physical_nic(
             SocketAddr::V4(SocketAddrV4::new(v4_ip, 0)),
@@ -639,7 +876,8 @@ async fn prepare_local_punch_rig(
         }
 
         let stun_targets = resolve_stun_targets(v4_ip, if_name, overrides).await;
-        let primary_obs = probe_socket_stun(&primary_sock, &stun_targets, Duration::from_millis(520)).await;
+        let primary_obs =
+            probe_socket_stun(&primary_sock, &stun_targets, Duration::from_millis(560)).await;
 
         sockets.push(LocalSocketSlot {
             socket: primary_sock,
@@ -649,69 +887,65 @@ async fn prepare_local_punch_rig(
         });
 
         if primary_obs.len() >= 2 {
-            let m1 = primary_obs[0].1;
-            let m2 = primary_obs[1].1;
-            if m1 == m2 {
-                nat_kind = if m1.ip() == IpAddr::V4(v4_ip) && m1.port() == primary_local.port() {
+            let first_mapped = primary_obs[0].1;
+            let all_same = primary_obs.iter().all(|(_, m)| *m == first_mapped);
+            if all_same {
+                nat_kind = if first_mapped.ip() == IpAddr::V4(v4_ip)
+                    && first_mapped.port() == primary_local.port()
+                {
                     NatKind::OpenOrPublic
                 } else {
                     NatKind::ConeNat
                 };
-                cone_external_v4 = Some(m1);
+                cone_external_v4 = Some(first_mapped);
+                cone_candidates_v4.push(first_mapped);
             } else {
-                nat_kind = NatKind::SymmetricNat;
-                if let IpAddr::V4(pub_v4) = m1.ip() {
-                    sym_public_ipv4 = Some(pub_v4);
+                //检查是否为双WAN/多线按目的地址负载均衡的锥型NAT(每个公网出口IP下端口恒定且至少一条出口获>=2台STUN确认)
+                let mut per_ip_ports: HashMap<Ipv4Addr, Vec<u16>> = HashMap::new();
+                let mut per_ip_hits: HashMap<Ipv4Addr, usize> = HashMap::new();
+                let mut ordered_ips: Vec<Ipv4Addr> = Vec::new();
+                for &(_, mapped) in &primary_obs {
+                    if let IpAddr::V4(pub_v4) = mapped.ip() {
+                        if !ordered_ips.contains(&pub_v4) {
+                            ordered_ips.push(pub_v4);
+                        }
+                        *per_ip_hits.entry(pub_v4).or_insert(0) += 1;
+                        let plist = per_ip_ports.entry(pub_v4).or_default();
+                        if !plist.contains(&mapped.port()) {
+                            plist.push(mapped.port());
+                        }
+                    }
                 }
-                sym_sample_ports.push(m1.port());
-                sym_sample_ports.push(m2.port());
+                let no_ip_changed_port = per_ip_ports.values().all(|plist| plist.len() == 1);
+                let has_confirmed_ip = per_ip_hits.values().any(|&c| c >= 2);
 
-                //立即在紧邻的新套接字上向同一台STUN服务器探测p2，精确测量路由器是全局顺序递增型还是随机端口型NAT4
-                let probe2_std = bind_udp_on_physical_nic(
-                    SocketAddr::V4(SocketAddrV4::new(v4_ip, 0)),
-                    if_name,
-                    false,
-                    SPRAY_SOCKET_BUF_BYTES,
-                )?;
-                let probe2_local = probe2_std.local_addr()?;
-                let probe2_sock = UdpSocket::from_std(probe2_std)?;
-                let first_stun = [primary_obs[0].0];
-                let obs2 =
-                    probe_socket_stun(&probe2_sock, &first_stun, Duration::from_millis(350)).await;
-                sockets.push(LocalSocketSlot {
-                    socket: probe2_sock,
-                    local_addr: probe2_local,
-                    is_ipv6: false,
-                    is_aux_lan: false,
-                });
-
-                if let Some((_, mapped2)) = obs2.first() {
-                    let p1 = i32::from(m1.port());
-                    let p1_b = i32::from(m2.port());
-                    let p2 = i32::from(mapped2.port());
-                    sym_base_port = Some(mapped2.port());
-                    sym_sample_ports.push(mapped2.port());
-                    let delta_same_srv = p2 - p1;
-                    let delta_cross_srv = p2 - p1_b;
-                    //仅当跨目标与相邻套接字端口差均在可控步长(1..=64)内时，才判定为可预测顺序分配型NAT4
-                    let chosen_stride = if (1..=64).contains(&delta_cross_srv.abs()) {
-                        Some(delta_cross_srv)
-                    } else if (1..=64).contains(&delta_same_srv.abs())
-                        && (p1_b - p1).abs() <= 64
-                    {
-                        Some(delta_same_srv)
-                    } else {
-                        None
-                    };
-                    sym_port_stride = chosen_stride;
+                if no_ip_changed_port && has_confirmed_ip {
+                    nat_kind = NatKind::ConeNat;
+                    ordered_ips.sort_by_key(|ip| std::cmp::Reverse(per_ip_hits.get(ip).copied().unwrap_or(0)));
+                    for ip in ordered_ips {
+                        if let Some(&port) = per_ip_ports.get(&ip).and_then(|v| v.first()) {
+                            let sa = SocketAddr::V4(SocketAddrV4::new(ip, port));
+                            if !cone_candidates_v4.contains(&sa) {
+                                cone_candidates_v4.push(sa);
+                            }
+                        }
+                    }
+                    cone_external_v4 = cone_candidates_v4.first().copied();
                 } else {
-                    sym_base_port = Some(m2.port());
+                    nat_kind = NatKind::SymmetricNat;
+                    ordered_ips.sort_by_key(|ip| std::cmp::Reverse(per_ip_hits.get(ip).copied().unwrap_or(0)));
+                    sym_public_ipv4s = ordered_ips;
+                    sym_public_ipv4 = sym_public_ipv4s.first().copied();
+                    for &(_, mapped) in &primary_obs {
+                        sym_sample_ports.push(mapped.port());
+                    }
                 }
             }
         } else if let Some((_, single_mapped)) = primary_obs.first() {
             if nat_kind == NatKind::SymmetricNat {
                 if let IpAddr::V4(pub_v4) = single_mapped.ip() {
                     sym_public_ipv4 = Some(pub_v4);
+                    sym_public_ipv4s.push(pub_v4);
                 }
                 sym_base_port = Some(single_mapped.port());
                 sym_sample_ports.push(single_mapped.port());
@@ -720,11 +954,98 @@ async fn prepare_local_punch_rig(
                     nat_kind = NatKind::SingleStunReflexive;
                 }
                 cone_external_v4 = Some(*single_mapped);
+                cone_candidates_v4.push(*single_mapped);
             }
         } else if let Some(SocketAddr::V4(ext_v4)) = fallback_nat.external_v4 {
             if nat_kind == NatKind::SymmetricNat {
                 sym_public_ipv4 = Some(*ext_v4.ip());
+                sym_public_ipv4s.push(*ext_v4.ip());
                 sym_base_port = Some(ext_v4.port());
+            } else {
+                let sa = SocketAddr::V4(ext_v4);
+                cone_external_v4 = Some(sa);
+                cone_candidates_v4.push(sa);
+            }
+        }
+
+        //同时补充fallback_nat中观测到但本轮未抽中的副WAN公网IPv4
+        if nat_kind == NatKind::SymmetricNat {
+            for &(_, mapped) in &fallback_nat.observations {
+                if let IpAddr::V4(pub_v4) = mapped.ip()
+                    && !sym_public_ipv4s.contains(&pub_v4)
+                    && sym_public_ipv4s.len() < 3
+                {
+                    sym_public_ipv4s.push(pub_v4);
+                }
+            }
+            if sym_public_ipv4.is_none() {
+                sym_public_ipv4 = sym_public_ipv4s.first().copied();
+            }
+        }
+
+        //只要判定为SymmetricNat且至少有1台可用STUN响应服务器(即便首轮仅收到单样本)，都绑定相邻probe2_sock实测端口步长
+        if nat_kind == NatKind::SymmetricNat && !primary_obs.is_empty() {
+            let probe2_std = bind_udp_on_physical_nic(
+                SocketAddr::V4(SocketAddrV4::new(v4_ip, 0)),
+                if_name,
+                false,
+                SPRAY_SOCKET_BUF_BYTES,
+            )?;
+            let probe2_local = probe2_std.local_addr()?;
+            let probe2_sock = UdpSocket::from_std(probe2_std)?;
+            let mut probe2_servers = vec![primary_obs[0].0];
+            if let Some(&(srv2, _)) = primary_obs.get(1)
+                && srv2 != primary_obs[0].0
+            {
+                probe2_servers.push(srv2);
+            }
+            let obs2 =
+                probe_socket_stun(&probe2_sock, &probe2_servers, Duration::from_millis(450)).await;
+            sockets.push(LocalSocketSlot {
+                socket: probe2_sock,
+                local_addr: probe2_local,
+                is_ipv6: false,
+                is_aux_lan: false,
+            });
+
+            if let Some(&(srv2_hit, mapped2)) = obs2.first() {
+                if let IpAddr::V4(pub2) = mapped2.ip()
+                    && !sym_public_ipv4s.contains(&pub2)
+                    && sym_public_ipv4s.len() < 3
+                {
+                    sym_public_ipv4s.push(pub2);
+                }
+                let p2 = mapped2.port();
+                sym_sample_ports.push(p2);
+
+                //优先与同一STUN服务器或同一公网出口IP的前序观测比较相邻端口差，支持65535回绕识别
+                let ref_p1 = primary_obs
+                    .iter()
+                    .find(|(srv, m)| *srv == srv2_hit && m.ip() == mapped2.ip())
+                    .or_else(|| primary_obs.iter().find(|(_, m)| m.ip() == mapped2.ip()))
+                    .map(|(_, m)| m.port())
+                    .unwrap_or(primary_obs[0].1.port());
+
+                let delta_same = compute_wrapped_port_stride(ref_p1, p2);
+                let latest_primary_port = primary_obs
+                    .iter()
+                    .filter(|(_, m)| m.ip() == mapped2.ip())
+                    .map(|(_, m)| m.port())
+                    .last()
+                    .unwrap_or(ref_p1);
+                let delta_latest = compute_wrapped_port_stride(latest_primary_port, p2);
+
+                let chosen_stride = if (1..=MAX_PROBED_STRIDE_ABS).contains(&delta_latest.abs()) {
+                    Some(delta_latest)
+                } else if (1..=MAX_PROBED_STRIDE_ABS).contains(&delta_same.abs()) {
+                    Some(delta_same)
+                } else {
+                    None
+                };
+                sym_port_stride = chosen_stride;
+                sym_base_port = Some(p2);
+            } else if sym_base_port.is_none() {
+                sym_base_port = sym_sample_ports.last().copied();
             }
         }
 
@@ -813,12 +1134,14 @@ async fn prepare_local_punch_rig(
     }
 
     let offer = NatPunchOffer {
-        protocol_version: 1,
+        protocol_version: NAT_PUNCH_PROTOCOL_VERSION,
         nat_kind,
         lan_addrs,
         global_v6_addrs,
         cone_external_v4,
+        cone_candidates_v4,
         sym_public_ipv4,
+        sym_public_ipv4s,
         sym_base_port,
         sym_sample_ports,
         sym_port_stride,
@@ -829,11 +1152,12 @@ async fn prepare_local_punch_rig(
     Ok(PreparedPunchRig { offer, sockets })
 }
 
-///执行覆盖5类拓扑的并发双向加密验证UDP打洞竞速(SYN->ACK->READY->CONFIRMED全物理直连4次握手)
+///执行覆盖5类拓扑的并发双向加密验证UDP打洞竞速(ICE-Controlling单路径提名+4次握手确认，零多套接字错配)
 async fn execute_bidirectional_punch_race(
     local_id: EndpointId,
     remote_id: EndpointId,
     generation: u64,
+    is_initiator: bool,
     mut rig: PreparedPunchRig,
     remote: &NatPunchOffer,
     race_timeout: Duration,
@@ -846,9 +1170,7 @@ async fn execute_bidirectional_punch_race(
     let has_ipv6_pair = !local.global_v6_addrs.is_empty() && !remote.global_v6_addrs.is_empty();
 
     //判定双端均为不可预测随机端口NAT4且无IPv6与同公网IP局域网候选时，快速失败零无效发包
-    let same_public_ip = local_public_ipv4(local)
-        .zip(local_public_ipv4(remote))
-        .is_some_and(|(a, b)| a == b);
+    let same_public_ip = share_any_public_ipv4(local, remote);
 
     let both_strict_random_nat4 = local.nat_kind == NatKind::SymmetricNat
         && remote.nat_kind == NatKind::SymmetricNat
@@ -861,8 +1183,13 @@ async fn execute_bidirectional_punch_race(
         );
     }
 
-    //预计算当本机作为单套接字探测端(对端为NAT4)时的Stage A(步长窗口)与Stage B(生日悖论采样)端口序列
-    let (stage_a_ports, stage_b_ports, remote_sym_ip) = build_outbound_nat4_port_schedule(local, remote);
+    let remote_cone_targets = collect_remote_cone_candidates(remote);
+    //预计算当本机面对对端NAT4(含多WAN出口)时的Stage A(步长窗口)与Stage B(生日悖论采样)目标序列
+    let (stage_a_targets, stage_b_targets) = build_outbound_nat4_target_schedule(local, remote);
+    let stage_targets_are_public_wan = stage_a_targets
+        .first()
+        .or_else(|| stage_b_targets.first())
+        .is_some_and(|sa| is_public_wan_ipv4(*sa.ip()));
 
     //当双端均为NAT4但其中一端具备可控顺序步长时，决定谁扮演"窄窗口预测靶点"、谁扮演"多套接字探测方"
     let act_as_predicted_single_target = local.nat_kind == NatKind::SymmetricNat
@@ -883,10 +1210,20 @@ async fn execute_bidirectional_punch_race(
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     let mut round = 0usize;
-    let mut stage_b_cursor = 0usize;
+    let mut stage_b_prewarm_cursor = if local.nat_kind != NatKind::SymmetricNat
+        && remote.sym_port_stride.is_none()
+        && stage_targets_are_public_wan
+    {
+        stage_b_targets.len().min(72)
+    } else {
+        0
+    };
+    let mut stage_b_full_ttl_cursor = 0usize;
     let mut recv_buf = [0u8; 512];
     //(sock_idx, remote_addr, path_class, peer_confirmed)
     let mut best_winner: Option<(usize, SocketAddr, PunchPathClass, bool)> = None;
+    let mut responder_fallback_ack: Option<(usize, SocketAddr, PunchPathClass, tokio::time::Instant)> =
+        None;
     let mut ack_confirm_deadline: Option<tokio::time::Instant> = None;
     let mut lan_grace_deadline: Option<tokio::time::Instant> = None;
 
@@ -930,87 +1267,164 @@ async fn execute_bidirectional_punch_race(
                             for _ in 0..2 {
                                 let _ = sock.send_to(&ack, src_addr).await;
                             }
+                            //当本机为Initiator(Controlling)时，低TTL预开洞使对端STAGE_SYN直接穿入本机套接字，立即在唯一提名四元组上锁定并回传STAGE_READY
+                            if is_initiator {
+                                let locked = try_nominate_initiator_pair(
+                                    &mut best_winner,
+                                    &mut ack_confirm_deadline,
+                                    &mut lan_grace_deadline,
+                                    has_lan_candidates && same_public_ip,
+                                    sock_idx,
+                                    src_addr,
+                                    path_class,
+                                );
+                                let waiting_lan = path_class == PunchPathClass::WanIpv4
+                                    && has_lan_candidates
+                                    && same_public_ip
+                                    && lan_grace_deadline.is_some_and(|gd| tokio::time::Instant::now() < gd);
+                                if locked && !waiting_lan {
+                                    let ready = encode_punch_frame(
+                                        STAGE_READY,
+                                        path_class,
+                                        sock_idx as u16,
+                                        src_addr.port(),
+                                        &session_key,
+                                    );
+                                    for _ in 0..3 {
+                                        let _ = sock.send_to(&ready, src_addr).await;
+                                    }
+                                }
+                            }
                         }
                         STAGE_ACK => {
-                            let ready = encode_punch_frame(
-                                STAGE_READY,
-                                path_class,
-                                sock_idx as u16,
-                                src_addr.port(),
-                                &session_key,
-                            );
-                            for _ in 0..4 {
-                                let _ = sock.send_to(&ready, src_addr).await;
+                            if is_initiator || remote.protocol_version < 2 {
+                                let locked = try_nominate_initiator_pair(
+                                    &mut best_winner,
+                                    &mut ack_confirm_deadline,
+                                    &mut lan_grace_deadline,
+                                    has_lan_candidates && same_public_ip,
+                                    sock_idx,
+                                    src_addr,
+                                    path_class,
+                                );
+                                let waiting_lan = path_class == PunchPathClass::WanIpv4
+                                    && has_lan_candidates
+                                    && same_public_ip
+                                    && lan_grace_deadline.is_some_and(|gd| tokio::time::Instant::now() < gd);
+                                //严禁在非获胜套接字上群发STAGE_READY，保证多套接字并发命中时双端100%收敛到同一四元组
+                                if locked && !waiting_lan {
+                                    let ready = encode_punch_frame(
+                                        STAGE_READY,
+                                        path_class,
+                                        sock_idx as u16,
+                                        src_addr.port(),
+                                        &session_key,
+                                    );
+                                    for _ in 0..4 {
+                                        let _ = sock.send_to(&ready, src_addr).await;
+                                    }
+                                }
+                            } else if responder_fallback_ack
+                                .is_none_or(|(_, _, prev_cls, _)| path_class < prev_cls)
+                            {
+                                responder_fallback_ack = Some((
+                                    sock_idx,
+                                    src_addr,
+                                    path_class,
+                                    tokio::time::Instant::now() + Duration::from_millis(240),
+                                ));
                             }
-                            record_candidate_winner(
-                                &mut best_winner,
-                                &mut ack_confirm_deadline,
-                                &mut lan_grace_deadline,
-                                sock_idx,
-                                src_addr,
-                                path_class,
-                                false,
-                            );
                         }
                         STAGE_READY => {
-                            let confirmed = encode_punch_frame(
-                                STAGE_CONFIRMED,
-                                path_class,
-                                sock_idx as u16,
-                                src_addr.port(),
-                                &session_key,
-                            );
-                            for _ in 0..4 {
-                                let _ = sock.send_to(&confirmed, src_addr).await;
+                            //Responder(Controlled)完全服从Initiator发来的STAGE_READY提名套接字；Initiator仅接受与已提名一致或更高优先级的路径
+                            let accept_ready = if !is_initiator {
+                                best_winner.is_none_or(|(_, _, prev_cls, prev_conf)| {
+                                    !prev_conf || path_class <= prev_cls
+                                })
+                            } else {
+                                best_winner.is_none_or(|(w_idx, w_rem, prev_cls, _)| {
+                                    path_class < prev_cls
+                                        || (w_idx == sock_idx && w_rem == src_addr)
+                                })
+                            };
+                            if accept_ready {
+                                let confirmed = encode_punch_frame(
+                                    STAGE_CONFIRMED,
+                                    path_class,
+                                    sock_idx as u16,
+                                    src_addr.port(),
+                                    &session_key,
+                                );
+                                for _ in 0..4 {
+                                    let _ = sock.send_to(&confirmed, src_addr).await;
+                                }
+                                if best_winner.is_none()
+                                    && path_class == PunchPathClass::WanIpv4
+                                    && has_lan_candidates
+                                    && same_public_ip
+                                {
+                                    lan_grace_deadline =
+                                        Some(tokio::time::Instant::now() + Duration::from_millis(25));
+                                }
+                                best_winner = Some((sock_idx, src_addr, path_class, true));
                             }
-                            record_candidate_winner(
-                                &mut best_winner,
-                                &mut ack_confirm_deadline,
-                                &mut lan_grace_deadline,
-                                sock_idx,
-                                src_addr,
-                                path_class,
-                                true,
-                            );
                         }
                         STAGE_CONFIRMED => {
-                            let confirmed = encode_punch_frame(
-                                STAGE_CONFIRMED,
-                                path_class,
-                                sock_idx as u16,
-                                src_addr.port(),
-                                &session_key,
-                            );
-                            for _ in 0..2 {
-                                let _ = sock.send_to(&confirmed, src_addr).await;
+                            let accept_conf = best_winner.is_none_or(|(w_idx, w_rem, prev_cls, prev_conf)| {
+                                path_class < prev_cls
+                                    || !prev_conf
+                                    || (w_idx == sock_idx && w_rem == src_addr)
+                            });
+                            if accept_conf {
+                                let confirmed = encode_punch_frame(
+                                    STAGE_CONFIRMED,
+                                    path_class,
+                                    sock_idx as u16,
+                                    src_addr.port(),
+                                    &session_key,
+                                );
+                                for _ in 0..2 {
+                                    let _ = sock.send_to(&confirmed, src_addr).await;
+                                }
+                                best_winner = Some((sock_idx, src_addr, path_class, true));
                             }
-                            record_candidate_winner(
-                                &mut best_winner,
-                                &mut ack_confirm_deadline,
-                                &mut lan_grace_deadline,
-                                sock_idx,
-                                src_addr,
-                                path_class,
-                                true,
-                            );
                         }
                         _ => {}
                     }
                 }
             }
             _ = tick.tick() => {
+                let now = tokio::time::Instant::now();
                 let elapsed = start.elapsed();
 
-                //若已收到STAGE_ACK正在等待1个物理RTT的STAGE_CONFIRMED，高频补发STAGE_READY确保对端立刻确认退出
+                //Responder兜底自愈:若已收到STAGE_ACK但Initiator的STAGE_READY在公网丢包超240ms，主动补发STAGE_READY
+                if !is_initiator
+                    && best_winner.is_none()
+                    && let Some((fb_idx, fb_rem, fb_cls, fb_at)) = responder_fallback_ack
+                    && now >= fb_at
+                {
+                    best_winner = Some((fb_idx, fb_rem, fb_cls, false));
+                    ack_confirm_deadline = Some(now + Duration::from_millis(360));
+                }
+
+                //若已锁定唯一提名对正在等待STAGE_CONFIRMED(且已过同网段LAN抢占宽限期)，每25ms重发STAGE_READY确保对端立刻确认
                 if let Some((win_idx, win_remote, win_class, false)) = best_winner {
-                    let ready = encode_punch_frame(
-                        STAGE_READY,
-                        win_class,
-                        win_idx as u16,
-                        win_remote.port(),
-                        &session_key,
-                    );
-                    let _ = rig.sockets[win_idx].socket.send_to(&ready, win_remote).await;
+                    let waiting_lan = win_class == PunchPathClass::WanIpv4
+                        && has_lan_candidates
+                        && same_public_ip
+                        && lan_grace_deadline.is_some_and(|gd| now < gd);
+                    if !waiting_lan {
+                        let ready = encode_punch_frame(
+                            STAGE_READY,
+                            win_class,
+                            win_idx as u16,
+                            win_remote.port(),
+                            &session_key,
+                        );
+                        for _ in 0..2 {
+                            let _ = rig.sockets[win_idx].socket.send_to(&ready, win_remote).await;
+                        }
+                    }
                 }
 
                 //A.局域网/跨子网内网直连与路由器NAT Hairpin(U-turn)回环失效绕行探测(每50ms一轮)
@@ -1055,12 +1469,12 @@ async fn execute_bidirectional_punch_race(
                     }
                 }
 
-                //C.公网IPv4自适应NAT穿透(Cone<->Cone / NAT4->Cone多套接字阵列 / Cone->NAT4两阶段步长+生日悖论 / 可预测NAT4<->NAT4)
-                if let Some(primary_v4_idx) = rig.sockets.iter().position(|s| !s.is_ipv6 && !s.is_aux_lan) {
-                    //C1.若对端暴露了固定Cone/公网IPv4端口:
-                    //   - 若本机也是Cone/公网:单主套接字每50ms直连对穿
-                    //   - 若本机是NAT4:将多套接字分4批平滑交错发送(每25ms一批，100ms完整覆盖一轮)，防止瞬时224包突发被本地光猫丢包
-                    if let Some(remote_cone_sa) = remote.cone_external_v4 {
+                //C.公网IPv4自适应NAT穿透(支持单/多WAN Cone<->Cone、NAT4->多WAN Cone、Cone->多WAN NAT4低TTL免扫描穿透、可预测双NAT4)
+                if best_winner.is_none()
+                    && let Some(primary_v4_idx) = rig.sockets.iter().position(|s| !s.is_ipv6 && !s.is_aux_lan)
+                {
+                    //C1.对端暴露了1个或多个固定Cone/公网IPv4端口候选:
+                    if !remote_cone_targets.is_empty() {
                         if local.nat_kind == NatKind::SymmetricNat {
                             let active_limit = if local.sym_port_stride.is_some()
                                 && elapsed < Duration::from_millis(275)
@@ -1076,92 +1490,170 @@ async fn execute_bidirectional_punch_race(
                                 {
                                     continue;
                                 }
+                                for &remote_cone_sa in remote_cone_targets.iter().take(3) {
+                                    let syn = encode_punch_frame(
+                                        STAGE_SYN,
+                                        PunchPathClass::WanIpv4,
+                                        idx as u16,
+                                        remote_cone_sa.port(),
+                                        &session_key,
+                                    );
+                                    let _ = slot.socket.send_to(&syn, remote_cone_sa).await;
+                                }
+                            }
+                        } else if round.is_multiple_of(2) {
+                            for &remote_cone_sa in remote_cone_targets.iter().take(4) {
                                 let syn = encode_punch_frame(
                                     STAGE_SYN,
                                     PunchPathClass::WanIpv4,
-                                    idx as u16,
+                                    primary_v4_idx as u16,
                                     remote_cone_sa.port(),
                                     &session_key,
                                 );
-                                let _ = slot.socket.send_to(&syn, remote_cone_sa).await;
+                                let _ = rig.sockets[primary_v4_idx]
+                                    .socket
+                                    .send_to(&syn, remote_cone_sa)
+                                    .await;
                             }
-                        } else if round.is_multiple_of(2) {
-                            let syn = encode_punch_frame(
-                                STAGE_SYN,
-                                PunchPathClass::WanIpv4,
-                                primary_v4_idx as u16,
-                                remote_cone_sa.port(),
-                                &session_key,
-                            );
-                            let _ = rig.sockets[primary_v4_idx]
-                                .socket
-                                .send_to(&syn, remote_cone_sa)
-                                .await;
                         }
                     }
 
-                    //C2.若对端为SymmetricNat(NAT4):
-                    if let Some(sym_ip) = remote_sym_ip {
+                    //C2.对端为SymmetricNat(NAT4):
+                    if !stage_a_targets.is_empty() || !stage_b_targets.is_empty() {
                         if local.nat_kind != NatKind::SymmetricNat {
-                            //本机为Cone/公网(单主套接字固定外部端口)，对端为NAT4:
                             let cone_sock = &rig.sockets[primary_v4_idx].socket;
-                            //Stage A:在0..300ms(及后续每150ms复刷)扫描步长预测窗口(224端口)
-                            if !stage_a_ports.is_empty()
-                                && (elapsed < Duration::from_millis(300) || round.is_multiple_of(6))
-                            {
-                                let chunk_cnt = 4;
-                                let per_chunk = stage_a_ports.len().div_ceil(chunk_cnt).max(1);
-                                let chunk_idx = round % chunk_cnt;
-                                let start_p = (chunk_idx * per_chunk).min(stage_a_ports.len());
-                                let end_p = ((chunk_idx + 1) * per_chunk).min(stage_a_ports.len());
-                                for &port in &stage_a_ports[start_p..end_p] {
-                                    let dst = SocketAddr::V4(SocketAddrV4::new(sym_ip, port));
-                                    let syn = encode_punch_frame(
-                                        STAGE_SYN,
-                                        PunchPathClass::WanIpv4,
+                            if stage_targets_are_public_wan {
+                                //公网WAN模式:前450ms仅用低TTL保活本机NAT连接跟踪表项(0全TTL扫描包触达对端防火墙)；
+                                //若超450ms仍未收到入站SYN(如罕见6+跳城域MPLS CGNAT)，再平滑注入<=320pps全TTL探测包兜底
+                                if !stage_a_targets.is_empty() && round > 0 && round.is_multiple_of(8) {
+                                    let _ = prewarm_local_nat_conntrack(
+                                        cone_sock,
                                         primary_v4_idx as u16,
-                                        port,
+                                        &stage_a_targets,
                                         &session_key,
-                                    );
-                                    let _ = cone_sock.send_to(&syn, dst).await;
+                                    )
+                                    .await;
                                 }
-                            }
+                                if elapsed >= Duration::from_millis(450) && !stage_a_targets.is_empty() {
+                                    let pace = 8usize;
+                                    let chunk_cnt = stage_a_targets.len().div_ceil(pace).max(1);
+                                    let chunk_idx = round % chunk_cnt;
+                                    let s_idx = (chunk_idx * pace).min(stage_a_targets.len());
+                                    let e_idx = ((chunk_idx + 1) * pace).min(stage_a_targets.len());
+                                    for &dst_v4 in &stage_a_targets[s_idx..e_idx] {
+                                        let syn = encode_punch_frame(
+                                            STAGE_SYN,
+                                            PunchPathClass::WanIpv4,
+                                            primary_v4_idx as u16,
+                                            dst_v4.port(),
+                                            &session_key,
+                                        );
+                                        let _ = cone_sock.send_to(&syn, SocketAddr::V4(dst_v4)).await;
+                                    }
+                                }
 
-                            //Stage B:当对端为随机端口NAT4(sym_port_stride为None)时从0ms立即启动平滑生日悖论微批(18端口/25ms=720pps，严控在企业防火墙防扫描阈值内)；若对端步长可预测则在Stage A满250ms未命中时兜底启动
-                            let enter_stage_b = remote.sym_port_stride.is_none()
-                                || stage_a_ports.is_empty()
-                                || elapsed >= Duration::from_millis(250);
-                            if enter_stage_b && stage_b_cursor < stage_b_ports.len() {
-                                let end_b = (stage_b_cursor + MICRO_BATCH_PORTS).min(stage_b_ports.len());
-                                for &port in &stage_b_ports[stage_b_cursor..end_b] {
-                                    let dst = SocketAddr::V4(SocketAddrV4::new(sym_ip, port));
-                                    let syn = encode_punch_frame(
-                                        STAGE_SYN,
-                                        PunchPathClass::WanIpv4,
-                                        primary_v4_idx as u16,
-                                        port,
-                                        &session_key,
-                                    );
-                                    let _ = cone_sock.send_to(&syn, dst).await;
+                                let enter_stage_b = remote.sym_port_stride.is_none()
+                                    || stage_a_targets.is_empty()
+                                    || elapsed >= Duration::from_millis(350);
+                                if enter_stage_b && !stage_b_targets.is_empty() {
+                                    if stage_b_prewarm_cursor < stage_b_targets.len() {
+                                        let end_pw = (stage_b_prewarm_cursor + MICRO_BATCH_PORTS)
+                                            .min(stage_b_targets.len());
+                                        let _ = prewarm_local_nat_conntrack(
+                                            cone_sock,
+                                            primary_v4_idx as u16,
+                                            &stage_b_targets[stage_b_prewarm_cursor..end_pw],
+                                            &session_key,
+                                        )
+                                        .await;
+                                        stage_b_prewarm_cursor = end_pw;
+                                    } else {
+                                        let idx_wrap = (round * MICRO_BATCH_PORTS) % stage_b_targets.len();
+                                        let end_wrap =
+                                            (idx_wrap + MICRO_BATCH_PORTS).min(stage_b_targets.len());
+                                        let _ = prewarm_local_nat_conntrack(
+                                            cone_sock,
+                                            primary_v4_idx as u16,
+                                            &stage_b_targets[idx_wrap..end_wrap],
+                                            &session_key,
+                                        )
+                                        .await;
+                                    }
+
+                                    if elapsed >= Duration::from_millis(450)
+                                        && stage_b_full_ttl_cursor < stage_b_targets.len()
+                                    {
+                                        let end_ft =
+                                            (stage_b_full_ttl_cursor + 8).min(stage_b_targets.len());
+                                        for &dst_v4 in
+                                            &stage_b_targets[stage_b_full_ttl_cursor..end_ft]
+                                        {
+                                            let syn = encode_punch_frame(
+                                                STAGE_SYN,
+                                                PunchPathClass::WanIpv4,
+                                                primary_v4_idx as u16,
+                                                dst_v4.port(),
+                                                &session_key,
+                                            );
+                                            let _ =
+                                                cone_sock.send_to(&syn, SocketAddr::V4(dst_v4)).await;
+                                        }
+                                        stage_b_full_ttl_cursor = end_ft;
+                                    }
                                 }
-                                stage_b_cursor = end_b;
-                            } else if enter_stage_b
-                                && !stage_b_ports.is_empty()
-                                && stage_b_cursor >= stage_b_ports.len()
-                            {
-                                //首轮采样发完后对已开洞端口做低速复刷接住对端周期重传
-                                let idx_wrap = (round * 24) % stage_b_ports.len();
-                                let end_wrap = (idx_wrap + 24).min(stage_b_ports.len());
-                                for &port in &stage_b_ports[idx_wrap..end_wrap] {
-                                    let dst = SocketAddr::V4(SocketAddrV4::new(sym_ip, port));
-                                    let syn = encode_punch_frame(
-                                        STAGE_SYN,
-                                        PunchPathClass::WanIpv4,
-                                        primary_v4_idx as u16,
-                                        port,
-                                        &session_key,
-                                    );
-                                    let _ = cone_sock.send_to(&syn, dst).await;
+                            } else {
+                                //本地回环测试或企业内网私网地址段:从0ms直接发送常规TTL探测帧
+                                if !stage_a_targets.is_empty()
+                                    && (elapsed < Duration::from_millis(300) || round.is_multiple_of(6))
+                                {
+                                    let chunk_cnt = 4;
+                                    let per_chunk = stage_a_targets.len().div_ceil(chunk_cnt).max(1);
+                                    let chunk_idx = round % chunk_cnt;
+                                    let start_p = (chunk_idx * per_chunk).min(stage_a_targets.len());
+                                    let end_p =
+                                        ((chunk_idx + 1) * per_chunk).min(stage_a_targets.len());
+                                    for &dst_v4 in &stage_a_targets[start_p..end_p] {
+                                        let syn = encode_punch_frame(
+                                            STAGE_SYN,
+                                            PunchPathClass::WanIpv4,
+                                            primary_v4_idx as u16,
+                                            dst_v4.port(),
+                                            &session_key,
+                                        );
+                                        let _ = cone_sock.send_to(&syn, SocketAddr::V4(dst_v4)).await;
+                                    }
+                                }
+
+                                let enter_stage_b = remote.sym_port_stride.is_none()
+                                    || stage_a_targets.is_empty()
+                                    || elapsed >= Duration::from_millis(250);
+                                if enter_stage_b && stage_b_full_ttl_cursor < stage_b_targets.len() {
+                                    let end_b = (stage_b_full_ttl_cursor + MICRO_BATCH_PORTS)
+                                        .min(stage_b_targets.len());
+                                    for &dst_v4 in &stage_b_targets[stage_b_full_ttl_cursor..end_b] {
+                                        let syn = encode_punch_frame(
+                                            STAGE_SYN,
+                                            PunchPathClass::WanIpv4,
+                                            primary_v4_idx as u16,
+                                            dst_v4.port(),
+                                            &session_key,
+                                        );
+                                        let _ = cone_sock.send_to(&syn, SocketAddr::V4(dst_v4)).await;
+                                    }
+                                    stage_b_full_ttl_cursor = end_b;
+                                } else if enter_stage_b && !stage_b_targets.is_empty() {
+                                    let idx_wrap = (round * 24) % stage_b_targets.len();
+                                    let end_wrap = (idx_wrap + 24).min(stage_b_targets.len());
+                                    for &dst_v4 in &stage_b_targets[idx_wrap..end_wrap] {
+                                        let syn = encode_punch_frame(
+                                            STAGE_SYN,
+                                            PunchPathClass::WanIpv4,
+                                            primary_v4_idx as u16,
+                                            dst_v4.port(),
+                                            &session_key,
+                                        );
+                                        let _ = cone_sock.send_to(&syn, SocketAddr::V4(dst_v4)).await;
+                                    }
                                 }
                             }
                         } else if act_as_predicted_single_target {
@@ -1171,35 +1663,33 @@ async fn execute_bidirectional_punch_race(
                                     if slot.is_ipv6 || slot.is_aux_lan {
                                         continue;
                                     }
-                                    for &port in stage_a_ports.iter().take(24) {
-                                        let dst = SocketAddr::V4(SocketAddrV4::new(sym_ip, port));
+                                    for &dst_v4 in stage_a_targets.iter().take(24) {
                                         let syn = encode_punch_frame(
                                             STAGE_SYN,
                                             PunchPathClass::WanIpv4,
                                             idx as u16,
-                                            port,
+                                            dst_v4.port(),
                                             &session_key,
                                         );
-                                        let _ = slot.socket.send_to(&syn, dst).await;
+                                        let _ = slot.socket.send_to(&syn, SocketAddr::V4(dst_v4)).await;
                                     }
                                 }
                             }
-                        } else if !stage_a_ports.is_empty() && round.is_multiple_of(2) {
+                        } else if !stage_a_targets.is_empty() && round.is_multiple_of(2) {
                             //双NAT4且对端具备可预测步长:本机用前16个套接字覆盖对端预测端口邻域
                             for (idx, slot) in rig.sockets.iter().enumerate().take(16) {
                                 if slot.is_ipv6 || slot.is_aux_lan {
                                     continue;
                                 }
-                                for &port in stage_a_ports.iter().take(12) {
-                                    let dst = SocketAddr::V4(SocketAddrV4::new(sym_ip, port));
+                                for &dst_v4 in stage_a_targets.iter().take(12) {
                                     let syn = encode_punch_frame(
                                         STAGE_SYN,
                                         PunchPathClass::WanIpv4,
                                         idx as u16,
-                                        port,
+                                        dst_v4.port(),
                                         &session_key,
                                     );
-                                    let _ = slot.socket.send_to(&syn, dst).await;
+                                    let _ = slot.socket.send_to(&syn, SocketAddr::V4(dst_v4)).await;
                                 }
                             }
                         }
@@ -1230,30 +1720,35 @@ async fn execute_bidirectional_punch_race(
     )
 }
 
-fn record_candidate_winner(
+///Initiator端单一四元组提名锁:同一路径等级一旦锁定首个到达的(sock_idx, remote_addr)便不再切换到其他并发套接字，仅允许严格更优路径等级(如LAN抢占WAN)升级
+fn try_nominate_initiator_pair(
     best: &mut Option<(usize, SocketAddr, PunchPathClass, bool)>,
     ack_confirm_deadline: &mut Option<tokio::time::Instant>,
     lan_grace_deadline: &mut Option<tokio::time::Instant>,
+    enable_lan_grace: bool,
     sock_idx: usize,
     remote_addr: SocketAddr,
     path_class: PunchPathClass,
-    peer_confirmed: bool,
-) {
-    let replace = match best {
-        None => true,
-        Some((_, _, prev_class, prev_conf)) => {
-            path_class < *prev_class
-                || (path_class == *prev_class && peer_confirmed && !*prev_conf)
+) -> bool {
+    match best {
+        None => {
+            if path_class == PunchPathClass::WanIpv4 && enable_lan_grace {
+                *lan_grace_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(25));
+            }
+            *ack_confirm_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(420));
+            *best = Some((sock_idx, remote_addr, path_class, false));
+            true
         }
-    };
-    if replace {
-        if best.is_none() && path_class == PunchPathClass::WanIpv4 {
-            *lan_grace_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(25));
+        Some((prev_idx, prev_rem, prev_cls, _)) => {
+            if path_class < *prev_cls {
+                *ack_confirm_deadline =
+                    Some(tokio::time::Instant::now() + Duration::from_millis(420));
+                *best = Some((sock_idx, remote_addr, path_class, false));
+                true
+            } else {
+                *prev_idx == sock_idx && *prev_rem == remote_addr
+            }
         }
-        if !peer_confirmed {
-            *ack_confirm_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(320));
-        }
-        *best = Some((sock_idx, remote_addr, path_class, peer_confirmed));
     }
 }
 
@@ -1337,93 +1832,204 @@ async fn poll_any_rig_socket(
     res
 }
 
-fn local_public_ipv4(offer: &NatPunchOffer) -> Option<Ipv4Addr> {
-    if let Some(SocketAddr::V4(v4)) = offer.cone_external_v4 {
-        Some(*v4.ip())
-    } else {
-        offer.sym_public_ipv4
+fn collect_offer_public_ipv4s(offer: &NatPunchOffer) -> Vec<Ipv4Addr> {
+    let mut out = Vec::new();
+    for &sa in &offer.cone_candidates_v4 {
+        if let SocketAddr::V4(v4) = sa
+            && !out.contains(v4.ip())
+        {
+            out.push(*v4.ip());
+        }
     }
+    if let Some(SocketAddr::V4(v4)) = offer.cone_external_v4
+        && !out.contains(v4.ip())
+    {
+        out.push(*v4.ip());
+    }
+    for &ip in &offer.sym_public_ipv4s {
+        if !out.contains(&ip) {
+            out.push(ip);
+        }
+    }
+    if let Some(ip) = offer.sym_public_ipv4
+        && !out.contains(&ip)
+    {
+        out.push(ip);
+    }
+    out
 }
 
-///为对称型NAT4目标构建两阶段探测端口计划:
-///- Stage A:基于实测端口步长(stride)构建224个高概率方向性预测端口
-///- Stage B:不重复生日悖论采样(上限1536端口)；当对端所有STUN采样落在同一16K端口象限时分配35%象限密度增强，65%全空间(1024..=65535)均匀覆盖
-fn build_outbound_nat4_port_schedule(
+fn share_any_public_ipv4(a: &NatPunchOffer, b: &NatPunchOffer) -> bool {
+    let ips_a = collect_offer_public_ipv4s(a);
+    let ips_b = collect_offer_public_ipv4s(b);
+    ips_a.iter().any(|ip| ips_b.contains(ip))
+}
+
+fn collect_remote_cone_candidates(remote: &NatPunchOffer) -> Vec<SocketAddr> {
+    let mut out = Vec::new();
+    for &sa in &remote.cone_candidates_v4 {
+        if !out.contains(&sa) {
+            out.push(sa);
+        }
+    }
+    if let Some(sa) = remote.cone_external_v4
+        && !out.contains(&sa)
+    {
+        out.push(sa);
+    }
+    out
+}
+
+fn collect_remote_sym_ipv4s(remote: &NatPunchOffer) -> Vec<Ipv4Addr> {
+    let mut out = Vec::new();
+    for &ip in &remote.sym_public_ipv4s {
+        if !out.contains(&ip) {
+            out.push(ip);
+        }
+    }
+    if let Some(ip) = remote.sym_public_ipv4
+        && !out.contains(&ip)
+    {
+        out.insert(0, ip);
+    }
+    out
+}
+
+///计算两个连续采样端口的带符号步长，自动识别65535端口池上限回绕(如65530 -> 1028或65530 -> 49155)
+fn compute_wrapped_port_stride(p1: u16, p2: u16) -> i32 {
+    let raw = i32::from(p2) - i32::from(p1);
+    if p1 >= 65000 {
+        for floor in [1024i32, 32768, 49152] {
+            if i32::from(p2) >= floor && i32::from(p2) <= floor + 512 {
+                let wrapped = (65536 - i32::from(p1)) + (i32::from(p2) - floor);
+                if (1..=MAX_PROBED_STRIDE_ABS).contains(&wrapped) {
+                    return wrapped;
+                }
+            }
+        }
+    }
+    raw
+}
+
+///将可能越过65535或低于1024的线性预测端口号映射为合法候选端口(同时兼顾1024/32768/49152三种常见路由器NAT端口池起点回绕)
+fn wrap_nat_candidate_ports(candidate: i32) -> Vec<u16> {
+    if let Ok(p) = u16::try_from(candidate)
+        && p >= 1024
+    {
+        return vec![p];
+    }
+    if candidate > 65535 {
+        let over = (candidate - 65536) as u32;
+        if over <= 512 {
+            let mut out = Vec::with_capacity(3);
+            for floor in [1024u32, 32768, 49152] {
+                if let Ok(p) = u16::try_from(floor + over)
+                    && !out.contains(&p)
+                {
+                    out.push(p);
+                }
+            }
+            return out;
+        }
+    }
+    Vec::new()
+}
+
+///为对称型NAT4目标(含多WAN企业网关)构建两阶段探测目标计划:
+///- Stage A:基于实测端口步长(stride)与280端口连续前向邻域+65535回绕构建高命中率预测窗口
+///- Stage B:不重复生日悖论采样(上限2048端口，兼顾家用光猫连接跟踪容量与高碰撞概率)
+fn build_outbound_nat4_target_schedule(
     local: &NatPunchOffer,
     remote: &NatPunchOffer,
-) -> (Vec<u16>, Vec<u16>, Option<Ipv4Addr>) {
+) -> (Vec<SocketAddrV4>, Vec<SocketAddrV4>) {
     if remote.nat_kind != NatKind::SymmetricNat {
-        return (Vec::new(), Vec::new(), None);
+        return (Vec::new(), Vec::new());
     }
-    let Some(sym_ip) = remote.sym_public_ipv4 else {
-        return (Vec::new(), Vec::new(), None);
-    };
+    let sym_ips = collect_remote_sym_ipv4s(remote);
+    if sym_ips.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
 
-    let mut seen = HashSet::with_capacity(MAX_BIRTHDAY_PROBE_PORTS + 256);
-    let mut stage_a = Vec::new();
+    let mut seen_ports = HashSet::with_capacity(MAX_BIRTHDAY_PROBE_PORTS + STAGE_A_MAX_PORTS + 32);
+    let mut stage_a_ports = Vec::new();
 
     if let Some(base) = remote.sym_base_port {
-        seen.insert(base);
-        stage_a.push(base);
+        seen_ports.insert(base);
+        stage_a_ports.push(base);
+        for &sp in &remote.sym_sample_ports {
+            if sp >= 1024 && seen_ports.insert(sp) {
+                stage_a_ports.push(sp);
+            }
+        }
 
-        if let Some(stride) = remote.sym_port_stride.filter(|s| (1..=64).contains(&s.abs())) {
+        if let Some(stride) = remote
+            .sym_port_stride
+            .filter(|s| (1..=MAX_PROBED_STRIDE_ABS).contains(&s.abs()))
+        {
             let sign = stride.signum();
             //优先排列精确步长倍数落点
             for step in 1..=64 {
-                let candidate = i32::from(base) + step * stride;
-                if let Ok(p) = u16::try_from(candidate)
-                    && p >= 1024
-                    && seen.insert(p)
-                {
-                    stage_a.push(p);
+                for p in wrap_nat_candidate_ports(i32::from(base) + step * stride) {
+                    if stage_a_ports.len() < STAGE_A_MAX_PORTS && seen_ports.insert(p) {
+                        stage_a_ports.push(p);
+                    }
                 }
             }
-            //再补齐方向性连续邻域窗口(覆盖并发办公网络流量引起的轻微跳号)
-            for delta in 1..=192 {
-                let forward = i32::from(base) + sign * delta;
-                if stage_a.len() < 192
-                    && let Ok(p) = u16::try_from(forward)
-                    && p >= 1024
-                    && seen.insert(p)
-                {
-                    stage_a.push(p);
+            //再补齐宽裕的方向性连续邻域窗口(280端口，覆盖办公网高并发背景流量引起的百级端口跳号)
+            for delta in 1..=STAGE_A_FORWARD_WINDOW {
+                for p in wrap_nat_candidate_ports(i32::from(base) + sign * delta) {
+                    if stage_a_ports.len() < STAGE_A_MAX_PORTS - (STAGE_A_BACKWARD_WINDOW as usize)
+                        && seen_ports.insert(p)
+                    {
+                        stage_a_ports.push(p);
+                    }
                 }
             }
-            for back in 1..=32 {
-                let backward = i32::from(base) - sign * back;
-                if stage_a.len() < 224
-                    && let Ok(p) = u16::try_from(backward)
-                    && p >= 1024
-                    && seen.insert(p)
-                {
-                    stage_a.push(p);
+            for back in 1..=STAGE_A_BACKWARD_WINDOW {
+                for p in wrap_nat_candidate_ports(i32::from(base) - sign * back) {
+                    if stage_a_ports.len() < STAGE_A_MAX_PORTS && seen_ports.insert(p) {
+                        stage_a_ports.push(p);
+                    }
                 }
             }
         } else {
-            //即便步长>64，也先放一个极窄的基准端口+-16邻域(32端口)兼顾端口块分配器
-            for delta in 1..=16i32 {
-                for cand in [i32::from(base) + delta, i32::from(base) - delta] {
-                    if let Ok(p) = u16::try_from(cand)
-                        && p >= 1024
-                        && seen.insert(p)
-                    {
-                        stage_a.push(p);
+            //即便未测出小步长，也先放基准端口-16..+96连续窗口兼顾端口块与顺序分配网关
+            for delta in 1..=96i32 {
+                for p in wrap_nat_candidate_ports(i32::from(base) + delta) {
+                    if seen_ports.insert(p) {
+                        stage_a_ports.push(p);
+                    }
+                }
+            }
+            for back in 1..=16i32 {
+                for p in wrap_nat_candidate_ports(i32::from(base) - back) {
+                    if seen_ports.insert(p) {
+                        stage_a_ports.push(p);
                     }
                 }
             }
         }
     }
 
-    //仅在本机为单套接字Cone/公网节点时才启用Stage B生日悖论探测
-    if local.nat_kind == NatKind::SymmetricNat {
-        return (stage_a, Vec::new(), Some(sym_ip));
+    let mut stage_a_targets = Vec::with_capacity(stage_a_ports.len() * sym_ips.len().min(3));
+    //按多WAN出口交错编排Stage A目标，确保任一宽带线路分流均在首轮命中
+    for &port in &stage_a_ports {
+        for &ip in sym_ips.iter().take(3) {
+            stage_a_targets.push(SocketAddrV4::new(ip, port));
+        }
     }
 
-    let mut stage_b = Vec::with_capacity(MAX_BIRTHDAY_PROBE_PORTS);
+    //仅在本机为单套接字Cone/公网节点时才启用Stage B生日悖论探测
+    if local.nat_kind == NatKind::SymmetricNat {
+        return (stage_a_targets, Vec::new());
+    }
+
+    let per_ip_budget = (MAX_BIRTHDAY_PROBE_PORTS / sym_ips.len().clamp(1, 3)).max(512);
+    let mut stage_b_ports = Vec::with_capacity(per_ip_budget);
     let mut rng = rand::rng();
 
-    //检测对端多次STUN观测端口是否集中在同一RFC 6056临时端口象限(如Linux 32768..60999或BSD/Windows 49152..65535)
-    let quadrant_range: Option<(u16, u16)> = if remote.sym_sample_ports.len() >= 2 {
+    //检测对端STUN观测端口是否集中在同一RFC 6056临时端口象限(如Linux 32768..61000或BSD/Windows 49152..65535)
+    let quadrant_range: Option<(u16, u16)> = if !remote.sym_sample_ports.is_empty() {
         if remote.sym_sample_ports.iter().all(|&p| p >= 49152) {
             Some((49152, 65535))
         } else if remote
@@ -1440,27 +2046,34 @@ fn build_outbound_nat4_port_schedule(
     };
 
     if let Some((q_lo, q_hi)) = quadrant_range {
-        let quadrant_quota = (MAX_BIRTHDAY_PROBE_PORTS * 35) / 100;
+        let quadrant_quota = (per_ip_budget * 40) / 100;
         let mut guard_tries = 0usize;
-        while stage_b.len() < quadrant_quota && guard_tries < quadrant_quota * 4 {
+        while stage_b_ports.len() < quadrant_quota && guard_tries < quadrant_quota * 4 {
             guard_tries += 1;
             let p: u16 = rng.random_range(q_lo..=q_hi);
-            if seen.insert(p) {
-                stage_b.push(p);
+            if seen_ports.insert(p) {
+                stage_b_ports.push(p);
             }
         }
     }
 
     let mut guard_tries = 0usize;
-    while stage_b.len() < MAX_BIRTHDAY_PROBE_PORTS && guard_tries < MAX_BIRTHDAY_PROBE_PORTS * 4 {
+    while stage_b_ports.len() < per_ip_budget && guard_tries < per_ip_budget * 4 {
         guard_tries += 1;
         let p: u16 = rng.random_range(1024..=65535);
-        if seen.insert(p) {
-            stage_b.push(p);
+        if seen_ports.insert(p) {
+            stage_b_ports.push(p);
         }
     }
 
-    (stage_a, stage_b, Some(sym_ip))
+    let mut stage_b_targets = Vec::with_capacity(stage_b_ports.len() * sym_ips.len().min(3));
+    for &port in &stage_b_ports {
+        for &ip in sym_ips.iter().take(3) {
+            stage_b_targets.push(SocketAddrV4::new(ip, port));
+        }
+    }
+
+    (stage_a_targets, stage_b_targets)
 }
 
 fn derive_punch_session_key(
@@ -1586,7 +2199,8 @@ async fn probe_socket_stun(
 
     let mut obs = Vec::new();
     let mut buf = [0u8; 512];
-    let deadline = tokio::time::Instant::now() + timeout_dur;
+    let mut deadline = tokio::time::Instant::now() + timeout_dur;
+    let mut coalesced = false;
     while tokio::time::Instant::now() < deadline {
         let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
         let Ok(Ok((n, _src))) = tokio::time::timeout(rem, sock.recv_from(&mut buf)).await else {
@@ -1602,8 +2216,15 @@ async fn probe_socket_stun(
             && !obs.iter().any(|(s, _)| *s == srv)
         {
             obs.push((srv, mapped));
-            if obs.len() >= 2 || obs.len() >= pending.len() {
+            if obs.len() >= pending.len() {
                 break;
+            }
+            if obs.len() >= 2 && !coalesced {
+                coalesced = true;
+                let coalesce_end = tokio::time::Instant::now() + Duration::from_millis(65);
+                if coalesce_end < deadline {
+                    deadline = coalesce_end;
+                }
             }
         }
     }
@@ -1663,5 +2284,48 @@ mod tests {
         );
         frame[45] ^= 0x01;
         assert!(verify_and_decode_punch_frame(&frame, &k2).is_none());
+    }
+
+    #[test]
+    fn port_ceiling_65535_wrap_and_multi_wan_schedule_coverage() {
+        assert_eq!(compute_wrapped_port_stride(65533, 1026), 5);
+        assert_eq!(compute_wrapped_port_stride(65534, 49154), 4);
+        let wrapped = wrap_nat_candidate_ports(65538);
+        assert!(wrapped.contains(&1026));
+        assert!(wrapped.contains(&32770));
+        assert!(wrapped.contains(&49154));
+
+        let local = NatPunchOffer {
+            protocol_version: 2,
+            nat_kind: NatKind::ConeNat,
+            ..Default::default()
+        };
+        let remote = NatPunchOffer {
+            protocol_version: 2,
+            nat_kind: NatKind::SymmetricNat,
+            sym_public_ipv4: Some(Ipv4Addr::new(198, 51, 100, 10)),
+            sym_public_ipv4s: vec![
+                Ipv4Addr::new(198, 51, 100, 10),
+                Ipv4Addr::new(203, 0, 113, 20),
+            ],
+            sym_base_port: Some(65530),
+            sym_sample_ports: vec![65528, 65530],
+            sym_port_stride: Some(2),
+            ..Default::default()
+        };
+        let (stage_a, stage_b) = build_outbound_nat4_target_schedule(&local, &remote);
+        assert!(
+            stage_a.contains(&SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 10), 1026)),
+            "Stage A must wrap past 65535 into 1024+ floor on WAN1"
+        );
+        assert!(
+            stage_a.contains(&SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 20), 49154)),
+            "Stage A must wrap past 65535 into 49152+ floor on WAN2"
+        );
+        assert!(
+            stage_a.contains(&SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 20), 1200)),
+            "Stage A 280-port forward window must cover busy office +180 port jumps across wrapped WAN2"
+        );
+        assert!(!stage_b.is_empty());
     }
 }
