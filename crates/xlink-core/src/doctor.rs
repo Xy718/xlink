@@ -99,7 +99,7 @@ pub async fn run_network_doctor(
 
     // 2. Clean Direct DNS verification (immune to Clash/Surge Fake-IP 198.18.0.0/15)
     if let Some(v4) = nic.ipv4 {
-        match resolve_clean_ipv4("stun.miwifi.com", v4, nic.interface_name.as_deref()).await {
+        match resolve_clean_ipv4("stun.chat.bilibili.com", v4, nic.interface_name.as_deref()).await {
             Ok(resolved_ip) => {
                 checks.push(DoctorCheckItem {
                     id: "clean_dns".to_string(),

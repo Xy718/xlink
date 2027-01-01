@@ -8,7 +8,7 @@ use std::{
 use anyhow::{Result, anyhow, bail};
 use rand::RngExt;
 use serde::{Deserialize, Serialize};
-use tokio::net::UdpSocket;
+use tokio::{net::UdpSocket, task::JoinSet};
 use tracing::debug;
 
 use crate::{
@@ -23,10 +23,12 @@ const ATTR_MAPPED_ADDRESS: u16 = 0x0001;
 const ATTR_XOR_MAPPED_ADDRESS: u16 = 0x0020;
 
 pub const DEFAULT_STUN_SERVERS: &[(&str, u16)] = &[
-    ("stun.miwifi.com", 3478),
     ("stun.chat.bilibili.com", 3478),
-    ("stun.qq.com", 3478),
+    ("stun.douyucdn.cn", 18000),
+    ("stun.hitv.com", 3478),
     ("stun.cloudflare.com", 3478),
+    ("stun1.l.google.com", 19302),
+    ("stun.nextcloud.com", 3478),
 ];
 
 const CLEAN_PUBLIC_DNS_SERVERS: &[SocketAddrV4] = &[
@@ -87,9 +89,23 @@ pub async fn probe_nat_profile(
 
     let mut pending_tx: HashMap<[u8; 12], SocketAddr> = HashMap::new();
     let mut distinct_ips = Vec::new();
-
+    let if_owned = interface_name.map(ToString::to_string);
+    let mut dns_set = JoinSet::new();
     for &(host, port) in DEFAULT_STUN_SERVERS {
-        if let Ok(ip) = resolve_clean_ipv4(host, bind_ip, interface_name).await {
+        let if_c = if_owned.clone();
+        dns_set.spawn(async move {
+            tokio::time::timeout(
+                Duration::from_millis(750),
+                resolve_clean_ipv4(host, bind_ip, if_c.as_deref()),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .map(|ip| (ip, port))
+        });
+    }
+    while let Some(joined) = dns_set.join_next().await {
+        if let Ok(Some((ip, port))) = joined {
             if distinct_ips.contains(&ip) {
                 continue;
             }

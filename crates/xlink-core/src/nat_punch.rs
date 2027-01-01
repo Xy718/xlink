@@ -28,6 +28,7 @@ use socket2::SockRef;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::UdpSocket,
+    task::JoinSet,
 };
 use tracing::{debug, info};
 
@@ -52,15 +53,17 @@ const STAGE_SYN: u8 = 0x01;
 const STAGE_ACK: u8 = 0x02;
 const STAGE_READY: u8 = 0x03;
 const STAGE_KEEPALIVE: u8 = 0x04;
+const STAGE_CONFIRMED: u8 = 0x05;
 
-const SPRAY_SOCKET_BUF_BYTES: usize = 256 * 1024;
+const SPRAY_SOCKET_BUF_BYTES: usize = 128 * 1024;
 const SEQ_NAT4_STAGE_A_SOCKETS: usize = 16;
 const SEQ_NAT4_TOTAL_SOCKETS: usize = 48;
-const RANDOM_NAT4_SOCKETS: usize = 96;
-const MAX_BIRTHDAY_PROBE_PORTS: usize = 1536;
-const MICRO_BATCH_PORTS: usize = 40;
+const RANDOM_NAT4_SOCKETS: usize = 224;
+const MAX_BIRTHDAY_PROBE_PORTS: usize = 4096;
+const MICRO_BATCH_PORTS: usize = 18;
 const MICRO_BATCH_INTERVAL: Duration = Duration::from_millis(25);
-const TOTAL_PUNCH_RACE_TIMEOUT: Duration = Duration::from_millis(2300);
+const INITIATOR_PUNCH_RACE_TIMEOUT: Duration = Duration::from_millis(6800);
+const RESPONDER_PUNCH_RACE_TIMEOUT: Duration = Duration::from_millis(9200);
 
 ///穿透命中的物理链路类别(按优先级:局域网/U-turn直连 > 全局IPv6直连 > 公网IPv4直连)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -487,9 +490,15 @@ where
     let mut remote_offer: NatPunchOffer = read_json_frame(recv).await?;
     remote_offer.link_generation = generation;
 
-    let local_nonce = rig.offer.punch_nonce;
-    let race_res =
-        execute_bidirectional_punch_race(local_id, remote_id, generation, rig, &remote_offer).await;
+    let race_res = execute_bidirectional_punch_race(
+        local_id,
+        remote_id,
+        generation,
+        rig,
+        &remote_offer,
+        INITIATOR_PUNCH_RACE_TIMEOUT,
+    )
+    .await;
 
     match race_res {
         Ok(link) => {
@@ -499,23 +508,10 @@ where
                 path_label: link.path_class.label().to_string(),
                 observed_remote: Some(link.remote_addr),
             };
-            write_json_frame(send, &my_commit).await?;
-            //在等待对端Commit落盘期间每30ms补发一次READY，彻底消除尾包丢失导致对端尚未退出打洞竞速或尚未注册的概率
-            let session_key =
-                derive_punch_session_key(local_id, local_nonce, remote_id, remote_offer.punch_nonce);
-            let peer_commit = wait_peer_commit_sending_ready(&link, &session_key, recv).await;
+            //4次握手(SYN->ACK->READY->CONFIRMED)已在物理直连UDP上完成双向密码学确认，不再阻塞等待高延迟跨洋中继回传Commit
+            let _ = write_json_frame(send, &my_commit).await;
             let _ = send_keepalive_burst(&link).await;
-            match peer_commit {
-                Ok(c) if c.ready => Ok(link),
-                Ok(_) => {
-                    registry.remove_peer_links(remote_id);
-                    bail!("Remote peer reported NAT punch failure in commit phase")
-                }
-                Err(e) => {
-                    registry.remove_peer_links(remote_id);
-                    Err(e)
-                }
-            }
+            Ok(link)
         }
         Err(err) => {
             let fail_commit = NatPunchCommit {
@@ -551,9 +547,15 @@ where
 
     write_json_frame(send, &rig.offer).await?;
 
-    let local_nonce = rig.offer.punch_nonce;
-    let race_res =
-        execute_bidirectional_punch_race(local_id, remote_id, generation, rig, &remote_offer).await;
+    let race_res = execute_bidirectional_punch_race(
+        local_id,
+        remote_id,
+        generation,
+        rig,
+        &remote_offer,
+        RESPONDER_PUNCH_RACE_TIMEOUT,
+    )
+    .await;
 
     match race_res {
         Ok(link) => {
@@ -563,19 +565,9 @@ where
                 path_label: link.path_class.label().to_string(),
                 observed_remote: Some(link.remote_addr),
             };
-            write_json_frame(send, &my_commit).await?;
-            let session_key =
-                derive_punch_session_key(local_id, local_nonce, remote_id, remote_offer.punch_nonce);
-            let peer_commit =
-                wait_peer_commit_sending_ready(&link, &session_key, recv).await;
+            let _ = write_json_frame(send, &my_commit).await;
             let _ = send_keepalive_burst(&link).await;
-            match peer_commit {
-                Ok(c) if c.ready => Ok(link),
-                _ => {
-                    registry.remove_peer_links(remote_id);
-                    bail!("Initiator did not confirm NAT punch commit")
-                }
-            }
+            Ok(link)
         }
         Err(err) => {
             let fail_commit = NatPunchCommit {
@@ -585,30 +577,6 @@ where
             };
             let _ = write_json_frame(send, &fail_commit).await;
             Err(err)
-        }
-    }
-}
-
-async fn wait_peer_commit_sending_ready<R: AsyncRead + Unpin>(
-    link: &Arc<PunchedUdpLink>,
-    session_key: &[u8; 32],
-    recv: &mut R,
-) -> Result<NatPunchCommit> {
-    let mut ticker = tokio::time::interval(Duration::from_millis(30));
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(1200);
-    let read_fut = read_json_frame::<_, NatPunchCommit>(recv);
-    tokio::pin!(read_fut);
-
-    loop {
-        tokio::select! {
-            res = &mut read_fut => return res,
-            _ = ticker.tick() => {
-                if tokio::time::Instant::now() >= deadline {
-                    bail!("Timed out waiting for initiator NatPunchCommit");
-                }
-                let pkt = encode_punch_frame(STAGE_READY, link.path_class, 0, link.remote_addr.port(), session_key);
-                let _ = link.socket.send_to(&pkt, link.remote_addr).await;
-            }
         }
     }
 }
@@ -861,13 +829,14 @@ async fn prepare_local_punch_rig(
     Ok(PreparedPunchRig { offer, sockets })
 }
 
-///执行覆盖5类拓扑的并发双向加密验证UDP打洞竞速
+///执行覆盖5类拓扑的并发双向加密验证UDP打洞竞速(SYN->ACK->READY->CONFIRMED全物理直连4次握手)
 async fn execute_bidirectional_punch_race(
     local_id: EndpointId,
     remote_id: EndpointId,
     generation: u64,
     mut rig: PreparedPunchRig,
     remote: &NatPunchOffer,
+    race_timeout: Duration,
 ) -> Result<Arc<PunchedUdpLink>> {
     let local = &rig.offer;
     let session_key =
@@ -909,24 +878,27 @@ async fn execute_bidirectional_punch_race(
         };
 
     let start = tokio::time::Instant::now();
-    let deadline = start + TOTAL_PUNCH_RACE_TIMEOUT;
+    let deadline = start + race_timeout;
     let mut tick = tokio::time::interval(MICRO_BATCH_INTERVAL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     let mut round = 0usize;
     let mut stage_b_cursor = 0usize;
     let mut recv_buf = [0u8; 512];
-    let mut best_winner: Option<(usize, SocketAddr, PunchPathClass)> = None;
+    //(sock_idx, remote_addr, path_class, peer_confirmed)
+    let mut best_winner: Option<(usize, SocketAddr, PunchPathClass, bool)> = None;
+    let mut ack_confirm_deadline: Option<tokio::time::Instant> = None;
     let mut lan_grace_deadline: Option<tokio::time::Instant> = None;
 
     while tokio::time::Instant::now() < deadline {
-        //若已拿到高延迟公网路径但同公网IP下存在局域网候选，留出25ms极短窗口让<1ms的LAN直连抢占胜出
-        if let Some((win_idx, win_remote, win_class)) = best_winner {
+        if let Some((win_idx, win_remote, win_class, peer_confirmed)) = best_winner {
             let wait_for_lan = win_class == PunchPathClass::WanIpv4
                 && has_lan_candidates
                 && same_public_ip
                 && lan_grace_deadline.is_some_and(|gd| tokio::time::Instant::now() < gd);
-            if !wait_for_lan {
+            let wait_for_confirm = !peer_confirmed
+                && ack_confirm_deadline.is_some_and(|cd| tokio::time::Instant::now() < cd);
+            if !wait_for_lan && !wait_for_confirm {
                 return finalize_winning_link(
                     local_id,
                     remote_id,
@@ -972,27 +944,54 @@ async fn execute_bidirectional_punch_race(
                             }
                             record_candidate_winner(
                                 &mut best_winner,
+                                &mut ack_confirm_deadline,
                                 &mut lan_grace_deadline,
                                 sock_idx,
                                 src_addr,
                                 path_class,
+                                false,
                             );
                         }
                         STAGE_READY => {
-                            let ready = encode_punch_frame(
-                                STAGE_READY,
+                            let confirmed = encode_punch_frame(
+                                STAGE_CONFIRMED,
                                 path_class,
                                 sock_idx as u16,
                                 src_addr.port(),
                                 &session_key,
                             );
-                            let _ = sock.send_to(&ready, src_addr).await;
+                            for _ in 0..4 {
+                                let _ = sock.send_to(&confirmed, src_addr).await;
+                            }
                             record_candidate_winner(
                                 &mut best_winner,
+                                &mut ack_confirm_deadline,
                                 &mut lan_grace_deadline,
                                 sock_idx,
                                 src_addr,
                                 path_class,
+                                true,
+                            );
+                        }
+                        STAGE_CONFIRMED => {
+                            let confirmed = encode_punch_frame(
+                                STAGE_CONFIRMED,
+                                path_class,
+                                sock_idx as u16,
+                                src_addr.port(),
+                                &session_key,
+                            );
+                            for _ in 0..2 {
+                                let _ = sock.send_to(&confirmed, src_addr).await;
+                            }
+                            record_candidate_winner(
+                                &mut best_winner,
+                                &mut ack_confirm_deadline,
+                                &mut lan_grace_deadline,
+                                sock_idx,
+                                src_addr,
+                                path_class,
+                                true,
                             );
                         }
                         _ => {}
@@ -1001,6 +1000,18 @@ async fn execute_bidirectional_punch_race(
             }
             _ = tick.tick() => {
                 let elapsed = start.elapsed();
+
+                //若已收到STAGE_ACK正在等待1个物理RTT的STAGE_CONFIRMED，高频补发STAGE_READY确保对端立刻确认退出
+                if let Some((win_idx, win_remote, win_class, false)) = best_winner {
+                    let ready = encode_punch_frame(
+                        STAGE_READY,
+                        win_class,
+                        win_idx as u16,
+                        win_remote.port(),
+                        &session_key,
+                    );
+                    let _ = rig.sockets[win_idx].socket.send_to(&ready, win_remote).await;
+                }
 
                 //A.局域网/跨子网内网直连与路由器NAT Hairpin(U-turn)回环失效绕行探测(每50ms一轮)
                 if has_lan_candidates && round.is_multiple_of(2) {
@@ -1048,7 +1059,7 @@ async fn execute_bidirectional_punch_race(
                 if let Some(primary_v4_idx) = rig.sockets.iter().position(|s| !s.is_ipv6 && !s.is_aux_lan) {
                     //C1.若对端暴露了固定Cone/公网IPv4端口:
                     //   - 若本机也是Cone/公网:单主套接字每50ms直连对穿
-                    //   - 若本机是NAT4:前275ms激活Stage A(16套接字)，随后自动扩展至全量(48/96套接字)向该唯一目标打洞
+                    //   - 若本机是NAT4:将多套接字分4批平滑交错发送(每25ms一批，100ms完整覆盖一轮)，防止瞬时224包突发被本地光猫丢包
                     if let Some(remote_cone_sa) = remote.cone_external_v4 {
                         if local.nat_kind == NatKind::SymmetricNat {
                             let active_limit = if local.sym_port_stride.is_some()
@@ -1058,20 +1069,21 @@ async fn execute_bidirectional_punch_race(
                             } else {
                                 rig.sockets.len()
                             };
-                            if round.is_multiple_of(2) {
-                                for (idx, slot) in rig.sockets.iter().enumerate().take(active_limit) {
-                                    if slot.is_ipv6 || slot.is_aux_lan {
-                                        continue;
-                                    }
-                                    let syn = encode_punch_frame(
-                                        STAGE_SYN,
-                                        PunchPathClass::WanIpv4,
-                                        idx as u16,
-                                        remote_cone_sa.port(),
-                                        &session_key,
-                                    );
-                                    let _ = slot.socket.send_to(&syn, remote_cone_sa).await;
+                            let slice_mod = 4usize;
+                            let slice_rem = round % slice_mod;
+                            for (idx, slot) in rig.sockets.iter().enumerate().take(active_limit) {
+                                if slot.is_ipv6 || slot.is_aux_lan || (idx % slice_mod) != slice_rem
+                                {
+                                    continue;
                                 }
+                                let syn = encode_punch_frame(
+                                    STAGE_SYN,
+                                    PunchPathClass::WanIpv4,
+                                    idx as u16,
+                                    remote_cone_sa.port(),
+                                    &session_key,
+                                );
+                                let _ = slot.socket.send_to(&syn, remote_cone_sa).await;
                             }
                         } else if round.is_multiple_of(2) {
                             let syn = encode_punch_frame(
@@ -1115,8 +1127,9 @@ async fn execute_bidirectional_punch_race(
                                 }
                             }
 
-                            //Stage B:当对端为随机端口NAT4(或Stage A满250ms尚未命中)时，按40端口/25ms平滑微批执行生日悖论碰撞(上限1536端口)
-                            let enter_stage_b = stage_a_ports.is_empty()
+                            //Stage B:当对端为随机端口NAT4(sym_port_stride为None)时从0ms立即启动平滑生日悖论微批(18端口/25ms=720pps，严控在企业防火墙防扫描阈值内)；若对端步长可预测则在Stage A满250ms未命中时兜底启动
+                            let enter_stage_b = remote.sym_port_stride.is_none()
+                                || stage_a_ports.is_empty()
                                 || elapsed >= Duration::from_millis(250);
                             if enter_stage_b && stage_b_cursor < stage_b_ports.len() {
                                 let end_b = (stage_b_cursor + MICRO_BATCH_PORTS).min(stage_b_ports.len());
@@ -1198,7 +1211,7 @@ async fn execute_bidirectional_punch_race(
         }
     }
 
-    if let Some((win_idx, win_remote, win_class)) = best_winner {
+    if let Some((win_idx, win_remote, win_class, _)) = best_winner {
         return finalize_winning_link(
             local_id,
             remote_id,
@@ -1218,21 +1231,29 @@ async fn execute_bidirectional_punch_race(
 }
 
 fn record_candidate_winner(
-    best: &mut Option<(usize, SocketAddr, PunchPathClass)>,
+    best: &mut Option<(usize, SocketAddr, PunchPathClass, bool)>,
+    ack_confirm_deadline: &mut Option<tokio::time::Instant>,
     lan_grace_deadline: &mut Option<tokio::time::Instant>,
     sock_idx: usize,
     remote_addr: SocketAddr,
     path_class: PunchPathClass,
+    peer_confirmed: bool,
 ) {
     let replace = match best {
         None => true,
-        Some((_, _, prev_class)) => path_class < *prev_class,
+        Some((_, _, prev_class, prev_conf)) => {
+            path_class < *prev_class
+                || (path_class == *prev_class && peer_confirmed && !*prev_conf)
+        }
     };
     if replace {
         if best.is_none() && path_class == PunchPathClass::WanIpv4 {
             *lan_grace_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(25));
         }
-        *best = Some((sock_idx, remote_addr, path_class));
+        if !peer_confirmed {
+            *ack_confirm_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(320));
+        }
+        *best = Some((sock_idx, remote_addr, path_class, peer_confirmed));
     }
 }
 
@@ -1512,16 +1533,27 @@ async fn resolve_stun_targets(
     if let Some(custom) = overrides.and_then(|o| o.stun_servers_override.as_ref()) {
         return custom.clone();
     }
-    let mut out = Vec::new();
+    let if_owned = interface_name.map(ToString::to_string);
+    let mut set = JoinSet::new();
     for &(host, port) in DEFAULT_STUN_SERVERS {
-        if let Ok(ip) = resolve_clean_ipv4(host, bind_ip, interface_name).await {
-            let sa = SocketAddr::V4(SocketAddrV4::new(ip, port));
-            if !out.iter().any(|existing: &SocketAddr| existing.ip() == sa.ip()) {
-                out.push(sa);
-            }
-            if out.len() >= 3 {
-                break;
-            }
+        let if_c = if_owned.clone();
+        set.spawn(async move {
+            tokio::time::timeout(
+                Duration::from_millis(650),
+                resolve_clean_ipv4(host, bind_ip, if_c.as_deref()),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .map(|ip| SocketAddr::V4(SocketAddrV4::new(ip, port)))
+        });
+    }
+    let mut out: Vec<SocketAddr> = Vec::new();
+    while let Some(joined) = set.join_next().await {
+        if let Ok(Some(sa)) = joined
+            && !out.iter().any(|existing| existing.ip() == sa.ip())
+        {
+            out.push(sa);
         }
     }
     out

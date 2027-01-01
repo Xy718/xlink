@@ -2075,7 +2075,7 @@ impl PeerPool {
             let cooldown = if self.punch_overrides.read().expect("rwlock poisoned").is_some() {
                 Duration::from_millis(600)
             } else {
-                Duration::from_secs(25)
+                Duration::from_secs(15)
             };
             if entry
                 .last_attempt
@@ -2210,11 +2210,21 @@ impl PeerPool {
                 Ok(direct_mux)
             }
             Err(err) => {
-                self.release_punch_guard(peer_id, false);
+                let err_text = format!("{err:#}");
+                let dual_random_nat4 = err_text.contains("strictly random-port Symmetric NAT4");
+                self.release_punch_guard(peer_id, dual_random_nat4);
+                self.events.push(
+                    if dual_random_nat4 { "info" } else { "warn" },
+                    "nat_punch",
+                    format!(
+                        "节点 {} 自适应NAT穿透未命中，继续保持中继并择机重试: {err_text}",
+                        slot.alias
+                    ),
+                );
                 debug!(
                     alias = %slot.alias,
                     peer = %peer_id.fmt_short(),
-                    "Background RELAY -> DIRECT upgrade attempt skipped: {err:#}"
+                    "Background RELAY -> DIRECT upgrade attempt skipped: {err_text}"
                 );
                 Err(err)
             }
