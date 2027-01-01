@@ -29,7 +29,7 @@
 
   //全局前端状态快照
   const appState = {
-    version: "0.1.15",
+    version: "0.1.16",
     mode: "stopped",
     daemonPid: null,
     configPath: "",
@@ -83,6 +83,7 @@
     userPickedUpdateVersion: "",
     updateModalOpen: false,
     checkInFlight: false,
+    elevateInFlight: false,
     checkPromise: null,
     checkManualPending: false,
     applyInFlight: false,
@@ -732,27 +733,48 @@
     const vdnsBadge = $("ov-vdns-badge");
     const vdnsIface = $("ov-vdns-iface");
     if (vdnsBadge) {
-      if (vd?.active) {
-        vdnsBadge.className = "tag tag-ok";
-        vdnsBadge.textContent = "ULA直通";
+      if (appState.elevateInFlight) {
+        vdnsBadge.className = "tag tag-warn tag-action";
+        vdnsBadge.disabled = true;
+        if (vdnsBadge.dataset.vdnsState !== "elevating") {
+          vdnsBadge.dataset.vdnsState = "elevating";
+          vdnsBadge.textContent = "等待授权...";
+        }
+        if (vdnsIface) vdnsIface.classList.add("hidden");
+        setTooltip(vdnsBadge, "正在等待系统管理员授权启动守护服务");
+      } else if (vd?.active) {
+        vdnsBadge.className = "tag tag-ok tag-action";
+        vdnsBadge.disabled = false;
+        if (vdnsBadge.dataset.vdnsState !== "active") {
+          vdnsBadge.dataset.vdnsState = "active";
+          vdnsBadge.textContent = "ULA直通";
+        }
         if (vdnsIface) {
           vdnsIface.textContent = vd.interface_name || "TUN";
           vdnsIface.classList.remove("hidden");
         }
         setTooltip(
           vdnsBadge,
-          "RFC 4193纯IPv6虚拟网卡已激活，全系统支持 <节点>.xlink:任意端口 原生直连"
+          "RFC 4193纯IPv6虚拟网卡已激活，点击查看*.xlink原生直通设置"
         );
       } else if (vd?.enabled && vd?.privilege_required) {
-        vdnsBadge.className = "tag tag-warn";
-        vdnsBadge.textContent = "ULA待提权";
+        vdnsBadge.className = "tag tag-warn tag-action";
+        vdnsBadge.disabled = false;
+        if (vdnsBadge.dataset.vdnsState !== "pending") {
+          vdnsBadge.dataset.vdnsState = "pending";
+          vdnsBadge.innerHTML = `<span>ULA待提权</span>${iconSvg("arrow-right", "xs")}`;
+        }
         if (vdnsIface) vdnsIface.classList.add("hidden");
-        setTooltip(vdnsBadge, "请在服务与设置页点击授权启用直通");
+        setTooltip(vdnsBadge, "点击直接授权启用*.xlink系统原生域名直通");
       } else {
-        vdnsBadge.className = "tag";
-        vdnsBadge.textContent = "SOCKS5/HTTP网关";
+        vdnsBadge.className = "tag tag-action";
+        vdnsBadge.disabled = false;
+        if (vdnsBadge.dataset.vdnsState !== "gateway") {
+          vdnsBadge.dataset.vdnsState = "gateway";
+          vdnsBadge.textContent = "SOCKS5/HTTP网关";
+        }
         if (vdnsIface) vdnsIface.classList.add("hidden");
-        setTooltip(vdnsBadge, "可在服务与设置页开启纯IPv6 ULA系统原生域名直通");
+        setTooltip(vdnsBadge, "点击前往开启纯IPv6 ULA系统原生域名直通");
       }
     }
 
@@ -1098,8 +1120,10 @@
           <code class="mini-chip mono-chip" data-tooltip="${escapeHtml(nodeId)}" data-tooltip-mono="1">${escapeHtml(shortId(nodeId))}</code>
           ${
             vd?.active
-              ? `<span class="tag tag-ok">ULA直通已激活</span><code class="mini-chip mono-chip">${escapeHtml(vd.interface_name || "TUN")}</code>`
-              : `<span class="tag">纯用户态网关模式</span>`
+              ? `<button type="button" class="tag tag-ok tag-action" data-insp-goto-settings="1" data-tooltip="点击查看*.xlink原生直通设置">ULA直通已激活</button><code class="mini-chip mono-chip">${escapeHtml(vd.interface_name || "TUN")}</code>`
+              : vd?.enabled && vd?.privilege_required
+                ? `<button type="button" class="tag tag-warn tag-action" data-insp-elevate-ula="1" ${appState.elevateInFlight ? "disabled" : ""} data-tooltip="点击直接授权启用*.xlink系统原生域名直通"><span>${appState.elevateInFlight ? "等待授权..." : "ULA待提权"}</span>${appState.elevateInFlight ? "" : iconSvg("arrow-right", "xs")}</button>`
+                : `<button type="button" class="tag tag-action" data-insp-goto-settings="1" data-tooltip="点击前往开启纯IPv6 ULA系统原生域名直通">纯用户态网关模式</button>`
           }
         </div>
         <div class="inline-actions">
@@ -1876,7 +1900,7 @@
       error: "",
     };
 
-    const curVer = normalizeVer(u.current_version || appState.version || "0.1.15");
+    const curVer = normalizeVer(u.current_version || appState.version || "0.1.16");
     const curSem = parseSemver(curVer);
     const repo = u.repo || appState.config?.update?.repo || "Xy718/xlink";
     const repoTextEl = $("upd-repo-text");
@@ -2077,7 +2101,7 @@
 
     //错误卡片
     const errBox = $("upd-error-box");
-    const combinedErr = u.error || u.gh_login_error || "";
+    const combinedErr = u.error || "";
     if (combinedErr) {
       errBox.textContent = combinedErr;
       errBox.classList.remove("hidden");
@@ -2086,29 +2110,26 @@
       errBox.classList.add("hidden");
     }
 
-    //GitHub更新源鉴权状态折叠面板(公开仓库正常拉取时隐藏，仅在私有仓库或鉴权/限流异常时按需显示)
+    //访问令牌折叠面板(公开仓库与常规网络状态一律隐藏，仅在已配置自定义令牌或触发HTTP 401/403/404/429鉴权/限流错误时按需显示)
     const authBadge = $("upd-auth-badge");
     const authMap = {
-      gh_cli: ["GitHub CLI已授权", "tag tag-ok"],
       custom_token: ["已配置访问令牌", "tag tag-ok"],
       env_token: ["环境变量令牌", "tag tag-ok"],
       public: ["公开匿名访问", "tag"],
-      none: ["未配置凭证", "tag tag-warn"],
+      none: ["未配置令牌", "tag tag-warn"],
     };
-    const [authLabel, authCls] = authMap[u.auth_source] || ["未配置凭证", "tag tag-warn"];
+    const [authLabel, authCls] = authMap[u.auth_source] || ["未配置令牌", "tag tag-warn"];
     authBadge.className = authCls;
     authBadge.textContent = authLabel;
 
     const authFold = $("upd-auth-fold");
     const isAuthOrRateError =
-      Boolean(u.gh_login_error) ||
-      /401|403|404|429|私有仓库|访问凭证|访问令牌|限流|权限不足/i.test(combinedErr);
-    const isPrivateAuthed =
-      u.auth_source === "custom_token" ||
-      u.auth_source === "env_token" ||
-      u.auth_source === "gh_cli";
-    const ghLoginActive = Boolean(u.gh_login_phase && u.gh_login_phase !== "idle");
-    const showAuthFold = Boolean(isAuthOrRateError || isPrivateAuthed || ghLoginActive);
+      /HTTP 401|HTTP 403|HTTP 404|HTTP 429|私有仓库|访问凭证|访问令牌|限流|权限不足/i.test(
+        combinedErr
+      );
+    const isPrivateTokenActive =
+      u.auth_source === "custom_token" || u.auth_source === "env_token";
+    const showAuthFold = Boolean(isAuthOrRateError || isPrivateTokenActive);
 
     authFold.classList.toggle("hidden", !showAuthFold);
     if (!showAuthFold) {
@@ -2116,30 +2137,6 @@
     } else if (!appState.authFoldAutoOpened && isAuthOrRateError) {
       authFold.open = true;
       appState.authFoldAutoOpened = true;
-    }
-
-    const ghCliRow = $("upd-gh-cli-row");
-    const ghDeviceBox = $("upd-gh-device-box");
-    const ghWebBtn = $("btn-gh-web-login");
-    if (u.gh_login_phase === "waiting_browser" && u.gh_user_code) {
-      ghCliRow.classList.add("hidden");
-      ghDeviceBox.classList.remove("hidden");
-      $("upd-gh-user-code").textContent = u.gh_user_code;
-      authFold.open = true;
-    } else {
-      ghDeviceBox.classList.add("hidden");
-      if (u.gh_installed) {
-        ghCliRow.classList.remove("hidden");
-        ghWebBtn.disabled = u.gh_login_phase === "starting" || pipelineBusy;
-        ghWebBtn.textContent =
-          u.gh_login_phase === "starting"
-            ? "获取授权码中..."
-            : u.auth_source === "gh_cli"
-            ? "重新浏览器授权"
-            : "浏览器授权登录";
-      } else {
-        ghCliRow.classList.add("hidden");
-      }
     }
 
     $("btn-clear-upd-token").classList.toggle("hidden", !u.has_custom_token);
@@ -2310,7 +2307,7 @@
           } else if (st.has_update && st.latest_version) {
             showToast(`检查完成，发现新版本v${normalizeVer(st.latest_version)}`);
           } else {
-            const cur = normalizeVer(st.current_version || appState.version || "0.1.15");
+            const cur = normalizeVer(st.current_version || appState.version || "0.1.16");
             showToast(`检查完成，当前v${cur}已是最新正式版`);
           }
         }
@@ -2798,6 +2795,69 @@
       $(actionBtnId).click();
     }
 
+    function gotoUlaSettings() {
+      switchMainView("settings");
+      const engineSubTab = document.querySelector('[data-settings-sub="engine-config"]');
+      if (engineSubTab && !engineSubTab.classList.contains("is-active")) {
+        engineSubTab.click();
+      }
+      const toggle = $("set-virtual-dns");
+      if (toggle && typeof toggle.focus === "function") {
+        toggle.focus();
+      }
+    }
+
+    async function triggerNativeUlaElevation() {
+      if (appState.elevateInFlight) return;
+      appState.elevateInFlight = true;
+      const settingsBtn = $("btn-elevate-vdns");
+      if (settingsBtn) {
+        settingsBtn.disabled = true;
+        settingsBtn.textContent = "等待系统授权...";
+      }
+      renderOverview();
+
+      try {
+        const payload = await invokeCmd("gui_elevate_native_daemon");
+        appState.elevateInFlight = false;
+        applyBootstrapPayload(payload);
+        if (payload.status?.virtual_dns?.active) {
+          showToast("已启用*.xlink纯IPv6原生域名直通");
+        } else {
+          showToast("系统服务已重启，请检查原生域名直通状态");
+        }
+      } catch (err) {
+        appState.elevateInFlight = false;
+        try {
+          const snap = await invokeCmd("gui_bootstrap");
+          applyBootstrapPayload(snap);
+        } catch (_) {
+          renderOverview();
+        }
+        showToast(String(err));
+      } finally {
+        appState.elevateInFlight = false;
+        if (settingsBtn) {
+          settingsBtn.disabled = false;
+          settingsBtn.textContent = "授权启用直通";
+        }
+        renderOverview();
+        renderVirtualDnsStatusBar();
+      }
+    }
+
+    const vdnsTopBadge = $("ov-vdns-badge");
+    if (vdnsTopBadge) {
+      vdnsTopBadge.addEventListener("click", () => {
+        const vd = appState.status?.virtual_dns;
+        if (vd?.enabled && vd?.privilege_required) {
+          triggerNativeUlaElevation();
+        } else {
+          gotoUlaSettings();
+        }
+      });
+    }
+
     //首页左栏Overlay网络组列表事件代理
     $("ov-network-list").addEventListener("click", (e) => {
       const addBtn = e.target.closest("[data-net-add-peer]");
@@ -2923,8 +2983,12 @@
         openNetworkModal("create");
         return;
       }
+      if (e.target.closest("[data-insp-elevate-ula]")) {
+        triggerNativeUlaElevation();
+        return;
+      }
       if (e.target.closest("[data-insp-goto-settings]")) {
-        switchMainView("settings");
+        gotoUlaSettings();
         return;
       }
       const adoptBtn = e.target.closest("[data-adopt-alias]");
@@ -3552,24 +3616,8 @@
       renderVirtualDnsStatusBar();
     });
 
-    $("btn-elevate-vdns").addEventListener("click", async () => {
-      const btn = $("btn-elevate-vdns");
-      btn.disabled = true;
-      btn.textContent = "等待系统授权...";
-      try {
-        const payload = await invokeCmd("gui_elevate_native_daemon");
-        applyBootstrapPayload(payload);
-        if (payload.status?.virtual_dns?.active) {
-          showToast("已启用*.xlink纯IPv6原生域名直通");
-        } else {
-          showToast("系统服务已重启，请检查原生域名直通状态");
-        }
-      } catch (err) {
-        showToast(String(err));
-      } finally {
-        btn.disabled = false;
-        btn.textContent = "授权启用直通";
-      }
+    $("btn-elevate-vdns").addEventListener("click", () => {
+      triggerNativeUlaElevation();
     });
 
     $("detected-subnet-chips").addEventListener("click", (e) => {
@@ -3739,40 +3787,6 @@
           renderUpdateModal();
         }
         syncFastUpdatePolling();
-        showToast(String(err));
-      }
-    });
-
-    $("btn-gh-web-login").addEventListener("click", async () => {
-      updatePollCoord.invalidateInFlight();
-      try {
-        const st = await invokeCmd("gui_update_gh_login");
-        applyIncomingUpdateStatus(st);
-      } catch (err) {
-        showToast(String(err));
-      }
-    });
-
-    $("btn-gh-copy-open").addEventListener("click", async () => {
-      const code = appState.updateInfo?.gh_user_code || "";
-      const verifyUrl =
-        appState.updateInfo?.gh_verification_url || "https://github.com/login/device";
-      if (code) {
-        await copyText(code, "设备授权码");
-      }
-      try {
-        await invokeCmd("gui_open_external_url", { url: verifyUrl });
-      } catch (err) {
-        showToast(String(err));
-      }
-    });
-
-    $("btn-gh-cancel-login").addEventListener("click", async () => {
-      updatePollCoord.invalidateInFlight();
-      try {
-        const st = await invokeCmd("gui_update_gh_login_cancel");
-        applyIncomingUpdateStatus(st);
-      } catch (err) {
         showToast(String(err));
       }
     });

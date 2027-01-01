@@ -245,6 +245,15 @@ pub fn sanitize_update_error(raw: &str) -> String {
             out.push_str(token);
         }
     }
+    //折叠iroh-dns多轮重试拼接出的重复超时堆栈，呈现简洁清晰的可读报错
+    if out.contains("error resolving DNS") && out.contains("Request timed out") {
+        if let Some(idx) = out.find("dns error:") {
+            return format!(
+                "{}无法解析GitHub域名或连接超时，请检查本机网络与系统代理连通性",
+                &out[..idx]
+            );
+        }
+    }
     out
 }
 
@@ -382,7 +391,7 @@ impl XlinkUpdater {
                 target_install_override: None,
                 current_ver_override: None,
                 skip_restart: false,
-                disable_gh_cli: false,
+                disable_gh_cli: true,
                 update_cfg,
                 gh_bin_cache: None,
                 gh_token_cache: None,
@@ -677,10 +686,10 @@ impl XlinkUpdater {
                 let code = anon_fail_status.unwrap_or(500);
                 let err_msg = match code {
                     404 => format!(
-                        "仓库 {repo} 为私有仓库或不存在，HTTP 404，请在下方登录GitHub或填入访问令牌"
+                        "仓库 {repo} 为私有仓库或不存在，HTTP 404，请在下方填入只读访问令牌"
                     ),
                     403 | 429 => "GitHub匿名接口触发访问限流，请稍后重试或配置访问令牌提升配额".to_string(),
-                    401 => "仓库需要访问凭证，HTTP 401，请登录GitHub CLI或填入访问令牌".to_string(),
+                    401 => "仓库需要访问凭证，HTTP 401，请在下方填入只读访问令牌".to_string(),
                     c => format!("获取GitHub Release列表失败，HTTP {c}"),
                 };
                 self.finish_check_with_error(&auth_src, &err_msg);
@@ -712,7 +721,7 @@ impl XlinkUpdater {
                     self.invalidate_gh_cache();
                 }
                 let err_msg = match status_code.as_u16() {
-                    401 => "GitHub访问凭证已失效，HTTP 401，请重新登录GitHub CLI或更新访问令牌".to_string(),
+                    401 => "GitHub访问令牌已失效，HTTP 401，请更新只读访问令牌".to_string(),
                     404 => format!(
                         "无法访问私有仓库 {repo}，HTTP 404，请确认令牌具备该仓库Contents只读权限"
                     ),
@@ -1703,46 +1712,252 @@ impl reqwest::dns::Resolve for CleanReqwestDnsResolver {
     }
 }
 
-fn build_http_client(use_clean_dns: bool) -> Result<reqwest::Client> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum UpdaterHttpMode {
+    ///走操作系统显式配置的HTTP/HTTPS本地代理(兼容Windows注册表Internet Settings与macOS scutil及环境变量)
+    SystemProxy(String),
+    ///不走HTTP代理，使用系统原生getaddrinfo解析(完美兼容Clash Verge/Mihomo/Sing-box TUN Fake-IP透明分流及普通直连网络)
+    OsNativeNoProxy,
+    ///不走代理且使用反污染物理网卡UDP/TCP/DoH纯净DNS(用于无代理环境下ISP本地DNS污染回退)
+    CleanDnsNoProxy,
+}
+
+///解析环境变量或Windows注册表ProxyServer字段为reqwest可用的HTTP代理URL
+pub(crate) fn parse_system_proxy_server_value(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_matches('"').trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let candidate = if trimmed.contains('=') || trimmed.contains(';') {
+        let mut https_val = None;
+        let mut http_val = None;
+        for part in trimmed.split(';') {
+            let p = part.trim();
+            if p.is_empty() {
+                continue;
+            }
+            if let Some((k, v)) = p.split_once('=') {
+                let key = k.trim().to_ascii_lowercase();
+                let val = v.trim();
+                if val.is_empty() {
+                    continue;
+                }
+                if key == "https" {
+                    https_val = Some(val);
+                } else if key == "http" {
+                    http_val = Some(val);
+                }
+            }
+        }
+        https_val.or(http_val)?
+    } else {
+        trimmed
+    };
+
+    let clean = candidate.trim().trim_end_matches('/');
+    if clean.is_empty() {
+        return None;
+    }
+    let lower = clean.to_ascii_lowercase();
+    if lower.starts_with("socks") {
+        //reqwest当前未开启socks特性，跳过纯socks条目以便自动落入OS TUN或直连通道
+        return None;
+    }
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        Some(clean.to_string())
+    } else {
+        Some(format!("http://{clean}"))
+    }
+}
+
+fn detect_os_system_https_proxy() -> Option<String> {
+    for key in [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ] {
+        if let Ok(val) = std::env::var(key)
+            && let Some(parsed) = parse_system_proxy_server_value(&val)
+        {
+            return Some(parsed);
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        if let Some(win_proxy) = query_windows_registry_system_proxy() {
+            return Some(win_proxy);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(mac_proxy) = query_macos_scutil_system_proxy() {
+            return Some(mac_proxy);
+        }
+    }
+
+    None
+}
+
+#[cfg(windows)]
+fn query_windows_registry_system_proxy() -> Option<String> {
+    use std::ffi::c_void;
+    type Hkey = isize;
+    const HKEY_CURRENT_USER: Hkey = -2147483647i32 as isize; // 0x80000001
+    const RRF_RT_REG_SZ: u32 = 0x0000_0002;
+    const RRF_RT_REG_DWORD: u32 = 0x0000_0010;
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn RegGetValueW(
+            hkey: Hkey,
+            lpsubkey: *const u16,
+            lpvalue: *const u16,
+            dwflags: u32,
+            pdwtype: *mut u32,
+            pvdata: *mut c_void,
+            pcbdata: *mut u32,
+        ) -> i32;
+    }
+
+    let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\0"
+        .encode_utf16()
+        .collect();
+    let enable_name: Vec<u16> = "ProxyEnable\0".encode_utf16().collect();
+    let server_name: Vec<u16> = "ProxyServer\0".encode_utf16().collect();
+
+    let mut enabled: u32 = 0;
+    let mut enabled_len = std::mem::size_of::<u32>() as u32;
+    //SAFETY:只读查询当前用户Internet Settings下的DWORD与UTF-16字符串缓冲区，长度受pcbdata严格约束
+    let rc_en = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            enable_name.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&raw mut enabled).cast(),
+            &raw mut enabled_len,
+        )
+    };
+    if rc_en != 0 || enabled == 0 {
+        return None;
+    }
+
+    let mut buf = [0u16; 512];
+    let mut byte_len = (buf.len() * std::mem::size_of::<u16>()) as u32;
+    let rc_srv = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            server_name.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr().cast(),
+            &raw mut byte_len,
+        )
+    };
+    if rc_srv != 0 || byte_len < 2 {
+        return None;
+    }
+    let u16_len = (byte_len as usize / 2).min(buf.len());
+    let end = buf[..u16_len]
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(u16_len);
+    let raw = String::from_utf16_lossy(&buf[..end]);
+    parse_system_proxy_server_value(&raw)
+}
+
+#[cfg(target_os = "macos")]
+fn query_macos_scutil_system_proxy() -> Option<String> {
+    let out = std::process::Command::new("/usr/sbin/scutil")
+        .arg("--proxy")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut https_en = false;
+    let mut https_host = String::new();
+    let mut https_port = String::new();
+    let mut http_en = false;
+    let mut http_host = String::new();
+    let mut http_port = String::new();
+
+    for line in text.lines() {
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        match key {
+            "HTTPSEnable" => https_en = val == "1",
+            "HTTPSProxy" => https_host = val.to_string(),
+            "HTTPSPort" => https_port = val.to_string(),
+            "HTTPEnable" => http_en = val == "1",
+            "HTTPProxy" => http_host = val.to_string(),
+            "HTTPPort" => http_port = val.to_string(),
+            _ => {}
+        }
+    }
+
+    if https_en && !https_host.is_empty() && !https_port.is_empty() {
+        return parse_system_proxy_server_value(&format!("{https_host}:{https_port}"));
+    }
+    if http_en && !http_host.is_empty() && !http_port.is_empty() {
+        return parse_system_proxy_server_value(&format!("{http_host}:{http_port}"));
+    }
+    None
+}
+
+fn build_http_client(mode: &UpdaterHttpMode) -> Result<reqwest::Client> {
     let tls_cfg = iroh::tls::CaTlsConfig::default()
         .client_config(iroh::tls::default_provider())
         .map_err(|e| anyhow!("TLS client config error: {e}"))?;
 
+    let connect_to = match mode {
+        UpdaterHttpMode::SystemProxy(_) => Duration::from_secs(8),
+        UpdaterHttpMode::OsNativeNoProxy => Duration::from_secs(8),
+        UpdaterHttpMode::CleanDnsNoProxy => Duration::from_secs(10),
+    };
+
     let mut builder = reqwest::Client::builder()
         .tls_backend_preconfigured(tls_cfg)
+        .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(15))
+        .connect_timeout(connect_to)
         .timeout(Duration::from_secs(240));
 
-    if use_clean_dns {
-        builder = builder.dns_resolver(CleanReqwestDnsResolver(build_clean_dns_resolver(&[])));
+    match mode {
+        UpdaterHttpMode::SystemProxy(proxy_url) => {
+            builder = builder.proxy(
+                reqwest::Proxy::all(proxy_url)
+                    .with_context(|| format!("Invalid system proxy '{proxy_url}'"))?,
+            );
+        }
+        UpdaterHttpMode::OsNativeNoProxy => {}
+        UpdaterHttpMode::CleanDnsNoProxy => {
+            builder =
+                builder.dns_resolver(CleanReqwestDnsResolver(build_clean_dns_resolver(&[])));
+        }
     }
     builder.build().context("Failed to build updater HTTP client")
 }
 
 /// Performs an HTTP GET following up to 10 redirects while stripping `Authorization` and `Accept`
-/// headers whenever crossing host boundaries (e.g. `api.github.com` -> `objects.githubusercontent.com`).
+/// headers whenever crossing host boundaries (e.g. `api.github.com` -> `objects.githubusercontent.com`),
+/// cascading across System Proxy -> OS Native/TUN DNS -> Clean Anti-Poisoning DNS.
 async fn do_github_get(
-    initial_url: &str,
-    token: Option<&str>,
-    accept: Option<&str>,
-) -> Result<reqwest::Response> {
-    let mut last_err = None;
-    for attempt in 1..=3u8 {
-        match do_github_get_once(initial_url, token, accept).await {
-            Ok(resp) => return Ok(resp),
-            Err(e) => {
-                last_err = Some(e);
-                if attempt < 3 {
-                    tokio::time::sleep(Duration::from_millis(500 * u64::from(attempt))).await;
-                }
-            }
-        }
-    }
-    Err(last_err.unwrap_or_else(|| anyhow!("GitHub请求失败")))
-}
-
-async fn do_github_get_once(
     initial_url: &str,
     token: Option<&str>,
     accept: Option<&str>,
@@ -1752,10 +1967,48 @@ async fn do_github_get_once(
         parsed_init.host_str(),
         Some("127.0.0.1") | Some("localhost") | Some("::1")
     );
-    let client = build_http_client(!is_loopback)?;
+
+    let modes = if is_loopback {
+        vec![UpdaterHttpMode::OsNativeNoProxy]
+    } else {
+        let mut m = Vec::with_capacity(3);
+        if let Some(sys_proxy) = detect_os_system_https_proxy() {
+            m.push(UpdaterHttpMode::SystemProxy(sys_proxy));
+        }
+        m.push(UpdaterHttpMode::OsNativeNoProxy);
+        m.push(UpdaterHttpMode::CleanDnsNoProxy);
+        m
+    };
+
+    let rounds: u8 = if is_loopback { 3 } else { 2 };
+    let mut last_err = None;
+
+    for attempt in 1..=rounds {
+        for mode in &modes {
+            match do_github_get_once_with_mode(&parsed_init, token, accept, mode).await {
+                Ok(resp) => return Ok(resp),
+                Err(e) => {
+                    last_err = Some(e);
+                }
+            }
+        }
+        if attempt < rounds {
+            tokio::time::sleep(Duration::from_millis(450 * u64::from(attempt))).await;
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow!("GitHub请求失败")))
+}
+
+async fn do_github_get_once_with_mode(
+    parsed_init: &url::Url,
+    token: Option<&str>,
+    accept: Option<&str>,
+    mode: &UpdaterHttpMode,
+) -> Result<reqwest::Response> {
+    let client = build_http_client(mode)?;
     let origin_host = parsed_init.host_str().unwrap_or_default().to_ascii_lowercase();
 
-    let mut current_url = parsed_init;
+    let mut current_url = parsed_init.clone();
     for _hop in 0..10 {
         let same_host = current_url
             .host_str()
@@ -3440,5 +3693,38 @@ mod tests {
             Some("sha256:b3a214b3591f7afa53b99c4ec95ed67c9d64db3d7208ac38da776fe07cc8eb36")
         );
         assert!(assets[0].size > 20 * 1024 * 1024);
+    }
+
+    #[tokio::test]
+    async fn parse_windows_and_env_proxy_formats_and_disable_gh_cli_by_default() {
+        assert_eq!(
+            parse_system_proxy_server_value("127.0.0.1:7897").as_deref(),
+            Some("http://127.0.0.1:7897")
+        );
+        assert_eq!(
+            parse_system_proxy_server_value("http://127.0.0.1:7890/").as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+        assert_eq!(
+            parse_system_proxy_server_value(
+                "http=127.0.0.1:7890;https=127.0.0.1:7891;socks=127.0.0.1:7892"
+            )
+            .as_deref(),
+            Some("http://127.0.0.1:7891")
+        );
+        assert_eq!(
+            parse_system_proxy_server_value("socks5://127.0.0.1:1080"),
+            None
+        );
+
+        let noisy_dns_err = "error sending request for url (https://api.github.com/repos/Xy718/xlink/releases): client error (Connect): dns error: error resolving DNS: no calls succeeded: [Resolve failed, IPv4: Request timed out, IPv6: Request timed out]";
+        let cleaned = sanitize_update_error(noisy_dns_err);
+        assert!(cleaned.contains("无法解析GitHub域名或连接超时"));
+        assert!(!cleaned.contains("IPv4: Request timed out"));
+
+        let upd = XlinkUpdater::new(UpdateSection::default());
+        let snap = upd.snapshot().await;
+        assert!(!snap.gh_installed, "updater must not probe or expose GitHub CLI");
+        assert_ne!(snap.auth_source, "gh_cli");
     }
 }

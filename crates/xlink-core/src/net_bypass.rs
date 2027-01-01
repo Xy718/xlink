@@ -507,6 +507,15 @@ pub fn bind_udp_on_physical_nic(
     socket
         .bind(&bind_addr.into())
         .with_context(|| format!("Failed to bind UDP socket on {bind_addr}"))?;
+
+    #[cfg(windows)]
+    if !bind_addr.ip().is_loopback()
+        && let Some(if_name) = interface_name
+    {
+        //Winsock2在bind之后再次锁定IP_UNICAST_IF/IPV6_UNICAST_IF，防止bind重置出口网卡索引
+        pin_socket_to_hardware_interface(&socket, if_name, bind_addr.ip());
+    }
+
     socket
         .set_nonblocking(true)
         .context("Failed to set UDP socket non-blocking")?;
@@ -539,6 +548,13 @@ pub async fn connect_tcp_on_physical_nic(
         && src_ip.is_ipv4() == target.is_ipv4()
     {
         let _ = socket.bind(&SocketAddr::new(src_ip, 0).into());
+    }
+
+    #[cfg(windows)]
+    if !target.ip().is_loopback()
+        && let Some(if_name) = interface_name
+    {
+        pin_socket_to_hardware_interface(&socket, if_name, target.ip());
     }
 
     socket

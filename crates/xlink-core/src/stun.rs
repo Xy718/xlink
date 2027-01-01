@@ -95,7 +95,7 @@ pub async fn probe_nat_profile(
         let if_c = if_owned.clone();
         dns_set.spawn(async move {
             tokio::time::timeout(
-                Duration::from_millis(750),
+                Duration::from_millis(1800),
                 resolve_clean_ipv4(host, bind_ip, if_c.as_deref()),
             )
             .await

@@ -867,32 +867,37 @@ impl GuiAppState {
 
     ///用户点击“一键授权启用原生域名直通”时，安装并拉起系统级特权守护服务(支持创建纯IPv6虚拟网卡)并由GUI无缝接管
     pub async fn elevate_native_daemon(&self) -> Result<GuiBootstrapPayload, String> {
-        let (config_path, mut next_cfg) = {
+        let (config_path, prev_cfg, was_running) = {
             let guard = self.engine.lock().await;
             match &*guard {
                 EngineMode::Attached {
                     config_path,
                     cached_config,
                     ..
-                } => (config_path.clone(), cached_config.clone()),
+                } => (config_path.clone(), cached_config.clone(), true),
                 EngineMode::Embedded {
                     controller,
                     config_path,
                     ..
-                } => (config_path.clone(), controller.effective_config().await),
+                } => (
+                    config_path.clone(),
+                    controller.effective_config().await,
+                    true,
+                ),
                 EngineMode::Stopped {
                     config_path,
                     config,
                     ..
-                } => (config_path.clone(), config.clone()),
+                } => (config_path.clone(), config.clone(), false),
                 EngineMode::Uninitialized => {
                     let p = default_config_file();
                     let c = XlinkConfig::load_or_default(&p).map_err(|e| format!("{e:#}"))?;
-                    (p, c)
+                    (p, c, false)
                 }
             }
         };
 
+        let mut next_cfg = prev_cfg.clone();
         next_cfg.virtual_dns.enabled = true;
         next_cfg
             .save(&config_path)
@@ -901,8 +906,27 @@ impl GuiAppState {
         //先停止当前非特权引擎，释放19820/1080/19853端口供特权守护进程绑定
         let _ = self.stop_engine(true).await;
         let cli_bin = discover_cli_binary_path();
+        let cp_for_elev = config_path.clone();
 
-        install_and_start_privileged_service(&cli_bin, &config_path)?;
+        let elev_res = tokio::task::spawn_blocking(move || {
+            install_and_start_privileged_service(&cli_bin, &cp_for_elev)
+        })
+        .await
+        .map_err(|e| format!("系统授权子任务异常: {e}"))?;
+
+        if let Err(elev_err) = elev_res {
+            let _ = prev_cfg.save(&config_path);
+            if was_running {
+                let mut guard = self.engine.lock().await;
+                if let Some(attached) = try_attach_external_daemon().await {
+                    *guard = attached;
+                } else {
+                    *guard = boot_embedded_mode(config_path, prev_cfg).await;
+                }
+                return Err(format!("{elev_err}，已自动恢复原有引擎运行"));
+            }
+            return Err(elev_err);
+        }
 
         //等待特权守护进程完成初始化并写出ipc.addr后自动接管(Windows留足20s供用户点击UAC确认框)
         let mut guard = self.engine.lock().await;
@@ -915,7 +939,7 @@ impl GuiAppState {
             }
         }
 
-        //若用户取消授权或特权服务尚未就绪，自动恢复内嵌引擎保证原有隧道不断连
+        //若特权服务尚未就绪，自动恢复内嵌引擎保证原有隧道不断连
         *guard = boot_embedded_mode(config_path, next_cfg).await;
         build_bootstrap_payload(&mut guard, &self.standalone_updater).await
     }

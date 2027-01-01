@@ -2,7 +2,7 @@ use std::{
     collections::HashMap,
     fmt,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
-    sync::{Arc, RwLock},
+    sync::{Arc, OnceLock, RwLock},
     time::{Duration, Instant},
 };
 
@@ -28,7 +28,8 @@ const QTYPE_TXT: u16 = 16;
 const QTYPE_AAAA: u16 = 28;
 
 const UDP_RACE_TIMEOUT: Duration = Duration::from_millis(950);
-const TCP_FALLBACK_TIMEOUT: Duration = Duration::from_millis(1600);
+const TCP_FALLBACK_TIMEOUT: Duration = Duration::from_millis(1500);
+const DOH_FALLBACK_TIMEOUT: Duration = Duration::from_millis(1600);
 const MIN_CACHE_TTL_SECS: u32 = 5;
 const MAX_CACHE_TTL_SECS: u32 = 300;
 
@@ -38,6 +39,14 @@ pub const DEFAULT_CLEAN_DNS_IPS: &[IpAddr] = &[
     IpAddr::V4(Ipv4Addr::new(119, 29, 29, 29)),
     IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
     IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
+];
+
+///纯字面量IP的RFC 8484加密DoH端点(走TLS 443，彻底免疫Windows WFP/Clash/Mihomo对UDP+TCP 53端口的全局Fake-IP劫持)
+pub const DEFAULT_CLEAN_DOH_URLS: &[&str] = &[
+    "https://223.5.5.5/dns-query",
+    "https://223.6.6.6/dns-query",
+    "https://1.12.12.12/dns-query",
+    "https://1.1.1.1/dns-query",
 ];
 
 #[derive(Debug, Clone)]
@@ -214,7 +223,9 @@ impl PhysicalNicDnsResolver {
                     ordered_tcp.push(ns);
                 }
             }
-            match race_tcp_queries(
+            let allow_public_doh = !self.nameservers.iter().all(|ns| ns.ip().is_loopback());
+
+            let tcp_res = race_tcp_queries(
                 &domain,
                 qtype,
                 &ordered_tcp,
@@ -222,8 +233,9 @@ impl PhysicalNicDnsResolver {
                 bind_v4,
                 bind_v6,
             )
-            .await
-            {
+            .await;
+
+            match tcp_res {
                 Ok(Some((records, ttl))) => {
                     self.put_cached(cache_key, records.clone(), ttl);
                     return Ok(records);
@@ -231,6 +243,18 @@ impl PhysicalNicDnsResolver {
                 Ok(None) => return Err(e!(DnsError::NoResponse)),
                 Err(TcpRaceFailure::NxDomain) => return Err(e!(DnsError::NxDomain)),
                 Err(TcpRaceFailure::TimedOut) => {
+                    //当宿主机Clash Verge/Mihomo/WFP同时劫持了UDP-53与TCP-53并返回Fake-IP时，立即升级至字面量IP TLS-443 DoH
+                    if allow_public_doh {
+                        match race_doh_queries(&domain, qtype, DEFAULT_CLEAN_DOH_URLS).await {
+                            Ok(Some((records, ttl))) => {
+                                self.put_cached(cache_key, records.clone(), ttl);
+                                return Ok(records);
+                            }
+                            Ok(None) => return Err(e!(DnsError::NoResponse)),
+                            Err(TcpRaceFailure::NxDomain) => return Err(e!(DnsError::NxDomain)),
+                            Err(TcpRaceFailure::TimedOut) => {}
+                        }
+                    }
                     if saw_nxdomain {
                         return Err(e!(DnsError::NxDomain));
                     }
@@ -512,6 +536,7 @@ pub async fn resolve_ipv4_on_physical_nic(
     bail!("Failed to resolve clean non-FakeIP IPv4 address for {host}")
 }
 
+#[derive(Debug)]
 enum TcpRaceFailure {
     NxDomain,
     TimedOut,
@@ -615,6 +640,112 @@ async fn query_single_dns_over_tcp(
     stream.read_exact(&mut rbuf).await?;
 
     Ok(parse_dns_wire_response(&rbuf, tx_id, qtype))
+}
+
+fn shared_doh_http_client() -> Option<&'static reqwest::Client> {
+    static CLIENT: OnceLock<Option<reqwest::Client>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            let tls_cfg = iroh::tls::CaTlsConfig::default()
+                .client_config(iroh::tls::default_provider())
+                .ok()?;
+            reqwest::Client::builder()
+                .tls_backend_preconfigured(tls_cfg)
+                .no_proxy()
+                .connect_timeout(DOH_FALLBACK_TIMEOUT)
+                .timeout(DOH_FALLBACK_TIMEOUT)
+                .build()
+                .ok()
+        })
+        .as_ref()
+}
+
+///并发请求字面量IP的RFC 8484加密DoH服务(端口443)，彻底突破Windows/macOS代理软件对UDP+TCP 53的双重Fake-IP劫持
+async fn race_doh_queries(
+    domain: &str,
+    qtype: u16,
+    doh_urls: &[&str],
+) -> std::result::Result<Option<(CachedRecords, u32)>, TcpRaceFailure> {
+    let Some(clean_domain) = normalize_dns_host(domain) else {
+        return Err(TcpRaceFailure::TimedOut);
+    };
+    let Some(client) = shared_doh_http_client() else {
+        return Err(TcpRaceFailure::TimedOut);
+    };
+
+    let include_edns0 = qtype == QTYPE_TXT;
+    let Ok(wire_query) = build_dns_wire_query(0, &clean_domain, qtype, include_edns0) else {
+        return Err(TcpRaceFailure::TimedOut);
+    };
+
+    let mut join_set = JoinSet::new();
+    for &url in doh_urls.iter().take(4) {
+        let cli = client.clone();
+        let target_url = url.to_string();
+        let body = wire_query.clone();
+        join_set.spawn(async move {
+            tokio::time::timeout(
+                DOH_FALLBACK_TIMEOUT,
+                query_single_dns_over_doh(cli, target_url, body, qtype),
+            )
+            .await
+        });
+    }
+
+    let mut saw_nodata = false;
+    let mut saw_nx = false;
+    while let Some(joined) = join_set.join_next().await {
+        let Ok(Ok(Ok(parsed))) = joined else {
+            continue;
+        };
+        match parsed {
+            ParsedWireResponse::Clean { records, ttl_secs } => {
+                join_set.abort_all();
+                return Ok(Some((records, ttl_secs)));
+            }
+            ParsedWireResponse::NoData => {
+                saw_nodata = true;
+            }
+            ParsedWireResponse::NxDomain => {
+                saw_nx = true;
+            }
+            ParsedWireResponse::PoisonedFakeIp
+            | ParsedWireResponse::Truncated
+            | ParsedWireResponse::ServerFailure => {}
+        }
+    }
+
+    if saw_nodata {
+        Ok(None)
+    } else if saw_nx {
+        Err(TcpRaceFailure::NxDomain)
+    } else {
+        Err(TcpRaceFailure::TimedOut)
+    }
+}
+
+async fn query_single_dns_over_doh(
+    client: reqwest::Client,
+    url: String,
+    wire_query: Vec<u8>,
+    qtype: u16,
+) -> Result<ParsedWireResponse> {
+    let resp = client
+        .post(&url)
+        .header("Content-Type", "application/dns-message")
+        .header("Accept", "application/dns-message")
+        .body(wire_query)
+        .send()
+        .await?;
+    if !resp.status().is_success() {
+        bail!("DoH HTTP {}", resp.status().as_u16());
+    }
+    let bytes = resp.bytes().await?;
+    if bytes.len() < 12 {
+        bail!("DoH response shorter than 12 bytes");
+    }
+    let rx_id = u16::from_be_bytes([bytes[0], bytes[1]]);
+    Ok(parse_dns_wire_response(&bytes, rx_id, qtype))
 }
 
 async fn recv_opt(
@@ -992,5 +1123,63 @@ mod tests {
             .map(|t| t.to_string())
             .collect();
         assert_eq!(txts, vec!["relay=https://aps1-1.relay.n0.iroh.link/".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn doh_wireformat_fallback_recovers_clean_ip_and_rejects_fake_ip() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        //服务器1:模拟返回198.18.0.99 Fake-IP的污染DoH端点
+        let fake_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fake_addr = fake_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = fake_listener.accept().await {
+                let mut buf = vec![0u8; 2048];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                if let Some(body_pos) = buf[..n].windows(4).position(|w| w == b"\r\n\r\n") {
+                    let q = &buf[body_pos + 4..n];
+                    let wire = build_mock_a_response(q, Ipv4Addr::new(198, 18, 0, 99), false);
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        wire.len()
+                    );
+                    let _ = s.write_all(hdr.as_bytes()).await;
+                    let _ = s.write_all(&wire).await;
+                }
+            }
+        });
+
+        //服务器2:返回真实公网IP 119.29.29.99的纯净RFC 8484 DoH端点
+        let clean_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let clean_addr = clean_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = clean_listener.accept().await {
+                let mut buf = vec![0u8; 2048];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                if let Some(body_pos) = buf[..n].windows(4).position(|w| w == b"\r\n\r\n") {
+                    let q = &buf[body_pos + 4..n];
+                    let wire = build_mock_a_response(q, Ipv4Addr::new(119, 29, 29, 99), false);
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        wire.len()
+                    );
+                    let _ = s.write_all(hdr.as_bytes()).await;
+                    let _ = s.write_all(&wire).await;
+                }
+            }
+        });
+
+        let fake_url = format!("http://{fake_addr}/dns-query");
+        let clean_url = format!("http://{clean_addr}/dns-query");
+        let urls = [fake_url.as_str(), clean_url.as_str()];
+        let (records, _ttl) = race_doh_queries("stun.chat.bilibili.com", QTYPE_A, &urls)
+            .await
+            .expect("DoH race must succeed")
+            .expect("DoH race must return clean A record");
+        match records {
+            CachedRecords::A(ips) => assert_eq!(ips, vec![Ipv4Addr::new(119, 29, 29, 99)]),
+            other => panic!("unexpected record kind: {other:?}"),
+        }
     }
 }

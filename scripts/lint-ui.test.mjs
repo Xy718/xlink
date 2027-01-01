@@ -761,3 +761,25 @@ test("版本更新弹窗点击检查与立即更新必须零延迟反馈、单�
   assert.equal(applyBtn.textContent, "正在下载安装包...");
   assert.equal(elements.get("upd-progress-pct").textContent, "18%");
 });
+
+test("顶栏本地接入网关ULA待提权徽标必须为可点击按钮，单次点击直接拉起gui_elevate_native_daemon提权", () => {
+  const html = fs.readFileSync(path.join(realUiDir, "index.html"), "utf8");
+  assert.match(
+    html,
+    /<button[^>]+id="ov-vdns-badge"[^>]*class="[^"]*tag-action[^"]*"/,
+    "#ov-vdns-badge必须渲染为交互式<button>控件"
+  );
+  const appJs = fs.readFileSync(path.join(realUiDir, "app.js"), "utf8");
+  assert.match(
+    appJs,
+    /vdnsTopBadge\.addEventListener\("click",[\s\S]*?vd\?\.privilege_required[\s\S]*?triggerNativeUlaElevation\(\)/,
+    "点击ULA待提权徽标时必须直接触发triggerNativeUlaElevation系统授权"
+  );
+});
+
+test("版本更新弹窗严禁暴露无意义的GitHub CLI授权栏或gh_cli状态徽标", () => {
+  const html = fs.readFileSync(path.join(realUiDir, "index.html"), "utf8");
+  const appJs = fs.readFileSync(path.join(realUiDir, "app.js"), "utf8");
+  assert.doesNotMatch(html, /GitHub CLI|upd-gh-cli-row|upd-gh-device-box/);
+  assert.doesNotMatch(appJs, /GitHub CLI|upd-gh-cli-row|gh_cli/);
+});

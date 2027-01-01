@@ -557,6 +557,37 @@ textarea {
   color: var(--err-text);
 }
 
+.tag-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  border: 1px solid var(--border-strong);
+  font-family: inherit;
+  cursor: pointer;
+  transition: filter 0.14s ease, border-color 0.14s ease, transform 0.08s ease;
+}
+
+.tag-action:hover:not(:disabled) {
+  filter: brightness(1.1);
+}
+
+.tag-action:active:not(:disabled) {
+  transform: translateY(0.5px) scale(0.985);
+}
+
+.tag-action:disabled {
+  opacity: 0.76;
+  cursor: progress;
+}
+
+.tag-ok.tag-action {
+  border-color: rgba(52, 168, 83, 0.36);
+}
+
+.tag-warn.tag-action {
+  border-color: rgba(251, 188, 4, 0.44);
+}
+
 .chip-wrap {
   display: flex;
   flex-wrap: wrap;
