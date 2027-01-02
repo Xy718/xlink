@@ -826,3 +826,30 @@ test("Windows打包配置与顶栏必须移除冗余系统原生标题栏并具�
     assert.ok(html.includes(`id="${btnId}"`), `index.html必须包含窗口控制按钮#${btnId}`);
   }
 });
+
+test("去中心化群主签名账本UI必须包含治理模式切换、限时/定向通行证签发与联合群主任免踢人控件", () => {
+  const html = fs.readFileSync(path.join(realUiDir, "index.html"), "utf8");
+  const appJs = fs.readFileSync(path.join(realUiDir, "app.js"), "utf8");
+
+  for (const id of [
+    "net-gov-mode-group",
+    "btn-upgrade-net-ledger",
+    "modal-group-invite",
+    "ginv-mode-tabs",
+    "ginv-ttl-tabs",
+    "input-ginv-peer",
+    "output-ginv-code",
+    "ginv-issued-list",
+  ]) {
+    assert.ok(html.includes(`id="${id}"`), `index.html缺少群组治理控件#${id}`);
+  }
+
+  for (const cmd of [
+    "gui_group_set_role",
+    "gui_group_kick_member",
+    "gui_group_revoke_grant",
+    "gui_group_upgrade_ledger",
+  ]) {
+    assert.ok(appJs.includes(cmd), `app.js必须对接后端治理指令 ${cmd}`);
+  }
+});

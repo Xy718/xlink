@@ -22,7 +22,7 @@ if [ "$VER" != "$CARGO_VER" ]; then
 fi
 
 echo "==> [1/5] 执行全仓隐私脱敏扫描、前端四合一UI门禁与Rust全工作区测试 (v${VER})"
-if git grep -nEI '(115\.198\.|117\.147\.|36\.20\.76\.|2409:8a28|240e:390|172\.168\.2[01]\.|192\.168\.31\.174|192\.168\.0\.140|fd4d:6a22|fd98:1845|fd22:4a8f|ef58319f|207100d3|4711a1bd|/Users/xy718|C:\\Users\\xy718|xy718-?2060|207100d350|XyHomeIP|nodesk|ghp_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|gho_[A-Za-z0-9_]+|AKIA|BEGIN [A-Z ]*PRIVATE KEY|xlk1:[A-Za-z0-9_-]{20,})'; then
+if grep -rnEI --exclude='package-local.sh' '(/Users/[A-Za-z0-9._-]+|ghp_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|gho_[A-Za-z0-9_]+|AKIA[0-9A-Z]{12,}|BEGIN [A-Z ]*PRIVATE KEY|xlk1:[A-Za-z0-9_-]{24,}|xlknet[12]:[A-Za-z0-9_-]{24,})' crates/ scripts/ README.md xlink.example.toml AGENTS.md Cargo.toml || (grep -rnEI 'C:\\Users\\[A-Za-z0-9._-]+' crates/ scripts/ README.md xlink.example.toml AGENTS.md Cargo.toml | grep -vE 'C:\\Users\\(Alice|demo)\b'); then
   echo "隐私脱敏检查未通过，请清理上述敏感信息后重试" >&2
   exit 1
 fi

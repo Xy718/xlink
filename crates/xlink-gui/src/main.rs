@@ -19,6 +19,7 @@ use xlink_core::{
 use crate::state::{
     GuiAppState, gui_apply_config, gui_attach_daemon, gui_bootstrap, gui_elevate_native_daemon,
     gui_export_network_invite, gui_export_snapshot, gui_generate_token, gui_generate_ula_subnet,
+    gui_group_kick_member, gui_group_revoke_grant, gui_group_set_role, gui_group_upgrade_ledger,
     gui_inspect_network_invite, gui_inspect_peer_input, gui_join_network_invite,
     gui_open_external_url, gui_poll_status, gui_quit_app, gui_render_service, gui_run_bench,
     gui_run_doctor, gui_run_ping, gui_start_embedded, gui_stop_engine, gui_update_apply,
@@ -85,6 +86,10 @@ fn main() {
             gui_inspect_network_invite,
             gui_export_network_invite,
             gui_join_network_invite,
+            gui_group_set_role,
+            gui_group_kick_member,
+            gui_group_revoke_grant,
+            gui_group_upgrade_ledger,
             gui_run_ping,
             gui_run_bench,
             gui_run_doctor,

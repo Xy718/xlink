@@ -100,7 +100,7 @@ async fn handle_socks5_client(
         0x01 => {
             // CONNECT
             let (peer_id, remote_host, remote_port) =
-                match router.resolve_route(&target_host, target_port) {
+                match resolve_route_with_pool(&router, &pool, &target_host, target_port) {
                     Ok(r) => r,
                     Err(e) => {
                         write_socks5_reply(stream, 0x04, SocketAddr::from(([0, 0, 0, 0], 0)))
@@ -189,7 +189,9 @@ async fn run_socks5_udp_associate(
                 let Ok((dst_host, dst_port, payload)) = parse_socks5_udp_packet(&udp_buf[..n]) else {
                     continue;
                 };
-                let Ok((peer_id, remote_host, remote_port)) = router.resolve_route(&dst_host, dst_port) else {
+                let Ok((peer_id, remote_host, remote_port)) =
+                    resolve_route_with_pool(&router, &pool, &dst_host, dst_port)
+                else {
                     continue;
                 };
 
@@ -381,7 +383,8 @@ async fn handle_http_proxy_client(
 
     if method.eq_ignore_ascii_case("CONNECT") {
         let (host, port) = parse_host_port_default(target_uri, 443)?;
-        let (peer_id, remote_host, remote_port) = router.resolve_route(&host, port)?;
+        let (peer_id, remote_host, remote_port) =
+            resolve_route_with_pool(&router, &pool, &host, port)?;
         let mux = pool.get_or_connect(peer_id).await?;
         let tok = pool.outbound_token_for_peer(peer_id);
         let (send, recv) = mux
@@ -417,7 +420,8 @@ async fn handle_http_proxy_client(
             .host_str()
             .ok_or_else(|| anyhow!("Missing host in HTTP proxy URL"))?;
         let port = parsed.port_or_known_default().unwrap_or(80);
-        let (peer_id, remote_host, remote_port) = router.resolve_route(host, port)?;
+        let (peer_id, remote_host, remote_port) =
+            resolve_route_with_pool(&router, &pool, host, port)?;
         let mux = pool.get_or_connect(peer_id).await?;
         let tok = pool.outbound_token_for_peer(peer_id);
         let (mut send, recv) = mux
@@ -459,6 +463,32 @@ async fn handle_http_proxy_client(
         .await;
         Ok(())
     }
+}
+
+fn resolve_route_with_pool(
+    router: &PeerRouter,
+    pool: &PeerPool,
+    host: &str,
+    port: u16,
+) -> Result<(EndpointId, String, u16)> {
+    let clean = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if clean.to_ascii_lowercase().ends_with(".xlink") {
+        let peer_id = pool.resolve_xlink_domain_peer(clean)?;
+        return Ok((peer_id, "127.0.0.1".to_string(), port));
+    }
+    if let Ok(v6) = clean.parse::<Ipv6Addr>()
+        && let Some(entry) = pool.ula_plan().by_ip.get(&v6)
+    {
+        if pool.is_peer_revoked_in_network(entry.peer_id, &entry.network_id) {
+            bail!("目标节点 {} 已被移出网络组并吊销访问权限", entry.alias);
+        }
+        return Ok((entry.peer_id, "127.0.0.1".to_string(), port));
+    }
+    let (peer_id, remote_host, remote_port) = router.resolve_route(host, port)?;
+    if pool.is_peer_revoked_anywhere(peer_id) {
+        bail!("目标节点已被移出网络组并吊销访问权限");
+    }
+    Ok((peer_id, remote_host, remote_port))
 }
 
 fn find_double_crlf(buf: &[u8]) -> Option<usize> {

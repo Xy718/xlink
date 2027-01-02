@@ -4,6 +4,7 @@ pub mod doctor;
 pub mod endpoint;
 pub mod ingress;
 pub mod ipc;
+pub mod ledger;
 pub mod nat_punch;
 pub mod net_bypass;
 pub mod pool;
@@ -34,7 +35,7 @@ use crate::{
         forward::{spawn_forward_listener, spawn_reverse_tcp_forward},
         socks5::spawn_hybrid_socks5_gateway,
         tun_device::{is_privilege_error, open_platform_ipv6_tun},
-        ula_dns::{SystemDnsRegistrationGuard, UlaPlan, spawn_ula_dns_server},
+        ula_dns::{SystemDnsRegistrationGuard, UlaPlan, spawn_ula_dns_server_dynamic},
         ula_tun::spawn_ula_tun_engine,
     },
     net_bypass::{PhysicalInterfaceProfile, spawn_roaming_watcher},
@@ -154,12 +155,16 @@ impl XlinkRuntime {
         //绑定底层套接字前先校验配置语法，避免端口重绑中途因静态规则错误半途退出
         let _precheck = Self::prepare_topology_models(secret_key.public(), &cfg)?;
 
-        let bound = bind_xlink_endpoint(secret_key, &cfg.node).await?;
+        let state_dir = cfg.state_dir();
+        let bound = bind_xlink_endpoint(secret_key.clone(), &cfg.node).await?;
         let initial_nic = bound.physical_nic.clone();
         let models = Self::prepare_topology_models(bound.endpoint.id(), &cfg)?;
 
-        let pool = PeerPool::new_with_networks(
+        let pool = PeerPool::new_with_governance(
             models.node_name.clone(),
+            secret_key,
+            state_dir,
+            cfg.virtual_dns.ula_prefix.clone(),
             bound,
             models.acl.clone(),
             models.outbound_token.clone(),
@@ -398,9 +403,15 @@ async fn setup_virtual_dns_subsystem(
         return (VirtualDnsStatus::default(), None);
     }
 
-    let mappings = plan.peer_mappings_report();
-    let (actual_dns_addr, mut vd_tasks) =
-        match spawn_ula_dns_server(cfg.virtual_dns.dns_listen, plan.clone()).await {
+    let mappings = pool.ula_plan().peer_mappings_report();
+    let pool_for_dns = pool.clone();
+    let (actual_dns_addr, mut vd_tasks) = match spawn_ula_dns_server_dynamic(
+        cfg.virtual_dns.dns_listen,
+        &plan.subnet_cidr,
+        Arc::new(move || pool_for_dns.ula_plan()),
+    )
+    .await
+    {
             Ok(res) => res,
             Err(e) => {
                 let msg = format!("{e:#}");

@@ -465,6 +465,7 @@ async fn overlay_network_group_mesh_sync_resolves_inbound_names_and_discovers_tr
             ula_subnet: Some("fd66:7788:99aa:bbcc::/64".to_string()),
             token: Some("corp-rd-exclusive-psk".to_string()),
             enabled: true,
+            ..Default::default()
         },
     );
     let hub_rt = XlinkRuntime::start(hub_cfg).await.unwrap();
@@ -481,6 +482,7 @@ async fn overlay_network_group_mesh_sync_resolves_inbound_names_and_discovers_tr
             ula_subnet: Some("fd66:7788:99aa:bbcc::/64".to_string()),
             token: Some("corp-rd-exclusive-psk".to_string()),
             enabled: true,
+            ..Default::default()
         },
     );
     a_cfg.peers.insert(
@@ -502,6 +504,7 @@ async fn overlay_network_group_mesh_sync_resolves_inbound_names_and_discovers_tr
             ula_subnet: Some("fd66:7788:99aa:bbcc::/64".to_string()),
             token: Some("corp-rd-exclusive-psk".to_string()),
             enabled: true,
+            ..Default::default()
         },
     );
     c_cfg.peers.insert(

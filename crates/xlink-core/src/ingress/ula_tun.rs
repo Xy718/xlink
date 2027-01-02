@@ -192,9 +192,10 @@ async fn run_ula_tun_loop(
                 let Some(pkt) = maybe_pkt else {
                     break;
                 };
+                let live_plan = pool.ula_plan();
                 handle_inbound_os_ipv6_packet(
                     &pkt,
-                    &plan,
+                    &live_plan,
                     &pool,
                     &tun.tx_to_os,
                     &wakeup,

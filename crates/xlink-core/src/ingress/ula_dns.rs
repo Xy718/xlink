@@ -96,6 +96,7 @@ impl UlaPlan {
                 ula_subnet: custom_prefix.map(ToString::to_string),
                 token: None,
                 enabled: true,
+                ..Default::default()
             },
         );
         Self::build_multi_network(
@@ -174,6 +175,7 @@ impl UlaPlan {
                 ula_subnet: custom_default_prefix.map(ToString::to_string),
                 token: None,
                 enabled: true,
+                ..Default::default()
             });
 
         for (nid, ncfg) in &ordered_nets {
@@ -408,14 +410,19 @@ fn derive_conflict_free_ula_prefix(local_id: EndpointId) -> [u8; 8] {
     let mut prefix = [
         0xfd, key[0], key[1], key[2], key[3], key[4], key[5], key[6],
     ];
+    let own_global_48 = [0xfd, key[0], key[1], key[2], key[3], key[4]];
 
-    //校验宿主机现有网卡IPv6前缀，万一出现碰撞自动递增16位子网号避让
+    //校验宿主机现有第三方网卡IPv6前缀，排除xlink自身已绑定的::1虚拟网卡地址以免热更新或动态刷新时误判自碰撞递增子网号
     let mut host_prefixes = HashSet::new();
     if let Ok(ifaces) = if_addrs::get_if_addrs() {
         for iface in ifaces {
             if let IpAddr::V6(v6) = iface.ip() {
+                let oct = v6.octets();
+                if oct[..6] == own_global_48 && oct[8..] == [0, 0, 0, 0, 0, 0, 0, 1] {
+                    continue;
+                }
                 let mut p = [0u8; 8];
-                p.copy_from_slice(&v6.octets()[..8]);
+                p.copy_from_slice(&oct[..8]);
                 host_prefixes.insert(p);
             }
         }
@@ -532,6 +539,16 @@ pub async fn spawn_ula_dns_server(
     listen_addr: SocketAddr,
     plan: Arc<UlaPlan>,
 ) -> Result<(SocketAddr, Vec<JoinHandle<()>>)> {
+    let subnet = plan.subnet_cidr.clone();
+    spawn_ula_dns_server_dynamic(listen_addr, &subnet, Arc::new(move || plan.clone())).await
+}
+
+///启动支持实时读取最新UlaPlan快照的动态.xlink专属DNS服务器(新成员入组或踢人吊销即时生效)
+pub async fn spawn_ula_dns_server_dynamic(
+    listen_addr: SocketAddr,
+    initial_subnet: &str,
+    plan_provider: Arc<dyn Fn() -> Arc<UlaPlan> + Send + Sync>,
+) -> Result<(SocketAddr, Vec<JoinHandle<()>>)> {
     let max_tries = if listen_addr.port() == 0 { 16 } else { 1 };
     let mut last_tcp_err = None;
     let mut bound_pair = None;
@@ -560,27 +577,28 @@ pub async fn spawn_ula_dns_server(
 
     info!(
         listen = %actual_addr,
-        subnet = %plan.subnet_cidr,
+        subnet = %initial_subnet,
         "Started local pure-IPv6 ULA Split-DNS server for *.xlink"
     );
 
     let mut handles = Vec::with_capacity(2);
 
     let udp_sock = udp.clone();
-    let plan_udp = plan.clone();
+    let provider_udp = plan_provider.clone();
     handles.push(tokio::spawn(async move {
         let mut buf = vec![0u8; 4096];
         while let Ok((n, peer)) = udp_sock.recv_from(&mut buf).await {
-            if let Some(resp) = handle_dns_wire_query(&buf[..n], &plan_udp) {
+            let plan_now = provider_udp();
+            if let Some(resp) = handle_dns_wire_query(&buf[..n], &plan_now) {
                 let _ = udp_sock.send_to(&resp, peer).await;
             }
         }
     }));
 
-    let plan_tcp = plan;
+    let provider_tcp = plan_provider;
     handles.push(tokio::spawn(async move {
         while let Ok((mut stream, _)) = tcp.accept().await {
-            let p = plan_tcp.clone();
+            let p_fn = provider_tcp.clone();
             tokio::spawn(async move {
                 let mut len_buf = [0u8; 2];
                 while stream.read_exact(&mut len_buf).await.is_ok() {
@@ -592,7 +610,8 @@ pub async fn spawn_ula_dns_server(
                     if stream.read_exact(&mut msg).await.is_err() {
                         break;
                     }
-                    if let Some(resp) = handle_dns_wire_query(&msg, &p) {
+                    let plan_now = p_fn();
+                    if let Some(resp) = handle_dns_wire_query(&msg, &plan_now) {
                         let rlen = (resp.len() as u16).to_be_bytes();
                         if stream.write_all(&rlen).await.is_err()
                             || stream.write_all(&resp).await.is_err()
@@ -1223,6 +1242,7 @@ mod tests {
                 ula_subnet: None,
                 token: None,
                 enabled: true,
+                ..Default::default()
             },
         );
         nets.insert(
@@ -1232,6 +1252,7 @@ mod tests {
                 ula_subnet: None,
                 token: Some("rd-token".to_string()),
                 enabled: true,
+                ..Default::default()
             },
         );
         nets.insert(
@@ -1241,6 +1262,7 @@ mod tests {
                 ula_subnet: Some("fd88:1122:3344:5566::/64".to_string()),
                 token: None,
                 enabled: true,
+                ..Default::default()
             },
         );
 

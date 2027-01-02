@@ -12,6 +12,8 @@ use iroh::{EndpointAddr, EndpointId, RelayUrl, SecretKey, TransportAddr};
 use rand::RngExt;
 use serde::{Deserialize, Serialize};
 
+use crate::ledger::NetworkGovernanceMode;
+
 /// QUIC ALPN protocol identifier negotiated between xlink peers.
 pub const XLINK_ALPN: &[u8] = b"xlink/v1";
 
@@ -331,6 +333,16 @@ impl XlinkConfig {
         copy
     }
 
+    pub fn state_dir(&self) -> PathBuf {
+        self.node
+            .key_file
+            .as_deref()
+            .and_then(|p| p.parent())
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(default_state_dir)
+    }
+
     ///返回包含默认网络组与所有对等节点引用网络组在内的完整Overlay网络表(100%向后兼容旧配置)
     pub fn effective_networks(&self) -> BTreeMap<String, OverlayNetworkConfig> {
         let mut map = BTreeMap::new();
@@ -346,6 +358,7 @@ impl XlinkConfig {
                 ula_subnet: self.virtual_dns.ula_prefix.clone(),
                 token: None,
                 enabled: true,
+                ..Default::default()
             });
         for pcfg in self.peers.values() {
             let nid = pcfg.effective_network_id();
@@ -355,6 +368,7 @@ impl XlinkConfig {
                     ula_subnet: None,
                     token: None,
                     enabled: true,
+                    ..Default::default()
                 });
         }
         map
@@ -558,7 +572,7 @@ pub struct Socks5Section {
     pub default_peer: Option<String>,
 }
 
-/// Overlay Network Group (`[networks.<id>]`) isolating virtual IPv6 ULA subnet, DNS zone, and optional PSK.
+/// Overlay Network Group (`[networks.<id>]`) isolating virtual IPv6 ULA subnet, DNS zone, PSK, and zero-server signed governance mode.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OverlayNetworkConfig {
     pub name: String,
@@ -566,6 +580,10 @@ pub struct OverlayNetworkConfig {
     pub token: Option<String>,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    #[serde(default)]
+    pub governance: NetworkGovernanceMode,
+    #[serde(default)]
+    pub genesis_hash: Option<String>,
 }
 
 impl Default for OverlayNetworkConfig {
@@ -575,6 +593,8 @@ impl Default for OverlayNetworkConfig {
             ula_subnet: None,
             token: None,
             enabled: true,
+            governance: NetworkGovernanceMode::Psk,
+            genesis_hash: None,
         }
     }
 }
@@ -1242,6 +1262,7 @@ mod tests {
                 ula_subnet: None,
                 token: Some("rd-mesh-psk-2026".to_string()),
                 enabled: true,
+                ..Default::default()
             },
         );
         let acl = AclPolicy::from_config_sections(&sec, &nets).unwrap();
@@ -1327,6 +1348,7 @@ mod tests {
                 ula_subnet: None,
                 token: None,
                 enabled: true,
+                ..Default::default()
             },
         );
         nets.insert(
@@ -1336,6 +1358,7 @@ mod tests {
                 ula_subnet: None,
                 token: Some("only-rd-secret".to_string()),
                 enabled: true,
+                ..Default::default()
             },
         );
         let acl1 = AclPolicy::from_config_sections(&sec_no_global, &nets).unwrap();
@@ -1364,6 +1387,7 @@ mod tests {
                 ula_subnet: None,
                 token: Some("exclusive-default-secret".to_string()),
                 enabled: true,
+                ..Default::default()
             },
         );
         let acl2 = AclPolicy::from_config_sections(&sec_with_global, &nets_overridden).unwrap();
@@ -1385,6 +1409,7 @@ mod tests {
                 ula_subnet: None,
                 token: None,
                 enabled: false,
+                ..Default::default()
             },
         );
         let acl3 = AclPolicy::from_config_sections(&sec_with_global, &nets_disabled).unwrap();

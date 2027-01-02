@@ -17,8 +17,14 @@ use tokio::{
 
 use crate::{
     XlinkRuntime,
-    config::XlinkConfig,
+    config::{
+        OverlayNetworkConfig, PeerConfig, XlinkConfig, XlinkTicket, generate_random_psk,
+        normalize_network_id,
+    },
     doctor::{NetworkDoctorReport, export_diagnostic_snapshot, run_network_doctor},
+    ledger::{
+        GroupLedgerStore, GroupRole, NetworkGovernanceMode, ParsedNetworkInvite, current_unix_secs,
+    },
     pool::{BenchmarkReport, NodeStatusReport},
     updater::{UpdateStatus, XlinkUpdater},
 };
@@ -73,7 +79,51 @@ pub enum IpcRequest {
     },
     UpdateGhLogin,
     UpdateGhLoginCancel,
+    GroupExportInvite {
+        network_id: String,
+        #[serde(default)]
+        bound_peer: Option<String>,
+        #[serde(default)]
+        assigned_alias: Option<String>,
+        #[serde(default)]
+        ttl_secs: Option<u64>,
+    },
+    GroupJoinInvite {
+        invite: String,
+        #[serde(default)]
+        alias_override: Option<String>,
+        #[serde(default = "default_ipc_save")]
+        save_to_disk: bool,
+    },
+    GroupSetRole {
+        network_id: String,
+        target_peer: String,
+        #[serde(default)]
+        alias: Option<String>,
+        role: String,
+    },
+    GroupKickMember {
+        network_id: String,
+        target_peer: String,
+        #[serde(default)]
+        reason: Option<String>,
+        #[serde(default = "default_ipc_save")]
+        save_to_disk: bool,
+    },
+    GroupRevokeGrant {
+        network_id: String,
+        grant_id: String,
+    },
+    GroupUpgradeLedger {
+        network_id: String,
+        #[serde(default = "default_ipc_save")]
+        save_to_disk: bool,
+    },
     Shutdown,
+}
+
+fn default_ipc_save() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -104,6 +154,9 @@ pub enum IpcResponse {
     },
     Update {
         status: Box<UpdateStatus>,
+    },
+    Invite {
+        invite: String,
     },
     Ack {
         message: String,
@@ -300,6 +353,7 @@ impl DaemonController {
             old_rt.abort_outer_ingress_only().await;
             drop(old_rt);
 
+            pool.set_default_ula_prefix(next_cfg.virtual_dns.ula_prefix.clone());
             pool.reconfigure_topology(
                 next_models.node_name.clone(),
                 next_models.acl.clone(),
@@ -484,6 +538,302 @@ impl DaemonController {
         let mut guard = self.inner.write().await;
         teardown_and_wait_socket_release(&mut guard.runtime).await;
     }
+
+    pub async fn export_group_invite(
+        &self,
+        network_id: &str,
+        bound_peer: Option<String>,
+        assigned_alias: Option<String>,
+        ttl_secs: Option<u64>,
+    ) -> Result<String> {
+        let cfg = self.effective_config().await;
+        let rt = self.runtime().await;
+        rt.pool.export_group_invite(
+            &cfg,
+            network_id,
+            bound_peer.as_deref(),
+            assigned_alias,
+            ttl_secs,
+        )
+    }
+
+    pub async fn join_group_invite(
+        &self,
+        invite_raw: &str,
+        alias_override: Option<String>,
+        save_to_disk: bool,
+    ) -> Result<String> {
+        let mut cfg = self.effective_config().await;
+        let local_id = self.runtime().await.pool.node_id();
+        let summary =
+            apply_network_invite_to_config(&mut cfg, local_id, invite_raw, alias_override)?;
+        self.apply_config(cfg, save_to_disk).await?;
+        Ok(summary)
+    }
+
+    pub async fn set_group_member_role(
+        &self,
+        network_id: &str,
+        target_peer: &str,
+        alias: Option<String>,
+        role: GroupRole,
+    ) -> Result<String> {
+        let rt = self.runtime().await;
+        let st = rt
+            .pool
+            .set_group_member_role(network_id, target_peer, alias, role)?;
+        Ok(format!(
+            "已更新网络组 [{}] 角色表，当前账本序号 #{}",
+            st.network_id, st.max_lamport_seq
+        ))
+    }
+
+    pub async fn kick_group_member(
+        &self,
+        network_id: &str,
+        target_peer: &str,
+        reason: Option<String>,
+        save_to_disk: bool,
+    ) -> Result<String> {
+        let nid = normalize_network_id(network_id);
+        let rt = self.runtime().await;
+        let kicked_id = rt.pool.kick_group_member(&nid, target_peer, reason)?;
+
+        let mut cfg = self.effective_config().await;
+        let before_len = cfg.peers.len();
+        cfg.peers.retain(|_, pcfg| {
+            if pcfg.effective_network_id() != nid {
+                return true;
+            }
+            pcfg.to_endpoint_addr()
+                .ok()
+                .is_none_or(|addr| addr.id != kicked_id)
+        });
+        if cfg.peers.len() != before_len {
+            self.apply_config(cfg, save_to_disk).await?;
+        }
+        Ok(format!(
+            "已从网络组 [{}] 移出并吊销节点 {}",
+            nid,
+            kicked_id.fmt_short()
+        ))
+    }
+
+    pub async fn revoke_group_grant(&self, network_id: &str, grant_id: &str) -> Result<String> {
+        let rt = self.runtime().await;
+        rt.pool.revoke_group_grant(network_id, grant_id)?;
+        Ok(format!("已作废邀请码 {grant_id}"))
+    }
+
+    pub async fn upgrade_group_to_ledger(
+        &self,
+        network_id: &str,
+        save_to_disk: bool,
+    ) -> Result<String> {
+        let nid = normalize_network_id(network_id);
+        let mut cfg = self.effective_config().await;
+        let eff_nets = cfg.effective_networks();
+        let existing = eff_nets
+            .get(&nid)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("未找到网络组 '{nid}'"))?;
+        if existing.governance == NetworkGovernanceMode::Ledger {
+            return Ok(format!("网络组 [{nid}] 已处于群主签名账本托管模式"));
+        }
+
+        let explicit_tok = cfg
+            .effective_token_for_network(&nid)
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(generate_random_psk);
+
+        let rt = self.runtime().await;
+        let g_hash =
+            rt.pool
+                .upgrade_group_to_ledger(&nid, &existing.name, existing.ula_subnet.clone())?;
+
+        cfg.networks.insert(
+            nid.clone(),
+            OverlayNetworkConfig {
+                name: existing.name.clone(),
+                ula_subnet: existing.ula_subnet,
+                token: Some(explicit_tok),
+                enabled: existing.enabled,
+                governance: NetworkGovernanceMode::Ledger,
+                genesis_hash: Some(g_hash),
+            },
+        );
+        self.apply_config(cfg, save_to_disk).await?;
+        let rt_after = self.runtime().await;
+        rt_after.pool.sync_all_connected_peers().await;
+        Ok(format!("已将网络组 [{nid}] 升级为群主签名账本托管"))
+    }
+}
+
+///将xlknet2:(零服务器签名账本)或xlknet1:(PSK对等模式)邀请码校验并写入配置与本地账本目录
+pub fn apply_network_invite_to_config(
+    cfg: &mut XlinkConfig,
+    local_peer_id: iroh::EndpointId,
+    invite_raw: &str,
+    alias_override: Option<String>,
+) -> Result<String> {
+    let parsed = ParsedNetworkInvite::decode(invite_raw)?;
+    match parsed {
+        ParsedNetworkInvite::Psk(inv) => {
+            let boot_addr = XlinkTicket::decode(&inv.bootstrap_ticket)?.to_endpoint_addr()?;
+            if boot_addr.id == local_peer_id {
+                bail!("不能导入本机自己签发的网络组邀请码");
+            }
+            let nid = normalize_network_id(&inv.network_id);
+            cfg.networks.insert(
+                nid.clone(),
+                OverlayNetworkConfig {
+                    name: inv.network_name.clone(),
+                    ula_subnet: inv.ula_subnet.clone(),
+                    token: inv.token.clone(),
+                    enabled: true,
+                    governance: NetworkGovernanceMode::Psk,
+                    genesis_hash: None,
+                },
+            );
+            let peer_alias = resolve_unique_peer_alias(
+                cfg,
+                boot_addr.id,
+                alias_override
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&inv.bootstrap_alias),
+                &nid,
+            );
+            upsert_bootstrap_peer(cfg, &peer_alias, &inv.bootstrap_ticket, boot_addr.id, &nid);
+            Ok(format!(
+                "已加入PSK网络组 {} [{}]，引导节点 {}",
+                inv.network_name, nid, peer_alias
+            ))
+        }
+        ParsedNetworkInvite::Ledger(inv) => {
+            let now = current_unix_secs();
+            let nid = normalize_network_id(&inv.network_id);
+            let store = GroupLedgerStore::from_invite_snapshot(
+                inv.genesis.clone(),
+                inv.gov_ops.clone(),
+                local_peer_id,
+                inv.join_grant.clone(),
+                now,
+            )?;
+            let g_hash = store.genesis.genesis_hash();
+            let state_dir = cfg.state_dir();
+            store.save_to_dir(&state_dir)?;
+
+            cfg.networks.insert(
+                nid.clone(),
+                OverlayNetworkConfig {
+                    name: inv.network_name.clone(),
+                    ula_subnet: inv.ula_subnet.clone(),
+                    token: Some(inv.token.clone()),
+                    enabled: true,
+                    governance: NetworkGovernanceMode::Ledger,
+                    genesis_hash: Some(g_hash),
+                },
+            );
+
+            let boot_list = inv.all_bootstrap_peers();
+            let mut added_aliases = Vec::new();
+            for (idx, bp) in boot_list.iter().enumerate() {
+                let Ok(decoded) = XlinkTicket::decode(&bp.ticket) else {
+                    continue;
+                };
+                let Ok(addr) = decoded.to_endpoint_addr() else {
+                    continue;
+                };
+                if addr.id == local_peer_id {
+                    continue;
+                }
+                let desired_alias = if idx == 0 {
+                    alias_override
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&bp.alias)
+                } else {
+                    bp.alias.as_str()
+                };
+                let peer_alias = resolve_unique_peer_alias(cfg, addr.id, desired_alias, &nid);
+                upsert_bootstrap_peer(cfg, &peer_alias, &bp.ticket, addr.id, &nid);
+                added_aliases.push(peer_alias);
+            }
+
+            if added_aliases.is_empty() {
+                bail!("邀请码中不包含除本机以外的可用引导节点");
+            }
+            Ok(format!(
+                "已凭签名通行证加入网络组 {} [{}]，已登记 {} 个引导节点",
+                inv.network_name,
+                nid,
+                added_aliases.len()
+            ))
+        }
+    }
+}
+
+fn resolve_unique_peer_alias(
+    cfg: &XlinkConfig,
+    peer_id: iroh::EndpointId,
+    desired: &str,
+    nid: &str,
+) -> String {
+    if let Some((existing_alias, _)) = cfg.peers.iter().find(|(_, p)| {
+        p.to_endpoint_addr()
+            .ok()
+            .is_some_and(|a| a.id == peer_id)
+    }) {
+        return existing_alias.clone();
+    }
+    let base = normalize_network_id(desired);
+    let candidate = if base.is_empty() {
+        format!("peer-{}", peer_id.fmt_short())
+    } else {
+        base
+    };
+    if !cfg.peers.contains_key(&candidate) {
+        return candidate;
+    }
+    format!("{candidate}-{nid}")
+}
+
+fn upsert_bootstrap_peer(
+    cfg: &mut XlinkConfig,
+    alias: &str,
+    ticket: &str,
+    peer_id: iroh::EndpointId,
+    nid: &str,
+) {
+    let existing = cfg.peers.remove(alias);
+    cfg.peers.insert(
+        alias.to_string(),
+        PeerConfig {
+            id: Some(peer_id.to_string()),
+            ticket: Some(ticket.to_string()),
+            network: Some(nid.to_string()),
+            direct_addrs: existing
+                .as_ref()
+                .map(|p| p.direct_addrs.clone())
+                .unwrap_or_default(),
+            relay_url: existing.as_ref().and_then(|p| p.relay_url.clone()),
+            routes: existing
+                .as_ref()
+                .map(|p| p.routes.clone())
+                .unwrap_or_default(),
+            forwards: existing
+                .as_ref()
+                .map(|p| p.forwards.clone())
+                .unwrap_or_default(),
+            reverse_forwards: existing
+                .as_ref()
+                .map(|p| p.reverse_forwards.clone())
+                .unwrap_or_default(),
+        },
+    );
 }
 
 ///停止旧运行态、等待所有引用归零并向内核实测验证原固定UDP端口已可重新独占绑定
@@ -757,6 +1107,87 @@ async fn handle_ipc_conn(
                 status: Box::new(st),
             }
         }
+        IpcRequest::GroupExportInvite {
+            network_id,
+            bound_peer,
+            assigned_alias,
+            ttl_secs,
+        } => match controller
+            .export_group_invite(&network_id, bound_peer, assigned_alias, ttl_secs)
+            .await
+        {
+            Ok(invite) => IpcResponse::Invite { invite },
+            Err(e) => IpcResponse::Error {
+                message: format!("{e:#}"),
+            },
+        },
+        IpcRequest::GroupJoinInvite {
+            invite,
+            alias_override,
+            save_to_disk,
+        } => match controller
+            .join_group_invite(&invite, alias_override, save_to_disk)
+            .await
+        {
+            Ok(message) => IpcResponse::Ack { message },
+            Err(e) => IpcResponse::Error {
+                message: format!("{e:#}"),
+            },
+        },
+        IpcRequest::GroupSetRole {
+            network_id,
+            target_peer,
+            alias,
+            role,
+        } => match GroupRole::parse_role(&role) {
+            Ok(parsed_role) => match controller
+                .set_group_member_role(&network_id, &target_peer, alias, parsed_role)
+                .await
+            {
+                Ok(message) => IpcResponse::Ack { message },
+                Err(e) => IpcResponse::Error {
+                    message: format!("{e:#}"),
+                },
+            },
+            Err(e) => IpcResponse::Error {
+                message: format!("{e:#}"),
+            },
+        },
+        IpcRequest::GroupKickMember {
+            network_id,
+            target_peer,
+            reason,
+            save_to_disk,
+        } => match controller
+            .kick_group_member(&network_id, &target_peer, reason, save_to_disk)
+            .await
+        {
+            Ok(message) => IpcResponse::Ack { message },
+            Err(e) => IpcResponse::Error {
+                message: format!("{e:#}"),
+            },
+        },
+        IpcRequest::GroupRevokeGrant {
+            network_id,
+            grant_id,
+        } => match controller.revoke_group_grant(&network_id, &grant_id).await {
+            Ok(message) => IpcResponse::Ack { message },
+            Err(e) => IpcResponse::Error {
+                message: format!("{e:#}"),
+            },
+        },
+        IpcRequest::GroupUpgradeLedger {
+            network_id,
+            save_to_disk,
+        } => match controller
+            .upgrade_group_to_ledger(&network_id, save_to_disk)
+            .await
+        {
+            Ok(message) => IpcResponse::Ack { message },
+            Err(e) => IpcResponse::Error {
+                message: format!("{e:#}"),
+            },
+        },
         IpcRequest::Shutdown => {
             controller.request_shutdown();
             IpcResponse::Ack {

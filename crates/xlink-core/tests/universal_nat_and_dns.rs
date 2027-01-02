@@ -905,6 +905,7 @@ async fn fixed_port_hot_reload_zero_drop_and_full_rebind_regression() {
             ula_subnet: Some("fd99:1020:3040:5060::/64".to_string()),
             token: Some("0123456789abcdef0123456789abcdef01234567".to_string()),
             enabled: true,
+            ..Default::default()
         },
     );
     ctrl_a
@@ -921,6 +922,7 @@ async fn fixed_port_hot_reload_zero_drop_and_full_rebind_regression() {
             ula_subnet: Some("fd99:1020:3040:5060::/64".to_string()),
             token: Some("0123456789abcdef0123456789abcdef01234567".to_string()),
             enabled: true,
+            ..Default::default()
         },
     );
     ctrl_b

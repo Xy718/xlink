@@ -29,7 +29,7 @@
 
   //全局前端状态快照
   const appState = {
-    version: "0.1.18",
+    version: "0.1.19",
     mode: "stopped",
     daemonPid: null,
     configPath: "",
@@ -97,6 +97,10 @@
     selectedNetworkId: "__all__",
     selectedTopoTarget: null,
     editingNetworkId: null,
+    netModalGovMode: "ledger",
+    inviteModalNetworkId: null,
+    inviteGrantMode: "timed",
+    inviteTtlSecs: 86400,
     quickPeerEditingAlias: null,
     editingPeerAlias: null,
     mappingDirection: "forward",
@@ -567,9 +571,30 @@
   }
 
   function formatAuthModeLabel(authMode) {
+    if (authMode === "ledger") return ["群主托管", "tag-ok"];
     if (authMode === "group_psk") return ["独立PSK", "tag-ok"];
     if (authMode === "locked") return ["未配密钥已锁定", "tag-warn"];
     return ["全局PSK", ""];
+  }
+
+  function formatMemberGovRoleBadge(role, ownerCount = 1) {
+    if (role === "owner") {
+      return [ownerCount > 1 ? "联合群主" : "群主", "tag-ok"];
+    }
+    if (role === "admin") {
+      return ["管理员", "tag-ok"];
+    }
+    if (role === "member") {
+      return ["成员", ""];
+    }
+    return null;
+  }
+
+  function formatLocalGovRoleText(role, ownerCount = 1) {
+    if (role === "owner") return ownerCount > 1 ? "我是联合群主" : "我是群主";
+    if (role === "admin") return "我是管理员";
+    if (role === "member") return "我是成员";
+    return "";
   }
 
   //聚合后端运行态overlay_networks与静态config，引擎未启动时亦可完整渲染多网络组拓扑
@@ -581,6 +606,7 @@
     const netMap = new Map();
     Object.entries(cfg.networks || {}).forEach(([rawId, ncfg]) => {
       const id = normalizeNetworkId(rawId);
+      const isLedger = ncfg.governance === "ledger";
       netMap.set(id, {
         id,
         name: ncfg.name || id,
@@ -588,7 +614,14 @@
         ula_subnet: ncfg.ula_subnet || "待派生ULA /64",
         local_ula: "-",
         dns_zone: id === "default" ? "*.xlink" : `*.${id}.xlink`,
-        auth_mode: ncfg.token ? "group_psk" : "global_psk",
+        auth_mode: isLedger ? "ledger" : ncfg.token ? "group_psk" : "global_psk",
+        governance: isLedger ? "ledger" : "psk",
+        can_invite: !isLedger,
+        can_manage_roles: false,
+        can_kick: false,
+        ledger_seq: 0,
+        owner_count: 0,
+        issued_grants: [],
         members: [],
       });
     });
@@ -602,6 +635,13 @@
         local_ula: "-",
         dns_zone: "*.xlink",
         auth_mode: "global_psk",
+        governance: "psk",
+        can_invite: true,
+        can_manage_roles: false,
+        can_kick: false,
+        ledger_seq: 0,
+        owner_count: 0,
+        issued_grants: [],
         members: [],
       });
     }
@@ -870,6 +910,14 @@
         const stateBadge = !net.enabled
           ? `<span class="tag tag-warn">已停用</span>`
           : `<span class="tag ${authCls}">${authLabel}</span>`;
+        const isLedger = net.governance === "ledger" || net.auth_mode === "ledger";
+        const canInvite = net.can_invite !== false;
+        const localRoleLabel = isLedger
+          ? formatLocalGovRoleText(net.local_role, net.owner_count || 1)
+          : "";
+        const localRoleChip = localRoleLabel
+          ? `<span class="mini-chip">${escapeHtml(localRoleLabel)}</span>`
+          : "";
         const discBadge =
           net.discovered_peers > 0
             ? `<span class="mini-chip">发现 ${net.discovered_peers}</span>`
@@ -882,7 +930,7 @@
           <div class="net-group-card ${isSel ? "is-selected" : ""}" data-select-net="${escapeHtml(net.id)}">
             <div class="net-card-top">
               <span class="net-card-title" data-tooltip="${escapeHtml(net.name)}" data-tooltip-overflow="1">${escapeHtml(net.name)}</span>
-              ${stateBadge}
+              <span class="seg-badges">${localRoleChip}${stateBadge}</span>
             </div>
             <div class="net-card-addr" data-tooltip="RFC 4193虚拟ULA /64子网">${escapeHtml(net.ula_subnet)}</div>
             <div class="net-card-stats">
@@ -890,8 +938,11 @@
               <span class="seg-badges"><span>在线 ${net.online_peers}/${net.members.length}</span>${discBadge}</span>
             </div>
             <div class="net-card-actions">
-              <button type="button" class="btn btn-secondary btn-xs" data-net-add-peer="${escapeHtml(net.id)}">${iconSvg("plus", "xs")}<span>加节点</span></button>
-              <button type="button" class="btn btn-secondary btn-xs" data-net-invite="${escapeHtml(net.id)}">邀请码</button>
+              ${
+                canInvite
+                  ? `<button type="button" class="btn btn-secondary btn-xs" data-net-add-peer="${escapeHtml(net.id)}">${iconSvg("plus", "xs")}<span>加节点</span></button><button type="button" class="btn btn-secondary btn-xs" data-net-invite="${escapeHtml(net.id)}">邀请码</button>`
+                  : `<span class="mini-chip" data-tooltip="普通成员无签发入组邀请权限">仅群主与管理员可拉人</span>`
+              }
               <button type="button" class="btn btn-secondary btn-xs" data-net-edit="${escapeHtml(net.id)}">配置组</button>
             </div>
           </div>
@@ -1043,6 +1094,11 @@
     const groupsHtml = visibleNets
       .map((net) => {
         const [authLabel, authCls] = formatAuthModeLabel(net.auth_mode);
+        const isLedger = net.governance === "ledger" || net.auth_mode === "ledger";
+        const canInvite = net.can_invite !== false;
+        const localRoleText = isLedger
+          ? formatLocalGovRoleText(net.local_role, net.owner_count || 1)
+          : "";
         const peersHtml = net.members
           .map((m) => {
             const isPeerSel =
@@ -1056,21 +1112,29 @@
                 ? "is-relay"
                 : "is-idle";
 
+            const govRoleInfo = isLedger
+              ? formatMemberGovRoleBadge(m.member_role, net.owner_count || 1)
+              : null;
             let roleTag = `<span class="mini-chip">对等节点</span>`;
-            if (m.role === "inbound") {
+            if (govRoleInfo) {
+              const [gLabel, gCls] = govRoleInfo;
+              roleTag = gCls
+                ? `<span class="tag ${gCls}">${escapeHtml(gLabel)}</span>`
+                : `<span class="mini-chip">${escapeHtml(gLabel)}</span>`;
+            } else if (m.role === "inbound") {
               roleTag = `<span class="mini-chip" data-tooltip="对端主动连入并经MeshSync上报身份">入站对端</span>`;
             } else if (m.role === "discovered") {
               roleTag = `<span class="tag tag-warn" data-tooltip="经由同组节点MeshSync自动发现">同组发现</span>`;
             }
 
             const pathBadge =
-              m.role === "discovered"
+              m.role === "discovered" && !isLedger
                 ? `<span class="tag tag-warn">经 ${escapeHtml(m.via_peer || "同组节点")} 发现</span>`
                 : formatPathBadge(m.path_kind, m.connected);
 
             const addrInfo = formatTransportAddr(m.selected_addr);
             const underlayHtml =
-              m.role === "discovered"
+              m.role === "discovered" && !isLedger
                 ? `<span>尚未直连，可一键固化入组</span>`
                 : addrInfo.isEmpty
                 ? `<button type="button" class="kv-copy-btn" data-copy-val="${escapeHtml(m.peer_id)}" data-copy-label="节点公钥" data-tooltip="点击复制完整节点公钥">公钥 ${escapeHtml(shortId(m.peer_id))}</button>`
@@ -1124,9 +1188,11 @@
                 <div class="topo-zone-title-wrap">
                   <span class="topo-zone-name">${escapeHtml(net.name)}</span>
                   <span class="tag ${authCls}">${authLabel}</span>
+                  ${localRoleText ? `<span class="mini-chip">${escapeHtml(localRoleText)}</span>` : ""}
+                  ${isLedger ? `<code class="mini-chip mono-chip" data-tooltip="G-Set签名CRDT治理账本序号">账本#${net.ledger_seq || 1}</code>` : ""}
                 </div>
                 <div class="inline-actions">
-                  <button type="button" class="chip-btn" data-net-invite="${escapeHtml(net.id)}">邀请码</button>
+                  ${canInvite ? `<button type="button" class="chip-btn" data-net-invite="${escapeHtml(net.id)}">邀请码</button>` : ""}
                   <button type="button" class="chip-btn" data-net-edit="${escapeHtml(net.id)}">配置组</button>
                 </div>
               </div>
@@ -1138,7 +1204,11 @@
             </div>
             <div class="topo-zone-peers">
               ${peersHtml}
-              <button type="button" class="topo-add-slot" data-zone-add-peer="${escapeHtml(net.id)}">${iconSvg("plus", "sm")}<span>添加对等节点至 [${escapeHtml(net.name)}]</span></button>
+              ${
+                canInvite
+                  ? `<button type="button" class="topo-add-slot" data-zone-add-peer="${escapeHtml(net.id)}">${iconSvg("plus", "sm")}<span>${isLedger ? `签发入组邀请至 [${escapeHtml(net.name)}]` : `添加对等节点至 [${escapeHtml(net.name)}]`}</span></button>`
+                  : ""
+              }
             </div>
           </section>
         `;
@@ -1192,11 +1262,55 @@
       return;
     }
 
+    const isLedger = net.governance === "ledger" || net.auth_mode === "ledger";
+    const mRole = member.member_role || "";
+    const govBadgeInfo = isLedger
+      ? formatMemberGovRoleBadge(mRole, net.owner_count || 1)
+      : null;
+    const govRoleChipHtml = govBadgeInfo
+      ? `<span class="tag ${govBadgeInfo[1]}">${escapeHtml(govBadgeInfo[0])}</span>`
+      : "";
+
+    let govActionsHtml = "";
+    if (isLedger) {
+      const roleBtns = [];
+      if (net.can_manage_roles) {
+        if (mRole !== "owner") {
+          roleBtns.push(
+            `<button type="button" class="btn btn-secondary btn-xs" data-gov-net="${escapeHtml(net.id)}" data-gov-peer="${escapeHtml(member.peer_id)}" data-gov-alias="${escapeHtml(member.alias)}" data-gov-set-role="owner">设为联合群主</button>`
+          );
+        }
+        if (mRole !== "admin") {
+          roleBtns.push(
+            `<button type="button" class="btn btn-secondary btn-xs" data-gov-net="${escapeHtml(net.id)}" data-gov-peer="${escapeHtml(member.peer_id)}" data-gov-alias="${escapeHtml(member.alias)}" data-gov-set-role="admin">设为管理员</button>`
+          );
+        }
+        if (mRole === "admin" || (mRole === "owner" && (net.owner_count || 1) > 1)) {
+          roleBtns.push(
+            `<button type="button" class="btn btn-secondary btn-xs" data-gov-net="${escapeHtml(net.id)}" data-gov-peer="${escapeHtml(member.peer_id)}" data-gov-alias="${escapeHtml(member.alias)}" data-gov-set-role="member">设为成员</button>`
+          );
+        }
+      }
+      const targetPrivileged = mRole === "owner" || mRole === "admin";
+      const allowKickTarget =
+        net.can_kick &&
+        (net.can_manage_roles
+          ? mRole !== "owner" || (net.owner_count || 1) > 1
+          : !targetPrivileged);
+      if (allowKickTarget) {
+        roleBtns.push(
+          `<button type="button" class="btn btn-danger-outline btn-xs" data-gov-kick-net="${escapeHtml(net.id)}" data-gov-kick-peer="${escapeHtml(member.peer_id)}" data-gov-kick-alias="${escapeHtml(member.alias)}">移出并吊销</button>`
+        );
+      }
+      govActionsHtml = roleBtns.join("");
+    }
+
     if (member.role === "discovered" || member.role === "inbound") {
-      const roleDesc = member.role === "discovered" ? "同组MeshSync发现节点" : "入站连接对端";
+      const roleDesc = member.role === "discovered" ? "同组节点" : "入站连接对端";
       bar.innerHTML = `
         <div class="inspector-meta">
           <span class="inspector-title">${escapeHtml(roleDesc)}: ${escapeHtml(member.alias)}</span>
+          ${govRoleChipHtml}
           <span class="tag">所属组: ${escapeHtml(net.name)}</span>
           <code class="mini-chip mono-chip">${escapeHtml(net.id)}</code>
           <code class="mini-chip mono-chip">${escapeHtml(shortId(member.peer_id))}</code>
@@ -1207,10 +1321,11 @@
               ? `<button type="button" class="btn btn-secondary btn-xs" data-quick-ping="${escapeHtml(member.peer_id)}">测延迟</button>`
               : ""
           }
+          ${govActionsHtml}
           <button type="button" class="btn btn-primary btn-xs"
             data-adopt-alias="${escapeHtml(member.alias)}"
             data-adopt-id="${escapeHtml(member.ticket || member.peer_id)}"
-            data-adopt-net="${escapeHtml(net.id)}">固化至 [${escapeHtml(net.name)}] 通讯录</button>
+            data-adopt-net="${escapeHtml(net.id)}">固化至通讯录</button>
         </div>
       `;
       return;
@@ -1219,6 +1334,7 @@
     bar.innerHTML = `
       <div class="inspector-meta">
         <span class="inspector-title">${escapeHtml(member.alias)}</span>
+        ${govRoleChipHtml}
         <span class="tag">${escapeHtml(net.name)}</span>
         <code class="mini-chip mono-chip" data-tooltip="QUIC数据报最大传输单元">MTU ${member.max_datagram_mtu ?? "-"} B</code>
         <span class="mini-chip">转发 ${member.forward_count}</span>
@@ -1229,7 +1345,11 @@
         <button type="button" class="btn btn-secondary btn-xs" data-quick-bench="${escapeHtml(member.alias)}">带宽压测</button>
         <button type="button" class="btn btn-secondary btn-xs" data-insp-port-fwd="${escapeHtml(member.alias)}">端口转发</button>
         <button type="button" class="btn btn-secondary btn-xs" data-qp-edit="${escapeHtml(member.alias)}">编辑节点</button>
-        <button type="button" class="btn btn-danger-outline btn-xs" data-qp-delete="${escapeHtml(member.alias)}">移除</button>
+        ${
+          isLedger && govActionsHtml
+            ? govActionsHtml
+            : `<button type="button" class="btn btn-danger-outline btn-xs" data-qp-delete="${escapeHtml(member.alias)}">移除</button>`
+        }
       </div>
     `;
   }
@@ -1949,7 +2069,7 @@
       error: "",
     };
 
-    const curVer = normalizeVer(u.current_version || appState.version || "0.1.18");
+    const curVer = normalizeVer(u.current_version || appState.version || "0.1.19");
     const curSem = parseSemver(curVer);
     const repo = u.repo || appState.config?.update?.repo || "Xy718/xlink";
     const repoTextEl = $("upd-repo-text");
@@ -2700,6 +2820,30 @@
     });
 
     //Overlay网络组弹窗与首页直达节点管理辅助函数
+    function setNetModalGovernanceMode(govMode, isEditingExistingPsk = false) {
+      appState.netModalGovMode = govMode === "psk" ? "psk" : "ledger";
+      document.querySelectorAll("[data-net-gov]").forEach((b) =>
+        b.classList.toggle("is-active", b.dataset.netGov === appState.netModalGovMode)
+      );
+      const desc = $("hint-net-gov-desc");
+      const pskField = $("field-net-psk");
+      const upgradeBar = $("net-upgrade-ledger-bar");
+      if (appState.netModalGovMode === "ledger") {
+        if (desc) {
+          desc.textContent = "支持联合群主共治、限时或定向邀请通行证与一键踢人吊销";
+        }
+        if (pskField) pskField.classList.add("hidden");
+      } else {
+        if (desc) {
+          desc.textContent = "所有持有相同预共享密钥的节点对等接入，兼容传统PSK组网";
+        }
+        if (pskField) pskField.classList.remove("hidden");
+      }
+      if (upgradeBar) {
+        upgradeBar.classList.toggle("hidden", !isEditingExistingPsk);
+      }
+    }
+
     function switchNetModalTab(tabMode) {
       document.querySelectorAll("[data-net-tab]").forEach((b) =>
         b.classList.toggle("is-active", b.dataset.netTab === tabMode)
@@ -2716,18 +2860,20 @@
         switchNetModalTab("join");
         $("input-net-invite").value = "";
         $("hint-net-invite-preview").className = "field-feedback";
-        $("hint-net-invite-preview").textContent = "自动导入网络组名称、PSK鉴权密钥与引导对等节点";
+        $("hint-net-invite-preview").textContent = "自动校验群主签名通行证或导入PSK引导节点";
         $("input-net-invite").focus();
         return;
       }
 
       switchNetModalTab("create");
+      const govTabsWrap = $("net-gov-mode-group");
       if (networkIdToEdit) {
         const nid = normalizeNetworkId(networkIdToEdit);
         appState.editingNetworkId = nid;
         const nets = buildOverlayNetworksViewModel(appState.config, appState.status);
         const live = nets.find((n) => n.id === nid);
         const rawCfg = appState.config.networks?.[nid] || {};
+        const curGov = rawCfg.governance === "ledger" || live?.governance === "ledger" ? "ledger" : "psk";
         $("modal-network-title").textContent = `配置Overlay网络组 [${nid}]`;
         $("net-modal-tabs").classList.add("hidden");
         $("input-net-id").value = nid;
@@ -2739,6 +2885,12 @@
         $("btn-toggle-net-tok-vis").textContent = "显示";
         $("input-net-enabled").checked = rawCfg.enabled !== false;
         $("btn-delete-net").classList.toggle("hidden", nid === "default");
+        if (govTabsWrap) {
+          govTabsWrap.querySelectorAll("button").forEach((b) => {
+            b.disabled = true;
+          });
+        }
+        setNetModalGovernanceMode(curGov, curGov === "psk" && appState.mode !== "stopped");
       } else {
         appState.editingNetworkId = null;
         $("modal-network-title").textContent = "创建Overlay网络组";
@@ -2749,6 +2901,12 @@
         $("input-net-token").type = "password";
         $("btn-toggle-net-tok-vis").textContent = "显示";
         $("btn-delete-net").classList.add("hidden");
+        if (govTabsWrap) {
+          govTabsWrap.querySelectorAll("button").forEach((b) => {
+            b.disabled = false;
+          });
+        }
+        setNetModalGovernanceMode("ledger", false);
         $("input-net-id").focus();
       }
       $("input-net-id").dispatchEvent(new Event("input"));
@@ -2803,14 +2961,148 @@
       $("modal-quick-peer").classList.add("hidden");
     }
 
-    async function copyNetworkInviteCode(networkId) {
-      const nid = networkId && networkId !== "__all__" ? networkId : "default";
+    function renderIssuedGrantsList(net) {
+      const wrap = $("ginv-issued-wrap");
+      const listEl = $("ginv-issued-list");
+      const cntEl = $("ginv-issued-count");
+      if (!wrap || !listEl || !cntEl) return;
+      const grants = net?.issued_grants || [];
+      if (!grants.length) {
+        wrap.classList.add("hidden");
+        listEl.innerHTML = "";
+        return;
+      }
+      wrap.classList.remove("hidden");
+      cntEl.textContent = String(grants.length);
+      listEl.innerHTML = grants
+        .map((g) => {
+          const shortGid = g.grant_id.slice(0, 10);
+          const kindLabel = g.bound_peer_id ? "定向通行证" : "限时邀请码";
+          const targetChip = g.assigned_alias
+            ? `<code class="mini-chip mono-chip">${escapeHtml(g.assigned_alias)}</code>`
+            : g.bound_peer_id
+            ? `<code class="mini-chip mono-chip">${escapeHtml(shortId(g.bound_peer_id))}</code>`
+            : "";
+          let stateTag = `<span class="tag tag-ok">有效</span>`;
+          if (g.revoked) {
+            stateTag = `<span class="tag tag-err">已作废</span>`;
+          } else if (g.expired) {
+            stateTag = `<span class="tag tag-warn">已过期</span>`;
+          }
+          const revokeBtn = !g.revoked
+            ? `<button type="button" class="btn btn-danger-outline btn-xs" data-revoke-grant-net="${escapeHtml(net.id)}" data-revoke-grant-id="${escapeHtml(g.grant_id)}">作废</button>`
+            : "";
+          return `
+            <div class="gov-grant-row">
+              <div class="gov-grant-meta">
+                ${stateTag}
+                <span>${kindLabel}</span>
+                <code class="mini-chip mono-chip">#${escapeHtml(shortGid)}</code>
+                ${targetChip}
+              </div>
+              ${revokeBtn}
+            </div>
+          `;
+        })
+        .join("");
+    }
+
+    async function refreshGroupInviteOutput() {
+      const nid = appState.inviteModalNetworkId || "default";
+      const nets = buildOverlayNetworksViewModel(appState.config, appState.status);
+      const net = nets.find((n) => n.id === nid);
+      const isLedger = net?.governance === "ledger" || net?.auth_mode === "ledger";
+      const outBox = $("output-ginv-code");
+      if (!outBox) return;
+
+      if (isLedger && appState.inviteGrantMode === "targeted") {
+        const peerRaw = $("input-ginv-peer").value.trim();
+        if (!peerRaw) {
+          outBox.value = "";
+          outBox.placeholder = "请先在上方粘贴受邀设备的52位公钥或xlk1:凭证，再点击重新签发或复制邀请码";
+          return;
+        }
+      }
+
+      const boundPeer =
+        isLedger && appState.inviteGrantMode === "targeted"
+          ? $("input-ginv-peer").value.trim() || null
+          : null;
+      const assignedAlias =
+        isLedger && appState.inviteGrantMode === "targeted"
+          ? $("input-ginv-alias").value.trim() || null
+          : null;
+      const ttlSecs =
+        isLedger && appState.inviteGrantMode === "timed"
+          ? Number(appState.inviteTtlSecs) || 86400
+          : 0;
+
       try {
-        const code = await invokeCmd("gui_export_network_invite", { networkId: nid });
-        await copyText(code, `网络组 [${nid}] 入组邀请凭证`);
+        const code = await invokeCmd("gui_export_network_invite", {
+          networkId: nid,
+          boundPeer,
+          assignedAlias,
+          ttlSecs,
+        });
+        outBox.value = code;
+        const freshSnap = await invokeCmd("gui_bootstrap");
+        applyBootstrapPayload(freshSnap);
+        const freshNets = buildOverlayNetworksViewModel(appState.config, appState.status);
+        renderIssuedGrantsList(freshNets.find((n) => n.id === nid));
       } catch (err) {
+        outBox.value = "";
         showToast(String(err));
       }
+    }
+
+    function syncInviteModalModeUI(isLedger) {
+      document.querySelectorAll("[data-ginv-mode]").forEach((b) =>
+        b.classList.toggle("is-active", b.dataset.ginvMode === appState.inviteGrantMode)
+      );
+      document.querySelectorAll("[data-ginv-ttl]").forEach((b) =>
+        b.classList.toggle("is-active", Number(b.dataset.ginvTtl) === appState.inviteTtlSecs)
+      );
+      $("ginv-ledger-controls").classList.toggle("hidden", !isLedger);
+      $("ginv-timed-panel").classList.toggle("hidden", appState.inviteGrantMode !== "timed");
+      $("ginv-targeted-panel").classList.toggle(
+        "hidden",
+        appState.inviteGrantMode !== "targeted"
+      );
+      $("ginv-code-prefix").textContent = isLedger ? "xlknet2" : "xlknet1";
+      $("modal-ginv-mode-tag").textContent = isLedger ? "群主托管" : "共享PSK";
+      $("modal-ginv-mode-tag").className = isLedger ? "tag tag-ok" : "tag";
+    }
+
+    async function openGroupInviteModal(networkId) {
+      const nid = networkId && networkId !== "__all__" ? networkId : "default";
+      const nets = buildOverlayNetworksViewModel(appState.config, appState.status);
+      const net = nets.find((n) => n.id === nid);
+      const isLedger = net?.governance === "ledger" || net?.auth_mode === "ledger";
+      if (isLedger && net?.can_invite === false) {
+        showToast("当前节点为普通成员，仅群主或管理员可签发入组邀请凭证");
+        return;
+      }
+
+      appState.inviteModalNetworkId = nid;
+      appState.inviteGrantMode = "timed";
+      appState.inviteTtlSecs = 86400;
+      $("input-ginv-peer").value = "";
+      $("input-ginv-alias").value = "";
+      $("output-ginv-code").value = "";
+      $("modal-ginv-title").textContent = `签发 [${net?.name || nid}] 入组凭证`;
+      $("modal-ginv-net-badge").textContent = nid;
+      syncInviteModalModeUI(isLedger);
+      renderIssuedGrantsList(net);
+      $("modal-group-invite").classList.remove("hidden");
+      await refreshGroupInviteOutput();
+    }
+
+    function closeGroupInviteModal() {
+      $("modal-group-invite").classList.add("hidden");
+    }
+
+    async function copyNetworkInviteCode(networkId) {
+      await openGroupInviteModal(networkId);
     }
 
     async function deletePeerByAlias(alias) {
@@ -2993,7 +3285,14 @@
       }
       const zoneAddBtn = e.target.closest("[data-zone-add-peer]");
       if (zoneAddBtn) {
-        openQuickPeerModal({ networkId: zoneAddBtn.dataset.zoneAddPeer });
+        const znid = zoneAddBtn.dataset.zoneAddPeer;
+        const nets = buildOverlayNetworksViewModel(appState.config, appState.status);
+        const znet = nets.find((n) => n.id === znid);
+        if (znet && (znet.governance === "ledger" || znet.auth_mode === "ledger")) {
+          openGroupInviteModal(znid);
+        } else {
+          openQuickPeerModal({ networkId: znid });
+        }
         return;
       }
       const peerCard = e.target.closest("[data-topo-peer]");
@@ -3072,6 +3371,52 @@
         openQuickPeerModal({ editAlias: editPeerBtn.dataset.qpEdit });
         return;
       }
+      const setRoleBtn = e.target.closest("[data-gov-set-role]");
+      if (setRoleBtn) {
+        const gnid = setRoleBtn.dataset.govNet;
+        const gpeer = setRoleBtn.dataset.govPeer;
+        const galias = setRoleBtn.dataset.govAlias;
+        const grole = setRoleBtn.dataset.govSetRole;
+        setRoleBtn.disabled = true;
+        invokeCmd("gui_group_set_role", {
+          networkId: gnid,
+          targetPeer: gpeer,
+          alias: galias || null,
+          role: grole,
+        })
+          .then((payload) => {
+            applyBootstrapPayload(payload);
+            const rName =
+              grole === "owner" ? "联合群主" : grole === "admin" ? "管理员" : "普通成员";
+            showToast(`已将节点 [${galias}] 设为${rName}`);
+          })
+          .catch((err) => showToast(String(err)))
+          .finally(() => {
+            setRoleBtn.disabled = false;
+          });
+        return;
+      }
+      const kickBtn = e.target.closest("[data-gov-kick-peer]");
+      if (kickBtn) {
+        const knid = kickBtn.dataset.govKickNet;
+        const kpeer = kickBtn.dataset.govKickPeer;
+        const kalias = kickBtn.dataset.govKickAlias;
+        kickBtn.disabled = true;
+        invokeCmd("gui_group_kick_member", {
+          networkId: knid,
+          targetPeer: kpeer,
+          reason: null,
+        })
+          .then((payload) => {
+            applyBootstrapPayload(payload);
+            showToast(`已移出并吊销节点 [${kalias}]`);
+          })
+          .catch((err) => showToast(String(err)))
+          .finally(() => {
+            kickBtn.disabled = false;
+          });
+        return;
+      }
       const delPeerBtn = e.target.closest("[data-qp-delete]");
       if (delPeerBtn) {
         deletePeerByAlias(delPeerBtn.dataset.qpDelete);
@@ -3081,6 +3426,87 @@
     //Overlay网络组弹窗交互
     document.querySelectorAll("[data-net-tab]").forEach((btn) => {
       btn.addEventListener("click", () => switchNetModalTab(btn.dataset.netTab));
+    });
+    document.querySelectorAll("[data-net-gov]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (btn.disabled) return;
+        setNetModalGovernanceMode(btn.dataset.netGov, false);
+      });
+    });
+    $("btn-upgrade-net-ledger").addEventListener("click", async () => {
+      const nid = appState.editingNetworkId;
+      if (!nid) return;
+      const btn = $("btn-upgrade-net-ledger");
+      btn.disabled = true;
+      try {
+        const payload = await invokeCmd("gui_group_upgrade_ledger", { networkId: nid });
+        applyBootstrapPayload(payload);
+        closeNetworkModal();
+        showToast(`网络组 [${nid}] 已升级为群主签名账本托管`);
+      } catch (err) {
+        showToast(String(err));
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    //入组邀请凭证签发及作废管理弹窗交互
+    $("btn-close-ginv-x").addEventListener("click", closeGroupInviteModal);
+    $("btn-close-ginv-footer").addEventListener("click", closeGroupInviteModal);
+    $("modal-group-invite").addEventListener("click", (e) => {
+      if (e.target === $("modal-group-invite")) closeGroupInviteModal();
+    });
+    document.querySelectorAll("[data-ginv-mode]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        appState.inviteGrantMode = btn.dataset.ginvMode;
+        syncInviteModalModeUI(true);
+        if (appState.inviteGrantMode === "timed") {
+          await refreshGroupInviteOutput();
+        } else {
+          $("output-ginv-code").value = "";
+          $("input-ginv-peer").focus();
+        }
+      });
+    });
+    document.querySelectorAll("[data-ginv-ttl]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        appState.inviteTtlSecs = Number(btn.dataset.ginvTtl) || 86400;
+        syncInviteModalModeUI(true);
+        await refreshGroupInviteOutput();
+      });
+    });
+    $("btn-reissue-ginv").addEventListener("click", async () => {
+      await refreshGroupInviteOutput();
+    });
+    $("btn-copy-ginv").addEventListener("click", async () => {
+      if (!$("output-ginv-code").value.trim()) {
+        await refreshGroupInviteOutput();
+      }
+      const code = $("output-ginv-code").value.trim();
+      if (code) {
+        await copyText(code, "入组邀请凭证");
+      }
+    });
+    $("ginv-issued-list").addEventListener("click", async (e) => {
+      const revBtn = e.target.closest("[data-revoke-grant-id]");
+      if (!revBtn) return;
+      const nid = revBtn.dataset.revokeGrantNet;
+      const gid = revBtn.dataset.revokeGrantId;
+      revBtn.disabled = true;
+      try {
+        const payload = await invokeCmd("gui_group_revoke_grant", {
+          networkId: nid,
+          grantId: gid,
+        });
+        applyBootstrapPayload(payload);
+        const freshNets = buildOverlayNetworksViewModel(appState.config, appState.status);
+        renderIssuedGrantsList(freshNets.find((n) => n.id === nid));
+        showToast("已作废该入组邀请通行证并同步全组");
+      } catch (err) {
+        showToast(String(err));
+      } finally {
+        revBtn.disabled = false;
+      }
     });
     $("btn-close-net-x").addEventListener("click", closeNetworkModal);
     $("btn-cancel-net").addEventListener("click", closeNetworkModal);
@@ -3128,11 +3554,17 @@
 
       const nextCfg = structuredClone(appState.config);
       nextCfg.networks = nextCfg.networks || {};
+      const prevNet = nextCfg.networks[nid] || {};
+      const govMode = appState.editingNetworkId
+        ? prevNet.governance || "psk"
+        : appState.netModalGovMode;
       nextCfg.networks[nid] = {
         name: dispName,
         ula_subnet: ulaVal || null,
-        token: tokVal || null,
+        token: govMode === "ledger" ? prevNet.token || null : tokVal || null,
         enabled,
+        governance: govMode,
+        genesis_hash: prevNet.genesis_hash || null,
       };
 
       const btn = $("btn-save-net");
@@ -3185,7 +3617,20 @@
       try {
         const prev = await invokeCmd("gui_inspect_network_invite", { invite: raw });
         hint.className = "field-feedback is-ok mapping-preview-flow";
-        hint.innerHTML = `<span>已解析网络组</span><strong>${escapeHtml(prev.network_name)}</strong><code class="mini-chip mono-chip">${escapeHtml(prev.network_id)}</code><span>引导节点</span><code>${escapeHtml(prev.bootstrap_alias)}</code><code class="mini-chip mono-chip">${escapeHtml(prev.bootstrap_short_id)}</code>${prev.has_token ? `<span class="mini-chip">含PSK密钥</span>` : ""}`;
+        const govChip =
+          prev.governance === "ledger"
+            ? `<span class="tag tag-ok">群主签名账本</span>`
+            : `<span class="tag">共享密钥PSK</span>`;
+        const bindChip = prev.bound_peer_id
+          ? `<span class="mini-chip">定向绑定设备</span>`
+          : prev.governance === "ledger"
+          ? `<span class="mini-chip">限时签名通行证</span>`
+          : "";
+        const bootCntChip =
+          prev.bootstrap_count > 1
+            ? `<span class="mini-chip">${prev.bootstrap_count}个引导节点</span>`
+            : "";
+        hint.innerHTML = `<span>已解析网络组</span><strong>${escapeHtml(prev.network_name)}</strong><code class="mini-chip mono-chip">${escapeHtml(prev.network_id)}</code>${govChip}${bindChip}<span>主引导</span><code>${escapeHtml(prev.bootstrap_alias)}</code><code class="mini-chip mono-chip">${escapeHtml(prev.bootstrap_short_id)}</code>${bootCntChip}`;
       } catch (err) {
         hint.className = "field-feedback is-err";
         hint.textContent = String(err);
@@ -3781,6 +4226,7 @@
       if (e.key === "Escape") {
         if (appState.updateModalOpen) closeUpdateModal();
         if (!$("modal-network").classList.contains("hidden")) closeNetworkModal();
+        if (!$("modal-group-invite").classList.contains("hidden")) closeGroupInviteModal();
         if (!$("modal-quick-peer").classList.contains("hidden")) closeQuickPeerModal();
       }
     });

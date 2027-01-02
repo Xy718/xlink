@@ -12,14 +12,16 @@ use ipnet::IpNet;
 use xlink_core::{
     XlinkRuntime,
     config::{
-        RelayStrategy, Socks5Section, XlinkConfig, candidate_ipc_addr_files,
-        default_config_file, default_ipc_addr_file, default_state_dir, load_or_create_secret_key,
+        OverlayNetworkConfig, RelayStrategy, Socks5Section, XlinkConfig, candidate_ipc_addr_files,
+        default_config_file, default_ipc_addr_file, default_state_dir, generate_random_psk,
+        load_or_create_secret_key, normalize_network_id,
     },
     doctor::{NetworkDoctorReport, export_diagnostic_snapshot, run_network_doctor},
     ipc::{
-        DaemonController, IpcRequest, IpcResponse, call_daemon_ipc, discover_running_daemon,
-        execute_bench, execute_ping, start_ipc_server,
+        DaemonController, IpcRequest, IpcResponse, apply_network_invite_to_config, call_daemon_ipc,
+        discover_running_daemon, execute_bench, execute_ping, start_ipc_server,
     },
+    ledger::NetworkGovernanceMode,
     pool::{BenchmarkReport, NodeStatusReport},
     service::{ServicePlatform, render_service_config},
     updater::{UpdateStatus, XlinkUpdater, is_active_pipeline_phase},
@@ -129,6 +131,90 @@ enum Commands {
     Update {
         #[command(subcommand)]
         action: UpdateCommands,
+    },
+
+    /// Decentralized zero-server Overlay network group governance (Co-Owner signed CRDT ledger)
+    Group {
+        #[command(subcommand)]
+        action: GroupCommands,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum GroupCommands {
+    /// List Overlay network groups, governance mode, local role, and members
+    List {
+        #[arg(long)]
+        ipc_file: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create a new Overlay network group (defaults to decentralized signed-ledger governance)
+    Create {
+        id: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        ula_subnet: Option<String>,
+        /// Use legacy shared-PSK mode instead of signed-ledger governance
+        #[arg(long)]
+        psk: bool,
+        #[arg(long)]
+        ipc_file: Option<PathBuf>,
+    },
+    /// Upgrade an existing PSK group in-place to zero-server signed-ledger governance
+    Upgrade {
+        network_id: String,
+        #[arg(long)]
+        ipc_file: Option<PathBuf>,
+    },
+    /// Issue a signed join invite ticket (xlknet2: for ledger groups, xlknet1: for PSK groups)
+    Invite {
+        network_id: String,
+        /// Optional target peer EndpointId or xlk1: ticket to bind a device-locked pass
+        #[arg(long)]
+        peer: Option<String>,
+        #[arg(long)]
+        alias: Option<String>,
+        /// Expiration hours for time-limited invites (default 24h)
+        #[arg(long, default_value_t = 24)]
+        ttl_hours: u64,
+        #[arg(long)]
+        ipc_file: Option<PathBuf>,
+    },
+    /// Join an Overlay network group using an xlknet2: or xlknet1: invite ticket
+    Join {
+        invite: String,
+        #[arg(long)]
+        alias: Option<String>,
+        #[arg(short = 'c', long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        ipc_file: Option<PathBuf>,
+    },
+    /// Set a member's governance role (owner / admin / member)
+    Role {
+        network_id: String,
+        peer: String,
+        role: String,
+        #[arg(long)]
+        ipc_file: Option<PathBuf>,
+    },
+    /// Revoke and immediately evict a member from a signed-ledger group
+    Kick {
+        network_id: String,
+        peer: String,
+        #[arg(long)]
+        reason: Option<String>,
+        #[arg(long)]
+        ipc_file: Option<PathBuf>,
+    },
+    /// Revoke an issued join invite grant ID
+    RevokeInvite {
+        network_id: String,
+        grant_id: String,
+        #[arg(long)]
+        ipc_file: Option<PathBuf>,
     },
 }
 
@@ -422,6 +508,7 @@ async fn main() -> Result<()> {
             print!("{}", render_service_config(plat, &bin, &cfg));
         }
         Commands::Update { action } => run_update_cli(action).await?,
+        Commands::Group { action } => run_group_cli(action).await?,
     }
 
     Ok(())
@@ -646,16 +733,31 @@ fn print_status_report(rep: &NodeStatusReport) {
         println!("----------------------------------------------------------------");
         println!("Overlay Networks ({}):", rep.overlay_networks.len());
         for net in &rep.overlay_networks {
-            println!(
-                "  [{}] {}  subnet={}  dns={}  auth={}  online={}/{} peers",
-                net.id,
-                net.name,
-                net.ula_subnet,
-                net.dns_zone,
-                net.auth_mode,
-                net.online_peers,
-                net.members.len()
-            );
+            if net.governance == NetworkGovernanceMode::Ledger {
+                println!(
+                    "  [{}] {}  subnet={}  dns={}  auth=ledger  role={}  owners={}  seq=#{}  online={}/{} peers",
+                    net.id,
+                    net.name,
+                    net.ula_subnet,
+                    net.dns_zone,
+                    net.local_role.as_deref().unwrap_or("-"),
+                    net.owner_count,
+                    net.ledger_seq,
+                    net.online_peers,
+                    net.members.len()
+                );
+            } else {
+                println!(
+                    "  [{}] {}  subnet={}  dns={}  auth={}  online={}/{} peers",
+                    net.id,
+                    net.name,
+                    net.ula_subnet,
+                    net.dns_zone,
+                    net.auth_mode,
+                    net.online_peers,
+                    net.members.len()
+                );
+            }
         }
     }
     if !rep.peers.is_empty() {
@@ -911,4 +1013,278 @@ fn print_update_status(st: &UpdateStatus) {
         println!("Error           : {}", st.error);
     }
     println!("====================================================");
+}
+
+async fn run_group_cli(action: GroupCommands) -> Result<()> {
+    match action {
+        GroupCommands::List { ipc_file, json } => {
+            let ipc_path = resolve_ipc_path(ipc_file).await?;
+            match call_daemon_ipc(&ipc_path, IpcRequest::Status).await? {
+                IpcResponse::Status { report, .. } => {
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&report.overlay_networks)?
+                        );
+                    } else {
+                        for net in &report.overlay_networks {
+                            println!(
+                                "[{}] {}  mode={}  role={}  owners={}  seq=#{}  online={}/{}",
+                                net.id,
+                                net.name,
+                                net.governance.as_str(),
+                                net.local_role.as_deref().unwrap_or("psk_peer"),
+                                net.owner_count,
+                                net.ledger_seq,
+                                net.online_peers,
+                                net.members.len()
+                            );
+                            for m in &net.members {
+                                println!(
+                                    "    - {} ({})  gov_role={}  state={}  domain={}",
+                                    m.alias,
+                                    &m.peer_id[..m.peer_id.len().min(12)],
+                                    m.member_role.as_deref().unwrap_or("peer"),
+                                    m.path_kind,
+                                    m.domain
+                                );
+                            }
+                        }
+                    }
+                }
+                IpcResponse::Error { message } => bail!("{message}"),
+                _ => bail!("非预期的IPC响应"),
+            }
+        }
+        GroupCommands::Create {
+            id,
+            name,
+            ula_subnet,
+            psk,
+            ipc_file,
+        } => {
+            let nid = normalize_network_id(&id);
+            let disp_name = name.unwrap_or_else(|| nid.clone());
+            let gov = if psk {
+                NetworkGovernanceMode::Psk
+            } else {
+                NetworkGovernanceMode::Ledger
+            };
+            let ipc_path = resolve_ipc_path(ipc_file).await?;
+            if ipc_path.exists()
+                && let Ok(IpcResponse::Config { mut config, .. }) =
+                    call_daemon_ipc(&ipc_path, IpcRequest::GetConfig).await
+            {
+                config.networks.insert(
+                    nid.clone(),
+                    OverlayNetworkConfig {
+                        name: disp_name.clone(),
+                        ula_subnet,
+                        token: Some(generate_random_psk()),
+                        enabled: true,
+                        governance: gov,
+                        genesis_hash: None,
+                    },
+                );
+                match call_daemon_ipc(
+                    &ipc_path,
+                    IpcRequest::ApplyConfig {
+                        config,
+                        save_to_disk: true,
+                    },
+                )
+                .await?
+                {
+                    IpcResponse::Ack { .. } => {
+                        println!(
+                            "已创建Overlay网络组 [{}] ({})，治理模式: {}",
+                            nid,
+                            disp_name,
+                            gov.as_str()
+                        );
+                        return Ok(());
+                    }
+                    IpcResponse::Error { message } => bail!("{message}"),
+                    _ => bail!("非预期的IPC响应"),
+                }
+            }
+
+            let cfg_path = default_config_file();
+            let mut cfg = XlinkConfig::load_or_default(&cfg_path)?;
+            cfg.networks.insert(
+                nid.clone(),
+                OverlayNetworkConfig {
+                    name: disp_name.clone(),
+                    ula_subnet,
+                    token: Some(generate_random_psk()),
+                    enabled: true,
+                    governance: gov,
+                    genesis_hash: None,
+                },
+            );
+            cfg.save(&cfg_path)?;
+            println!(
+                "已写入配置文件创建Overlay网络组 [{}] ({})，治理模式: {}",
+                nid,
+                disp_name,
+                gov.as_str()
+            );
+        }
+        GroupCommands::Upgrade {
+            network_id,
+            ipc_file,
+        } => {
+            let ipc_path = resolve_ipc_path(ipc_file).await?;
+            match call_daemon_ipc(
+                &ipc_path,
+                IpcRequest::GroupUpgradeLedger {
+                    network_id,
+                    save_to_disk: true,
+                },
+            )
+            .await?
+            {
+                IpcResponse::Ack { message } => println!("{message}"),
+                IpcResponse::Error { message } => bail!("{message}"),
+                _ => bail!("非预期的IPC响应"),
+            }
+        }
+        GroupCommands::Invite {
+            network_id,
+            peer,
+            alias,
+            ttl_hours,
+            ipc_file,
+        } => {
+            let ipc_path = resolve_ipc_path(ipc_file).await?;
+            let ttl_secs = if peer.is_some() && ttl_hours == 0 {
+                Some(0)
+            } else {
+                Some(ttl_hours.max(1).saturating_mul(3600))
+            };
+            match call_daemon_ipc(
+                &ipc_path,
+                IpcRequest::GroupExportInvite {
+                    network_id,
+                    bound_peer: peer,
+                    assigned_alias: alias,
+                    ttl_secs,
+                },
+            )
+            .await?
+            {
+                IpcResponse::Invite { invite } => println!("{invite}"),
+                IpcResponse::Error { message } => bail!("{message}"),
+                _ => bail!("非预期的IPC响应"),
+            }
+        }
+        GroupCommands::Join {
+            invite,
+            alias,
+            config,
+            ipc_file,
+        } => {
+            let ipc_path = resolve_ipc_path(ipc_file).await?;
+            if config.is_none()
+                && ipc_path.exists()
+                && let Ok(resp) = call_daemon_ipc(
+                    &ipc_path,
+                    IpcRequest::GroupJoinInvite {
+                        invite: invite.clone(),
+                        alias_override: alias.clone(),
+                        save_to_disk: true,
+                    },
+                )
+                .await
+            {
+                match resp {
+                    IpcResponse::Ack { message } => {
+                        println!("{message}");
+                        return Ok(());
+                    }
+                    IpcResponse::Error { message } => bail!("{message}"),
+                    _ => bail!("非预期的IPC响应"),
+                }
+            }
+
+            let cfg_path = config.unwrap_or_else(default_config_file);
+            let mut cfg = XlinkConfig::load_or_default(&cfg_path)?;
+            let key_path = cfg
+                .node
+                .key_file
+                .clone()
+                .unwrap_or_else(|| cfg.state_dir().join("node.key"));
+            let sk = load_or_create_secret_key(&key_path)?;
+            let msg = apply_network_invite_to_config(&mut cfg, sk.public(), &invite, alias)?;
+            cfg.save(&cfg_path)?;
+            println!("{msg}");
+        }
+        GroupCommands::Role {
+            network_id,
+            peer,
+            role,
+            ipc_file,
+        } => {
+            let ipc_path = resolve_ipc_path(ipc_file).await?;
+            match call_daemon_ipc(
+                &ipc_path,
+                IpcRequest::GroupSetRole {
+                    network_id,
+                    target_peer: peer,
+                    alias: None,
+                    role,
+                },
+            )
+            .await?
+            {
+                IpcResponse::Ack { message } => println!("{message}"),
+                IpcResponse::Error { message } => bail!("{message}"),
+                _ => bail!("非预期的IPC响应"),
+            }
+        }
+        GroupCommands::Kick {
+            network_id,
+            peer,
+            reason,
+            ipc_file,
+        } => {
+            let ipc_path = resolve_ipc_path(ipc_file).await?;
+            match call_daemon_ipc(
+                &ipc_path,
+                IpcRequest::GroupKickMember {
+                    network_id,
+                    target_peer: peer,
+                    reason,
+                    save_to_disk: true,
+                },
+            )
+            .await?
+            {
+                IpcResponse::Ack { message } => println!("{message}"),
+                IpcResponse::Error { message } => bail!("{message}"),
+                _ => bail!("非预期的IPC响应"),
+            }
+        }
+        GroupCommands::RevokeInvite {
+            network_id,
+            grant_id,
+            ipc_file,
+        } => {
+            let ipc_path = resolve_ipc_path(ipc_file).await?;
+            match call_daemon_ipc(
+                &ipc_path,
+                IpcRequest::GroupRevokeGrant {
+                    network_id,
+                    grant_id,
+                },
+            )
+            .await?
+            {
+                IpcResponse::Ack { message } => println!("{message}"),
+                IpcResponse::Error { message } => bail!("{message}"),
+                _ => bail!("非预期的IPC响应"),
+            }
+        }
+    }
+    Ok(())
 }

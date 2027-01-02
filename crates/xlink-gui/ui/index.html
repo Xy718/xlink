@@ -13,7 +13,7 @@
       <div class="brand-group">
         <div class="brand-mark" aria-hidden="true">X</div>
         <span class="brand-title">Xlink</span>
-        <button type="button" id="btn-open-update" class="version-badge" data-tooltip="查看版本与检查更新" data-tooltip-pos="bottom"><span>v0.1.18</span></button>
+        <button type="button" id="btn-open-update" class="version-badge" data-tooltip="查看版本与检查更新" data-tooltip-pos="bottom"><span>v0.1.19</span></button>
         <span id="mode-badge" class="status-pill pill-neutral">初始化中</span>
         <code id="daemon-pid-badge" class="mini-chip mono-chip hidden"></code>
       </div>
@@ -440,7 +440,7 @@
                 <div class="version-setting-bar">
                   <div class="version-setting-meta">
                     <span class="card-label">当前程序版本</span>
-                    <code id="set-current-version">v0.1.18</code>
+                    <code id="set-current-version">v0.1.19</code>
                     <span id="set-update-hint" class="tag hidden">发现新版本</span>
                   </div>
                   <button type="button" id="btn-settings-open-update" class="btn btn-secondary btn-sm">检查更新</button>
@@ -567,9 +567,9 @@
         <div class="update-summary-box">
           <div class="update-ver-line">
             <span class="card-label">当前版本</span>
-            <code id="upd-cur-ver" class="ver-pill">v0.1.18</code>
+            <code id="upd-cur-ver" class="ver-pill">v0.1.19</code>
             <span id="upd-arrow" class="ver-arrow hidden" data-icon="arrow-right" data-icon-size="xs"></span>
-            <code id="upd-target-ver" class="ver-pill ver-pill-new hidden">v0.1.18</code>
+            <code id="upd-target-ver" class="ver-pill ver-pill-new hidden">v0.1.19</code>
             <span id="upd-behind-tag" class="tag tag-ok hidden"></span>
           </div>
           <div class="update-check-actions">
@@ -668,6 +668,23 @@
           <div id="hint-net-dns-preview" class="field-feedback">组专属DNS域: *.office-mesh.xlink</div>
 
           <div class="field">
+            <label><span>群组治理模式</span><code class="label-code">Governance</code></label>
+            <div id="net-gov-mode-group" class="sub-segmented full-width" role="tablist">
+              <button type="button" class="sub-tab is-active" data-net-gov="ledger">群主签名账本</button>
+              <button type="button" class="sub-tab" data-net-gov="psk">共享密钥PSK</button>
+            </div>
+            <div id="hint-net-gov-desc" class="field-feedback">支持联合群主共治、限时或定向邀请通行证与一键踢人吊销</div>
+          </div>
+
+          <div id="net-upgrade-ledger-bar" class="gov-upgrade-bar hidden">
+            <div class="gov-upgrade-meta">
+              <span class="tag">当前为共享密钥PSK组</span>
+              <span class="field-feedback">可无损纳入现有成员并升级为签名账本托管</span>
+            </div>
+            <button type="button" id="btn-upgrade-net-ledger" class="btn btn-secondary btn-sm">升级为签名账本托管</button>
+          </div>
+
+          <div class="field">
             <label for="input-net-ula"><span>RFC 4193 IPv6 ULA虚拟子网</span><span class="label-hint">/64，留空自动派生</span></label>
             <div class="input-action-row">
               <input id="input-net-ula" type="text" placeholder="留空自动在节点/48前缀下分配独立/64子网" />
@@ -675,7 +692,7 @@
             </div>
           </div>
 
-          <div class="field">
+          <div id="field-net-psk" class="field hidden">
             <label for="input-net-token"><span>网络组独立预共享密钥</span><span class="label-hint">留空继承全局PSK</span></label>
             <div class="input-action-row">
               <input id="input-net-token" type="password" placeholder="留空继承全局鉴权密钥；填写则实现跨组鉴权隔离" />
@@ -698,12 +715,12 @@
           </div>
         </form>
 
-        <!--子面板B:粘贴xlknet1邀请码一键加入网络组-->
+        <!--子面板B:粘贴xlknet2或xlknet1邀请码一键加入网络组-->
         <form id="form-join-network" class="clean-form hidden" autocomplete="off">
           <div class="field">
-            <label for="input-net-invite"><span>Overlay网络组入组邀请凭证</span><code class="label-code">xlknet1:...</code></label>
-            <textarea id="input-net-invite" rows="4" placeholder="粘贴由其他节点生成的 xlknet1:... 入组邀请码" required></textarea>
-            <div id="hint-net-invite-preview" class="field-feedback">自动导入网络组名称、PSK鉴权密钥与引导对等节点</div>
+            <label for="input-net-invite"><span>Overlay网络组入组邀请凭证</span><code class="label-code">xlknet2 / xlknet1</code></label>
+            <textarea id="input-net-invite" rows="4" placeholder="粘贴xlknet2:签名通行证或xlknet1:共享密钥邀请码" required></textarea>
+            <div id="hint-net-invite-preview" class="field-feedback">自动校验群主签名通行证或导入PSK引导节点</div>
           </div>
 
           <div class="modal-inline-footer">
@@ -713,6 +730,71 @@
             </div>
           </div>
         </form>
+      </div>
+    </div>
+  </div>
+
+  <!--签名账本与PSK入组邀请码签发及作废管理弹窗-->
+  <div id="modal-group-invite" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-ginv-title">
+    <div class="modal-card">
+      <div class="modal-header">
+        <div class="modal-title-group">
+          <h2 id="modal-ginv-title" class="section-title">签发入组邀请凭证</h2>
+          <code id="modal-ginv-net-badge" class="mini-chip mono-chip">default</code>
+          <span id="modal-ginv-mode-tag" class="tag tag-ok">群主托管</span>
+        </div>
+        <button type="button" id="btn-close-ginv-x" class="btn btn-ghost btn-xs">关闭</button>
+      </div>
+
+      <div class="modal-body">
+        <div id="ginv-ledger-controls" class="clean-form">
+          <div class="sub-segmented full-width" id="ginv-mode-tabs" role="tablist">
+            <button type="button" class="sub-tab is-active" data-ginv-mode="timed">限时邀请码</button>
+            <button type="button" class="sub-tab" data-ginv-mode="targeted">定向通行证</button>
+          </div>
+
+          <div id="ginv-timed-panel" class="field">
+            <label><span>有效时长</span><span class="label-hint">过期自动失效，群主离线亦可入组</span></label>
+            <div class="sub-segmented full-width" id="ginv-ttl-tabs">
+              <button type="button" class="sub-tab" data-ginv-ttl="1800">30分钟</button>
+              <button type="button" class="sub-tab is-active" data-ginv-ttl="86400">24小时</button>
+              <button type="button" class="sub-tab" data-ginv-ttl="604800">7天</button>
+            </div>
+          </div>
+
+          <div id="ginv-targeted-panel" class="clean-form hidden">
+            <div class="field-row">
+              <div class="field">
+                <label for="input-ginv-peer"><span>绑定目标设备公钥或凭证</span><code class="label-code">EndpointId / xlk1</code></label>
+                <input id="input-ginv-peer" type="text" placeholder="粘贴受邀设备的52位公钥或xlk1:凭证" />
+              </div>
+              <div class="field">
+                <label for="input-ginv-alias"><span>预设节点别名</span><span class="label-hint">可选</span></label>
+                <input id="input-ginv-alias" type="text" placeholder="home-win" />
+              </div>
+            </div>
+            <div class="field-feedback">定向通行证与受邀设备Ed25519公钥唯一绑定，转发给第三方设备将被拒绝</div>
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="output-ginv-code"><span>入组邀请码</span><code id="ginv-code-prefix" class="label-code">xlknet2</code></label>
+          <textarea id="output-ginv-code" rows="4" readonly placeholder="点击下方生成或复制入组邀请码"></textarea>
+        </div>
+
+        <div id="ginv-issued-wrap" class="gov-grants-wrap hidden">
+          <div class="section-title-row">
+            <span class="card-label">本机已签发通行证</span>
+            <span id="ginv-issued-count" class="count-pill">0</span>
+          </div>
+          <div id="ginv-issued-list" class="gov-grants-list"></div>
+        </div>
+      </div>
+
+      <div class="modal-footer">
+        <button type="button" id="btn-close-ginv-footer" class="btn btn-secondary">关闭</button>
+        <button type="button" id="btn-reissue-ginv" class="btn btn-secondary">重新签发</button>
+        <button type="button" id="btn-copy-ginv" class="btn btn-primary">复制邀请码</button>
       </div>
     </div>
   </div>

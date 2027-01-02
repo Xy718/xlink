@@ -14,16 +14,16 @@ use tokio::{sync::Mutex, task::JoinHandle};
 use xlink_core::{
     XlinkRuntime,
     config::{
-        AclPolicy, DEFAULT_NETWORK_ID, OverlayInviteTicket, OverlayNetworkConfig, ParsedPeerInput,
-        PeerConfig, PortMappingRule, XlinkConfig, XlinkTicket, candidate_ipc_addr_files,
-        default_config_file, default_ipc_addr_file, generate_random_psk, inspect_peer_input,
-        normalize_network_id,
+        AclPolicy, ParsedPeerInput, PortMappingRule, XlinkConfig, XlinkTicket,
+        candidate_ipc_addr_files, default_config_file, default_ipc_addr_file, generate_random_psk,
+        inspect_peer_input,
     },
     doctor::{NetworkDoctorReport, export_diagnostic_snapshot, run_network_doctor},
     ipc::{
-        DaemonController, IpcRequest, IpcResponse, call_daemon_ipc, discover_running_daemon,
-        execute_bench, execute_ping, start_ipc_server,
+        DaemonController, IpcRequest, IpcResponse, apply_network_invite_to_config, call_daemon_ipc,
+        discover_running_daemon, execute_bench, execute_ping, start_ipc_server,
     },
+    ledger::{GroupRole, NetworkGovernanceMode, ParsedNetworkInvite},
     net_bypass::{HostNetworkInventory, list_host_network_inventory},
     pool::{BenchmarkReport, NodeStatusReport},
     service::{ServicePlatform, render_service_config},
@@ -140,7 +140,11 @@ pub struct NetworkInvitePreview {
     pub network_name: String,
     pub bootstrap_alias: String,
     pub bootstrap_short_id: String,
+    pub bootstrap_count: usize,
     pub has_token: bool,
+    pub governance: String,
+    pub bound_peer_id: Option<String>,
+    pub expires_at_unix: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -423,7 +427,23 @@ impl GuiAppState {
         }
     }
 
-    pub async fn apply_config(&self, next_cfg: XlinkConfig) -> Result<GuiBootstrapPayload, String> {
+    pub async fn apply_config(
+        &self,
+        mut next_cfg: XlinkConfig,
+    ) -> Result<GuiBootstrapPayload, String> {
+        //若新建了签名账本托管网络组且未手动填写组密钥，自动生成独立高强度组接入密钥
+        for ncfg in next_cfg.networks.values_mut() {
+            if ncfg.governance == NetworkGovernanceMode::Ledger
+                && ncfg
+                    .token
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .is_empty()
+            {
+                ncfg.token = Some(generate_random_psk());
+            }
+        }
         validate_full_config(&next_cfg)?;
         self.standalone_updater
             .sync_update_config(next_cfg.update.clone());
@@ -944,93 +964,234 @@ impl GuiAppState {
         build_bootstrap_payload(&mut guard, &self.standalone_updater).await
     }
 
-    pub async fn export_network_invite(&self, network_id: String) -> Result<String, String> {
-        let snap = self.bootstrap().await?;
-        let st = snap
-            .status
-            .ok_or_else(|| "引擎尚未启动，请先启动引擎后再生成入组邀请凭证".to_string())?;
-        if st.ticket.trim().is_empty() {
-            return Err("当前节点连接凭证尚未就绪".to_string());
+    pub async fn export_network_invite(
+        &self,
+        network_id: String,
+        bound_peer: Option<String>,
+        assigned_alias: Option<String>,
+        ttl_secs: Option<u64>,
+    ) -> Result<String, String> {
+        match self.runtime_dispatch().await {
+            RuntimeDispatch::Attached(ipc_path) => {
+                match call_daemon_ipc(
+                    &ipc_path,
+                    IpcRequest::GroupExportInvite {
+                        network_id,
+                        bound_peer,
+                        assigned_alias,
+                        ttl_secs,
+                    },
+                )
+                .await
+                .map_err(|e| format!("{e:#}"))?
+                {
+                    IpcResponse::Invite { invite } => Ok(invite),
+                    IpcResponse::Error { message } => Err(message),
+                    _ => Err("非预期的IPC邀请码响应".to_string()),
+                }
+            }
+            RuntimeDispatch::Embedded(controller) => controller
+                .export_group_invite(&network_id, bound_peer, assigned_alias, ttl_secs)
+                .await
+                .map_err(|e| format!("{e:#}")),
+            RuntimeDispatch::Inactive => {
+                Err("引擎尚未启动，请先启动引擎后再生成入组邀请凭证".to_string())
+            }
         }
-        let nid = normalize_network_id(&network_id);
-        let eff_nets = snap.config.effective_networks();
-        let net_cfg = eff_nets
-            .get(&nid)
-            .cloned()
-            .unwrap_or_else(OverlayNetworkConfig::default);
-        let raw_alias = normalize_network_id(&st.node_name);
-        let bootstrap_alias = if raw_alias == DEFAULT_NETWORK_ID {
-            format!("node-{}", &st.node_id[..8.min(st.node_id.len())])
-        } else {
-            raw_alias
-        };
-
-        let eff_token = snap
-            .config
-            .effective_token_for_network(&nid)
-            .ok_or_else(|| "当前网络组未配置PSK鉴权密钥，请先在服务与设置或网络组配置中设置密钥".to_string())?;
-
-        let invite = OverlayInviteTicket {
-            network_id: nid.clone(),
-            network_name: net_cfg.name,
-            ula_subnet: None,
-            token: Some(eff_token),
-            bootstrap_alias,
-            bootstrap_ticket: st.ticket,
-        };
-        invite.encode().map_err(|e| format!("{e:#}"))
     }
 
-    pub async fn join_network_invite(&self, invite_raw: String) -> Result<GuiBootstrapPayload, String> {
-        let inv = OverlayInviteTicket::decode(&invite_raw).map_err(|e| format!("{e:#}"))?;
-        let invite_token = inv
-            .token
-            .as_deref()
-            .map(str::trim)
-            .filter(|t| !t.is_empty())
-            .ok_or_else(|| {
-                "拒绝导入无PSK密钥的邀请凭证，请在源节点配置PSK密钥后重新导出邀请码".to_string()
-            })?
-            .to_string();
-        let snap = self.bootstrap().await?;
-        let mut next_cfg = snap.config;
-        next_cfg.ensure_psk();
-
-        let nid = normalize_network_id(&inv.network_id);
-        let existing_net = next_cfg.networks.get(&nid).cloned();
-        next_cfg.networks.insert(
-            nid.clone(),
-            OverlayNetworkConfig {
-                name: if inv.network_name.trim().is_empty() {
-                    nid.clone()
-                } else {
-                    inv.network_name.trim().to_string()
-                },
-                ula_subnet: existing_net.and_then(|n| n.ula_subnet),
-                token: Some(invite_token),
-                enabled: true,
-            },
-        );
-
-        let peer_alias = normalize_network_id(&inv.bootstrap_alias);
-        //若邀请码中的引导节点恰好就是本机自身公钥则仅导入网络组，不把本机自己加为对端
-        let is_self = snap
-            .status
-            .as_ref()
-            .and_then(|st| XlinkTicket::decode(&inv.bootstrap_ticket).ok().map(|t| t.id.to_string() == st.node_id))
-            .unwrap_or(false);
-
-        if !is_self {
-            let entry = next_cfg
-                .peers
-                .entry(peer_alias)
-                .or_insert_with(PeerConfig::default);
-            entry.ticket = Some(inv.bootstrap_ticket);
-            entry.id = None;
-            entry.network = Some(nid);
+    pub async fn join_network_invite(
+        &self,
+        invite_raw: String,
+    ) -> Result<GuiBootstrapPayload, String> {
+        match self.runtime_dispatch().await {
+            RuntimeDispatch::Attached(ipc_path) => {
+                match call_daemon_ipc(
+                    &ipc_path,
+                    IpcRequest::GroupJoinInvite {
+                        invite: invite_raw,
+                        alias_override: None,
+                        save_to_disk: true,
+                    },
+                )
+                .await
+                .map_err(|e| format!("{e:#}"))?
+                {
+                    IpcResponse::Ack { .. } => self.bootstrap().await,
+                    IpcResponse::Error { message } => Err(message),
+                    _ => Err("非预期的IPC入组响应".to_string()),
+                }
+            }
+            RuntimeDispatch::Embedded(controller) => {
+                controller
+                    .join_group_invite(&invite_raw, None, true)
+                    .await
+                    .map_err(|e| format!("{e:#}"))?;
+                self.bootstrap().await
+            }
+            RuntimeDispatch::Inactive => {
+                let snap = self.bootstrap().await?;
+                let mut next_cfg = snap.config;
+                next_cfg.ensure_psk();
+                let key_path = next_cfg
+                    .node
+                    .key_file
+                    .clone()
+                    .unwrap_or_else(|| next_cfg.state_dir().join("node.key"));
+                let sk = xlink_core::config::load_or_create_secret_key(&key_path)
+                    .map_err(|e| format!("{e:#}"))?;
+                apply_network_invite_to_config(&mut next_cfg, sk.public(), &invite_raw, None)
+                    .map_err(|e| format!("{e:#}"))?;
+                self.apply_config(next_cfg).await
+            }
         }
+    }
 
-        self.apply_config(next_cfg).await
+    pub async fn group_set_role(
+        &self,
+        network_id: String,
+        target_peer: String,
+        alias: Option<String>,
+        role: String,
+    ) -> Result<GuiBootstrapPayload, String> {
+        let parsed_role = GroupRole::parse_role(&role).map_err(|e| format!("{e:#}"))?;
+        match self.runtime_dispatch().await {
+            RuntimeDispatch::Attached(ipc_path) => {
+                match call_daemon_ipc(
+                    &ipc_path,
+                    IpcRequest::GroupSetRole {
+                        network_id,
+                        target_peer,
+                        alias,
+                        role,
+                    },
+                )
+                .await
+                .map_err(|e| format!("{e:#}"))?
+                {
+                    IpcResponse::Ack { .. } => self.bootstrap().await,
+                    IpcResponse::Error { message } => Err(message),
+                    _ => Err("非预期的IPC角色更新响应".to_string()),
+                }
+            }
+            RuntimeDispatch::Embedded(controller) => {
+                controller
+                    .set_group_member_role(&network_id, &target_peer, alias, parsed_role)
+                    .await
+                    .map_err(|e| format!("{e:#}"))?;
+                self.bootstrap().await
+            }
+            RuntimeDispatch::Inactive => {
+                Err("引擎未启动，请先启动引擎后再执行成员角色变更".to_string())
+            }
+        }
+    }
+
+    pub async fn group_kick_member(
+        &self,
+        network_id: String,
+        target_peer: String,
+        reason: Option<String>,
+    ) -> Result<GuiBootstrapPayload, String> {
+        match self.runtime_dispatch().await {
+            RuntimeDispatch::Attached(ipc_path) => {
+                match call_daemon_ipc(
+                    &ipc_path,
+                    IpcRequest::GroupKickMember {
+                        network_id,
+                        target_peer,
+                        reason,
+                        save_to_disk: true,
+                    },
+                )
+                .await
+                .map_err(|e| format!("{e:#}"))?
+                {
+                    IpcResponse::Ack { .. } => self.bootstrap().await,
+                    IpcResponse::Error { message } => Err(message),
+                    _ => Err("非预期的IPC移出成员响应".to_string()),
+                }
+            }
+            RuntimeDispatch::Embedded(controller) => {
+                controller
+                    .kick_group_member(&network_id, &target_peer, reason, true)
+                    .await
+                    .map_err(|e| format!("{e:#}"))?;
+                self.bootstrap().await
+            }
+            RuntimeDispatch::Inactive => {
+                Err("引擎未启动，请先启动引擎后再执行移出并吊销操作".to_string())
+            }
+        }
+    }
+
+    pub async fn group_revoke_grant(
+        &self,
+        network_id: String,
+        grant_id: String,
+    ) -> Result<GuiBootstrapPayload, String> {
+        match self.runtime_dispatch().await {
+            RuntimeDispatch::Attached(ipc_path) => {
+                match call_daemon_ipc(
+                    &ipc_path,
+                    IpcRequest::GroupRevokeGrant {
+                        network_id,
+                        grant_id,
+                    },
+                )
+                .await
+                .map_err(|e| format!("{e:#}"))?
+                {
+                    IpcResponse::Ack { .. } => self.bootstrap().await,
+                    IpcResponse::Error { message } => Err(message),
+                    _ => Err("非预期的IPC作废邀请码响应".to_string()),
+                }
+            }
+            RuntimeDispatch::Embedded(controller) => {
+                controller
+                    .revoke_group_grant(&network_id, &grant_id)
+                    .await
+                    .map_err(|e| format!("{e:#}"))?;
+                self.bootstrap().await
+            }
+            RuntimeDispatch::Inactive => {
+                Err("引擎未启动，请先启动引擎后再作废邀请码".to_string())
+            }
+        }
+    }
+
+    pub async fn group_upgrade_ledger(
+        &self,
+        network_id: String,
+    ) -> Result<GuiBootstrapPayload, String> {
+        match self.runtime_dispatch().await {
+            RuntimeDispatch::Attached(ipc_path) => {
+                match call_daemon_ipc(
+                    &ipc_path,
+                    IpcRequest::GroupUpgradeLedger {
+                        network_id,
+                        save_to_disk: true,
+                    },
+                )
+                .await
+                .map_err(|e| format!("{e:#}"))?
+                {
+                    IpcResponse::Ack { .. } => self.bootstrap().await,
+                    IpcResponse::Error { message } => Err(message),
+                    _ => Err("非预期的IPC账本升级响应".to_string()),
+                }
+            }
+            RuntimeDispatch::Embedded(controller) => {
+                controller
+                    .upgrade_group_to_ledger(&network_id, true)
+                    .await
+                    .map_err(|e| format!("{e:#}"))?;
+                self.bootstrap().await
+            }
+            RuntimeDispatch::Inactive => {
+                Err("引擎未启动，请先启动引擎后再将网络组升级为签名账本托管".to_string())
+            }
+        }
     }
 }
 
@@ -1812,27 +1973,57 @@ pub fn gui_generate_ula_subnet() -> String {
 
 #[tauri::command]
 pub fn gui_inspect_network_invite(invite: String) -> Result<NetworkInvitePreview, String> {
-    let inv = OverlayInviteTicket::decode(&invite).map_err(|e| format!("{e:#}"))?;
-    let has_token = inv.token.as_ref().is_some_and(|t| !t.trim().is_empty());
-    if !has_token {
-        return Err("拒绝导入无PSK密钥的邀请凭证，请在源节点配置PSK密钥后重新导出邀请码".to_string());
+    let parsed = ParsedNetworkInvite::decode(&invite).map_err(|e| format!("{e:#}"))?;
+    match parsed {
+        ParsedNetworkInvite::Psk(inv) => {
+            let has_token = inv.token.as_ref().is_some_and(|t| !t.trim().is_empty());
+            if !has_token {
+                return Err(
+                    "拒绝导入无PSK密钥的邀请凭证，请在源节点配置PSK密钥后重新导出邀请码".to_string(),
+                );
+            }
+            let boot = XlinkTicket::decode(&inv.bootstrap_ticket).map_err(|e| format!("{e:#}"))?;
+            Ok(NetworkInvitePreview {
+                network_id: inv.network_id,
+                network_name: inv.network_name,
+                bootstrap_alias: inv.bootstrap_alias,
+                bootstrap_short_id: boot.id.fmt_short().to_string(),
+                bootstrap_count: 1,
+                has_token,
+                governance: "psk".to_string(),
+                bound_peer_id: None,
+                expires_at_unix: 0,
+            })
+        }
+        ParsedNetworkInvite::Ledger(inv) => {
+            let boot = XlinkTicket::decode(&inv.bootstrap_ticket).map_err(|e| format!("{e:#}"))?;
+            let boot_cnt = inv.all_bootstrap_peers().len();
+            Ok(NetworkInvitePreview {
+                network_id: inv.network_id,
+                network_name: inv.network_name,
+                bootstrap_alias: inv.bootstrap_alias,
+                bootstrap_short_id: boot.id.fmt_short().to_string(),
+                bootstrap_count: boot_cnt,
+                has_token: true,
+                governance: "ledger".to_string(),
+                bound_peer_id: inv.join_grant.bound_peer_id.map(|id| id.to_string()),
+                expires_at_unix: inv.join_grant.expires_at_unix,
+            })
+        }
     }
-    let boot = XlinkTicket::decode(&inv.bootstrap_ticket).map_err(|e| format!("{e:#}"))?;
-    Ok(NetworkInvitePreview {
-        network_id: inv.network_id,
-        network_name: inv.network_name,
-        bootstrap_alias: inv.bootstrap_alias,
-        bootstrap_short_id: boot.id.fmt_short().to_string(),
-        has_token,
-    })
 }
 
 #[tauri::command]
 pub async fn gui_export_network_invite(
     state: tauri::State<'_, Arc<GuiAppState>>,
     network_id: String,
+    bound_peer: Option<String>,
+    assigned_alias: Option<String>,
+    ttl_secs: Option<u64>,
 ) -> Result<String, String> {
-    state.export_network_invite(network_id).await
+    state
+        .export_network_invite(network_id, bound_peer, assigned_alias, ttl_secs)
+        .await
 }
 
 #[tauri::command]
@@ -1841,6 +2032,48 @@ pub async fn gui_join_network_invite(
     invite: String,
 ) -> Result<GuiBootstrapPayload, String> {
     state.join_network_invite(invite).await
+}
+
+#[tauri::command]
+pub async fn gui_group_set_role(
+    state: tauri::State<'_, Arc<GuiAppState>>,
+    network_id: String,
+    target_peer: String,
+    alias: Option<String>,
+    role: String,
+) -> Result<GuiBootstrapPayload, String> {
+    state
+        .group_set_role(network_id, target_peer, alias, role)
+        .await
+}
+
+#[tauri::command]
+pub async fn gui_group_kick_member(
+    state: tauri::State<'_, Arc<GuiAppState>>,
+    network_id: String,
+    target_peer: String,
+    reason: Option<String>,
+) -> Result<GuiBootstrapPayload, String> {
+    state
+        .group_kick_member(network_id, target_peer, reason)
+        .await
+}
+
+#[tauri::command]
+pub async fn gui_group_revoke_grant(
+    state: tauri::State<'_, Arc<GuiAppState>>,
+    network_id: String,
+    grant_id: String,
+) -> Result<GuiBootstrapPayload, String> {
+    state.group_revoke_grant(network_id, grant_id).await
+}
+
+#[tauri::command]
+pub async fn gui_group_upgrade_ledger(
+    state: tauri::State<'_, Arc<GuiAppState>>,
+    network_id: String,
+) -> Result<GuiBootstrapPayload, String> {
+    state.group_upgrade_ledger(network_id).await
 }
 
 #[tauri::command]
@@ -1908,6 +2141,7 @@ pub async fn gui_quit_app(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use xlink_core::config::{OverlayInviteTicket, PeerConfig};
 
     #[test]
     fn windows_scheduled_task_xml_escapes_user_install_dir_and_extracts_command() {

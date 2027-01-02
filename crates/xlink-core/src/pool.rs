@@ -1,6 +1,7 @@
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    path::PathBuf,
     sync::{
         Arc, Mutex as StdMutex, RwLock, Weak,
         atomic::{AtomicU16, AtomicU32, Ordering},
@@ -11,7 +12,7 @@ use std::{
 use anyhow::{Context, Result, anyhow, bail};
 use bytes::Bytes;
 use iroh::{
-    Endpoint, EndpointAddr, EndpointId, TransportAddr,
+    Endpoint, EndpointAddr, EndpointId, SecretKey, TransportAddr,
     endpoint::{Connection, RecvStream, SendStream},
 };
 use serde::{Deserialize, Serialize};
@@ -25,11 +26,17 @@ use tracing::{debug, info, warn};
 
 use crate::{
     config::{
-        AclPolicy, DEFAULT_NETWORK_ID, OverlayNetworkConfig, PeerConfig, VIRTUAL_DOMAIN_SUFFIX,
-        XLINK_ALPN, XlinkTicket, compute_auth_proof, normalize_network_id,
+        AclPolicy, DEFAULT_NETWORK_ID, OverlayInviteTicket, OverlayNetworkConfig, PeerConfig,
+        VIRTUAL_DOMAIN_SUFFIX, XLINK_ALPN, XlinkConfig, XlinkTicket, compute_auth_proof,
+        normalize_network_id,
     },
     endpoint::BoundXlinkEndpoint,
     ingress::ula_dns::{PeerDomainMapping, UlaPlan},
+    ledger::{
+        BootstrapPeerEntry, FoldedGovernanceState, GovAction, GroupLedgerStore, GroupRole,
+        IssuedGrantBrief, NetworkGovernanceMode, OverlayLedgerInviteTicket, SignedJoinGrant,
+        current_unix_secs,
+    },
     nat_punch::{
         DirectLinkRegistry, PunchEnvironmentOverrides, run_initiator_coordinated_punch,
         run_responder_coordinated_punch,
@@ -134,6 +141,9 @@ pub struct OverlayMemberReport {
     pub network_id: String,
     /// "configured" | "inbound" | "discovered"
     pub role: String,
+    /// "owner" | "admin" | "member" | "voucher" (仅在群主签名账本模式下存在)
+    #[serde(default)]
+    pub member_role: Option<String>,
     pub via_peer: Option<String>,
     pub ticket: Option<String>,
     pub domain: String,
@@ -150,7 +160,11 @@ pub struct OverlayMemberReport {
     pub route_count: usize,
 }
 
-///单个Overlay网络组(Mesh Group)的地址空间、鉴权隔离级别与组内节点拓扑快照
+fn default_report_can_invite() -> bool {
+    true
+}
+
+///单个Overlay网络组(Mesh Group)的地址空间、鉴权隔离级别、零服务器签名账本状态与组内节点拓扑快照
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OverlayNetworkReport {
     pub id: String,
@@ -159,8 +173,30 @@ pub struct OverlayNetworkReport {
     pub ula_subnet: String,
     pub local_ula: String,
     pub dns_zone: String,
-    /// "group_psk" | "global_psk" | "locked"
+    /// "ledger" | "group_psk" | "global_psk" | "locked"
     pub auth_mode: String,
+    #[serde(default)]
+    pub governance: NetworkGovernanceMode,
+    #[serde(default)]
+    pub genesis_hash: Option<String>,
+    #[serde(default)]
+    pub local_role: Option<String>,
+    #[serde(default = "default_report_can_invite")]
+    pub can_invite: bool,
+    #[serde(default)]
+    pub can_manage_roles: bool,
+    #[serde(default)]
+    pub can_kick: bool,
+    #[serde(default)]
+    pub ledger_seq: u64,
+    #[serde(default)]
+    pub ledger_ops: usize,
+    #[serde(default)]
+    pub owner_count: usize,
+    #[serde(default)]
+    pub revoked_count: usize,
+    #[serde(default)]
+    pub issued_grants: Vec<IssuedGrantBrief>,
     pub total_members: usize,
     pub online_peers: usize,
     pub configured_peers: usize,
@@ -502,7 +538,7 @@ impl ConnectionMux {
         let encoded = serde_json::to_vec(payload)?;
         send.write_all(&encoded).await?;
         send.finish()?;
-        let raw_reply = recv.read_to_end(64 * 1024).await?;
+        let raw_reply = recv.read_to_end(512 * 1024).await?;
         let parsed: MeshSyncPayload = serde_json::from_slice(&raw_reply)?;
         Ok(parsed)
     }
@@ -935,6 +971,32 @@ impl ConnectionMux {
             }
         };
 
+        if let Some(pool) = self.pool_weak.as_ref().and_then(Weak::upgrade)
+            && let Err((err_resp, close_conn)) = pool.authorize_incoming_group_stream(
+                self.conn.remote_id(),
+                &matched_net_id,
+                req.command,
+            )
+        {
+            self.events.push(
+                "warn",
+                "ledger_acl",
+                format!(
+                    "签名账本拦截对端 {} 在组 [{}] 的 {:?} 请求: {}",
+                    self.conn.remote_id().fmt_short(),
+                    matched_net_id,
+                    req.command,
+                    err_resp.message
+                ),
+            );
+            let _ = err_resp.write_to(&mut send).await;
+            let _ = send.finish();
+            if close_conn {
+                self.conn.close(403u32.into(), b"revoked from group");
+            }
+            return Ok(());
+        }
+
         match req.command {
             StreamCommand::Ping => {
                 let _ = send.set_priority(StreamPriority::Interactive as i32);
@@ -1285,16 +1347,27 @@ impl ConnectionMux {
             StreamCommand::MeshSync => {
                 let _ = send.set_priority(StreamPriority::Normal as i32);
                 OpenResponse::ok().write_to(&mut send).await?;
-                let raw_in = recv.read_to_end(64 * 1024).await?;
+                let raw_in = recv.read_to_end(512 * 1024).await?;
                 let incoming: MeshSyncPayload = serde_json::from_slice(&raw_in)?;
                 let reply = if let Some(ref weak) = self.pool_weak
                     && let Some(pool) = weak.upgrade()
                 {
-                    pool.ingest_mesh_sync_and_build_reply(
+                    match pool.ingest_mesh_sync_and_build_reply(
                         self.conn.remote_id(),
                         &matched_net_id,
                         incoming,
-                    )
+                    ) {
+                        Ok(rep) => rep,
+                        Err(deny_err) => {
+                            let _ = send.reset(403u32.into());
+                            self.conn.close(403u32.into(), b"join grant rejected");
+                            debug!(
+                                remote = %self.conn.remote_id().fmt_short(),
+                                "Rejected unauthorized MeshSync in ledger group: {deny_err:#}"
+                            );
+                            return Ok(());
+                        }
+                    }
                 } else {
                     MeshSyncPayload::default()
                 };
@@ -1426,6 +1499,9 @@ struct PeerPunchState {
 /// Central peer connection pool and inbound connection acceptor for an `xlink` node.
 pub struct PeerPool {
     node_name: RwLock<String>,
+    node_secret_key: SecretKey,
+    state_dir: PathBuf,
+    default_ula_prefix: RwLock<Option<String>>,
     endpoint: Endpoint,
     direct_endpoint: Endpoint,
     direct_registry: Arc<DirectLinkRegistry>,
@@ -1437,6 +1513,7 @@ pub struct PeerPool {
     acl: Arc<RwLock<Arc<AclPolicy>>>,
     outbound_token: RwLock<Option<String>>,
     networks: RwLock<BTreeMap<String, OverlayNetworkConfig>>,
+    ledgers: RwLock<BTreeMap<String, GroupLedgerStore>>,
     ula_plan: RwLock<Arc<UlaPlan>>,
     events: DiagEventLog,
     slots: RwLock<HashMap<EndpointId, Arc<PeerSlot>>>,
@@ -1479,6 +1556,40 @@ impl PeerPool {
     #[allow(clippy::too_many_arguments)]
     pub fn new_with_networks(
         node_name: String,
+        bound: BoundXlinkEndpoint,
+        acl: AclPolicy,
+        outbound_token: Option<String>,
+        networks: BTreeMap<String, OverlayNetworkConfig>,
+        peer_configs: &BTreeMap<String, PeerConfig>,
+        configured_peers: BTreeMap<String, EndpointAddr>,
+        ula_plan: Arc<UlaPlan>,
+    ) -> Arc<Self> {
+        let ephemeral_sk = SecretKey::generate();
+        let ephemeral_dir = std::env::temp_dir().join(format!(
+            "xlink-pool-{}",
+            bound.endpoint.id().fmt_short()
+        ));
+        Self::new_with_governance(
+            node_name,
+            ephemeral_sk,
+            ephemeral_dir,
+            None,
+            bound,
+            acl,
+            outbound_token,
+            networks,
+            peer_configs,
+            configured_peers,
+            ula_plan,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_governance(
+        node_name: String,
+        node_secret_key: SecretKey,
+        state_dir: PathBuf,
+        default_ula_prefix: Option<String>,
         bound: BoundXlinkEndpoint,
         acl: AclPolicy,
         outbound_token: Option<String>,
@@ -1537,6 +1648,9 @@ impl PeerPool {
 
         let pool = Arc::new(Self {
             node_name: RwLock::new(node_name),
+            node_secret_key,
+            state_dir,
+            default_ula_prefix: RwLock::new(default_ula_prefix),
             endpoint: bound.endpoint,
             direct_endpoint: bound.direct_endpoint,
             direct_registry: bound.direct_registry,
@@ -1547,7 +1661,8 @@ impl PeerPool {
             ticket: bound.ticket,
             acl: Arc::new(RwLock::new(Arc::new(acl))),
             outbound_token: RwLock::new(outbound_token),
-            networks: RwLock::new(networks),
+            networks: RwLock::new(networks.clone()),
+            ledgers: RwLock::new(BTreeMap::new()),
             ula_plan: RwLock::new(ula_plan),
             events,
             slots: RwLock::new(slots),
@@ -1557,6 +1672,9 @@ impl PeerPool {
             discovered_members: RwLock::new(HashMap::new()),
             acceptor_tasks: StdMutex::new(Vec::new()),
         });
+
+        pool.sync_ledgers_for_networks(&networks);
+        pool.refresh_ula_plan();
 
         let acc1 = Self::spawn_inbound_acceptor(pool.clone(), pool.endpoint.clone(), false);
         let acc2 = Self::spawn_inbound_acceptor(pool.clone(), pool.direct_endpoint.clone(), true);
@@ -1648,6 +1766,8 @@ impl PeerPool {
         }
 
         *self.alias_to_id.write().expect("rwlock poisoned") = next_alias_to_id;
+        self.sync_ledgers_for_networks(&networks);
+        self.refresh_ula_plan();
 
         //清理已不在ACL白名单内的入站连接以及已删除网络组的动态发现缓存
         {
@@ -1756,14 +1876,496 @@ impl PeerPool {
         self.outbound_token.read().expect("rwlock poisoned").clone()
     }
 
-    ///查询发往指定对等节点的有效PSK密钥(优先取该节点所属Overlay网络组独立PSK，否则回退全局PSK)
+    pub fn network_token(&self, network_id: &str) -> Option<String> {
+        let nid = normalize_network_id(network_id);
+        self.networks
+            .read()
+            .expect("rwlock poisoned")
+            .get(&nid)
+            .and_then(|n| n.token.as_deref())
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| self.outbound_token())
+    }
+
+    ///查询发往指定对等节点的有效PSK密钥(优先取该节点所属Overlay网络组独立PSK，涵盖静态配置与动态入站/账本发现节点)
     pub fn outbound_token_for_peer(&self, peer_id: EndpointId) -> Option<String> {
-        if let Some(slot) = self.slots.read().expect("rwlock poisoned").get(&peer_id)
-            && let Some(ref ct) = slot.custom_token
+        if let Some(slot) = self.slots.read().expect("rwlock poisoned").get(&peer_id) {
+            if let Some(ref ct) = slot.custom_token {
+                return Some(ct.clone());
+            }
+            return self.network_token(&slot.network_id);
+        }
+        if let Some(meta) = self
+            .inbound_meta
+            .read()
+            .expect("rwlock poisoned")
+            .get(&peer_id)
         {
-            return Some(ct.clone());
+            return self.network_token(&meta.network_id);
+        }
+        if let Some(net_id) = self
+            .discovered_members
+            .read()
+            .expect("rwlock poisoned")
+            .iter()
+            .find_map(|((nid, pid), _)| (*pid == peer_id).then(|| nid.clone()))
+        {
+            return self.network_token(&net_id);
+        }
+        let peer_str = peer_id.to_string();
+        if let Some(net_id) = self
+            .ledgers
+            .read()
+            .expect("rwlock poisoned")
+            .iter()
+            .find_map(|(nid, store)| {
+                let in_ledger = store.vouchers.contains_key(&peer_str)
+                    || store
+                        .fold_state()
+                        .ok()
+                        .is_some_and(|st| st.active_members.contains_key(&peer_id));
+                in_ledger.then(|| nid.clone())
+            })
+        {
+            return self.network_token(&net_id);
         }
         self.outbound_token()
+    }
+
+    pub fn set_default_ula_prefix(&self, prefix: Option<String>) {
+        *self.default_ula_prefix.write().expect("rwlock poisoned") = prefix;
+        self.refresh_ula_plan();
+    }
+
+    pub fn is_ledger_network(&self, network_id: &str) -> bool {
+        let nid = normalize_network_id(network_id);
+        self.networks
+            .read()
+            .expect("rwlock poisoned")
+            .get(&nid)
+            .is_some_and(|n| n.governance == NetworkGovernanceMode::Ledger)
+    }
+
+    pub fn is_peer_revoked_in_network(&self, peer_id: EndpointId, network_id: &str) -> bool {
+        let nid = normalize_network_id(network_id);
+        let guard = self.ledgers.read().expect("rwlock poisoned");
+        let Some(store) = guard.get(&nid) else {
+            return false;
+        };
+        store
+            .fold_state()
+            .ok()
+            .is_some_and(|st| st.revoked_members.contains_key(&peer_id))
+    }
+
+    pub fn is_peer_revoked_anywhere(&self, peer_id: EndpointId) -> bool {
+        let net_ids: Vec<String> = {
+            let mut nids = Vec::new();
+            if let Some(slot) = self.slots.read().expect("rwlock poisoned").get(&peer_id) {
+                nids.push(slot.network_id.clone());
+            }
+            if let Some(meta) = self
+                .inbound_meta
+                .read()
+                .expect("rwlock poisoned")
+                .get(&peer_id)
+            {
+                if !nids.contains(&meta.network_id) {
+                    nids.push(meta.network_id.clone());
+                }
+            }
+            nids
+        };
+        if net_ids.is_empty() {
+            let guard = self.ledgers.read().expect("rwlock poisoned");
+            return !guard.is_empty()
+                && guard.values().any(|s| {
+                    s.fold_state()
+                        .ok()
+                        .is_some_and(|st| st.revoked_members.contains_key(&peer_id))
+                });
+        }
+        net_ids
+            .iter()
+            .all(|nid| self.is_peer_revoked_in_network(peer_id, nid))
+    }
+
+    ///同步磁盘与内存中的群主签名账本:对Ledger模式网络组自动加载已有账本或签发创世锚点
+    pub fn sync_ledgers_for_networks(&self, networks: &BTreeMap<String, OverlayNetworkConfig>) {
+        let my_alias = self.node_name.read().expect("rwlock poisoned").clone();
+        let my_ticket = self.ticket.encode().ok();
+        let slot_snapshot: Vec<(EndpointId, String, String, Option<String>)> = self
+            .slots
+            .read()
+            .expect("rwlock poisoned")
+            .values()
+            .map(|s| {
+                let addr = s.addr.read().expect("rwlock poisoned").clone();
+                let t = XlinkTicket::from_endpoint_addr(&addr).encode().ok();
+                (addr.id, s.network_id.clone(), s.alias.clone(), t)
+            })
+            .collect();
+
+        let mut guard = self.ledgers.write().expect("rwlock poisoned");
+        let valid_ids: HashSet<String> = networks
+            .iter()
+            .filter(|(_, n)| n.governance == NetworkGovernanceMode::Ledger)
+            .map(|(k, _)| normalize_network_id(k))
+            .collect();
+        guard.retain(|k, _| valid_ids.contains(k));
+
+        for (raw_id, ncfg) in networks {
+            if ncfg.governance != NetworkGovernanceMode::Ledger {
+                continue;
+            }
+            let nid = normalize_network_id(raw_id);
+            let disk_loaded = GroupLedgerStore::load_from_dir(&self.state_dir, &nid)
+                .ok()
+                .flatten();
+
+            if let Some(disk_store) = disk_loaded {
+                let replace = match guard.get(&nid) {
+                    None => true,
+                    Some(mem_store) => {
+                        mem_store.genesis.genesis_hash() != disk_store.genesis.genesis_hash()
+                            || ncfg
+                                .genesis_hash
+                                .as_deref()
+                                .is_some_and(|gh| gh == disk_store.genesis.genesis_hash() && gh != mem_store.genesis.genesis_hash())
+                    }
+                };
+                if replace {
+                    guard.insert(nid, disk_store);
+                } else if let Some(mem_store) = guard.get_mut(&nid) {
+                    for (oid, op) in disk_store.ops {
+                        mem_store.ops.entry(oid).or_insert(op);
+                    }
+                    for (vid, v) in disk_store.vouchers {
+                        mem_store.vouchers.entry(vid).or_insert(v);
+                    }
+                    for ig in disk_store.issued_grants {
+                        if !mem_store
+                            .issued_grants
+                            .iter()
+                            .any(|e| e.grant_id == ig.grant_id)
+                        {
+                            mem_store.issued_grants.push(ig);
+                        }
+                    }
+                }
+                continue;
+            }
+
+            if guard.contains_key(&nid) {
+                continue;
+            }
+
+            let init_members: Vec<(EndpointId, String, Option<String>)> = slot_snapshot
+                .iter()
+                .filter(|(_, snid, _, _)| snid == &nid)
+                .map(|(pid, _, alias, t)| (*pid, alias.clone(), t.clone()))
+                .collect();
+
+            if let Ok(fresh) = GroupLedgerStore::create_new(
+                &nid,
+                &ncfg.name,
+                ncfg.ula_subnet.clone(),
+                &my_alias,
+                my_ticket.clone(),
+                &self.node_secret_key,
+                &init_members,
+            ) {
+                let _ = fresh.save_to_dir(&self.state_dir);
+                guard.insert(nid, fresh);
+            }
+        }
+    }
+
+    ///双层入站流鉴权:在BLAKE3组PSK通过后，对签名账本组逐流核查吊销黑名单与入组签名通行证
+    pub fn authorize_incoming_group_stream(
+        &self,
+        remote_id: EndpointId,
+        network_id: &str,
+        command: StreamCommand,
+    ) -> std::result::Result<(), (OpenResponse, bool)> {
+        let nid = normalize_network_id(network_id);
+        let is_ledger = self
+            .networks
+            .read()
+            .expect("rwlock poisoned")
+            .get(&nid)
+            .is_some_and(|n| n.governance == NetworkGovernanceMode::Ledger);
+        if !is_ledger {
+            return Ok(());
+        }
+
+        let guard = self.ledgers.read().expect("rwlock poisoned");
+        let Some(store) = guard.get(&nid) else {
+            return Err((
+                OpenResponse::err(ResponseStatus::AclDenied, "网络组签名账本未初始化"),
+                false,
+            ));
+        };
+        let state = match store.fold_state() {
+            Ok(s) => s,
+            Err(e) => {
+                return Err((
+                    OpenResponse::err(ResponseStatus::AclDenied, format!("签名账本校验异常: {e}")),
+                    false,
+                ));
+            }
+        };
+
+        if state.revoked_members.contains_key(&remote_id) {
+            return Err((
+                OpenResponse::err(
+                    ResponseStatus::AclDenied,
+                    "该节点已被移出网络组并处于吊销名单中",
+                ),
+                true,
+            ));
+        }
+
+        let now = current_unix_secs();
+        if store.is_peer_authorized_for_data(remote_id, &state, now) {
+            return Ok(());
+        }
+
+        //允许新入组节点先发起MeshSync递交SignedJoinGrant离线签名通行证
+        if command == StreamCommand::MeshSync {
+            return Ok(());
+        }
+
+        Err((
+            OpenResponse::err(
+                ResponseStatus::AclDenied,
+                "未持有有效的群主或管理员签名入组通行证",
+            ),
+            false,
+        ))
+    }
+
+    ///基于当前有效成员(静态配置+活跃入站+签名账本成员)实时刷新UlaPlan，确保新入组立即可解析、被踢节点立即失效
+    pub fn refresh_ula_plan(&self) {
+        let networks = self.networks.read().expect("rwlock poisoned").clone();
+        let node_name = self.node_name.read().expect("rwlock poisoned").clone();
+        let default_prefix = self
+            .default_ula_prefix
+            .read()
+            .expect("rwlock poisoned")
+            .clone()
+            .or_else(|| {
+                Some(
+                    self.ula_plan
+                        .read()
+                        .expect("rwlock poisoned")
+                        .subnet_cidr
+                        .clone(),
+                )
+            });
+
+        let revoked_by_net: HashMap<String, HashSet<EndpointId>> = self
+            .ledgers
+            .read()
+            .expect("rwlock poisoned")
+            .iter()
+            .filter_map(|(nid, store)| {
+                store.fold_state().ok().map(|st| {
+                    let set: HashSet<EndpointId> = st.revoked_members.keys().copied().collect();
+                    (nid.clone(), set)
+                })
+            })
+            .collect();
+
+        let is_revoked = |nid: &str, pid: EndpointId| -> bool {
+            revoked_by_net
+                .get(nid)
+                .is_some_and(|set| set.contains(&pid))
+        };
+
+        let mut combined_peers: BTreeMap<String, EndpointAddr> = BTreeMap::new();
+        let mut combined_cfgs: BTreeMap<String, PeerConfig> = BTreeMap::new();
+
+        {
+            let slots = self.slots.read().expect("rwlock poisoned");
+            for slot in slots.values() {
+                let addr = slot.addr.read().expect("rwlock poisoned").clone();
+                if is_revoked(&slot.network_id, addr.id) {
+                    continue;
+                }
+                combined_peers.insert(slot.alias.clone(), addr);
+                combined_cfgs.insert(
+                    slot.alias.clone(),
+                    PeerConfig {
+                        network: Some(slot.network_id.clone()),
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+
+        {
+            let in_meta = self.inbound_meta.read().expect("rwlock poisoned");
+            for (pid, meta) in in_meta.iter() {
+                if *pid == self.endpoint.id() || is_revoked(&meta.network_id, *pid) {
+                    continue;
+                }
+                let alias_taken = combined_peers
+                    .keys()
+                    .any(|k| k.eq_ignore_ascii_case(&meta.node_name));
+                if !alias_taken {
+                    combined_peers.insert(meta.node_name.clone(), EndpointAddr::new(*pid));
+                    combined_cfgs.insert(
+                        meta.node_name.clone(),
+                        PeerConfig {
+                            network: Some(meta.network_id.clone()),
+                            ..Default::default()
+                        },
+                    );
+                }
+            }
+        }
+
+        {
+            let ledgers = self.ledgers.read().expect("rwlock poisoned");
+            for (nid, store) in ledgers.iter() {
+                let Ok(st) = store.fold_state() else {
+                    continue;
+                };
+                for (pid, entry) in st.active_members {
+                    if pid == self.endpoint.id() || st.revoked_members.contains_key(&pid) {
+                        continue;
+                    }
+                    let alias_taken = combined_peers
+                        .keys()
+                        .any(|k| k.eq_ignore_ascii_case(&entry.alias));
+                    if !alias_taken {
+                        combined_peers.insert(entry.alias.clone(), EndpointAddr::new(pid));
+                        combined_cfgs.insert(
+                            entry.alias.clone(),
+                            PeerConfig {
+                                network: Some(nid.clone()),
+                                ..Default::default()
+                            },
+                        );
+                    }
+                }
+            }
+        }
+
+        {
+            let disc = self.discovered_members.read().expect("rwlock poisoned");
+            for ((nid, pid), meta) in disc.iter() {
+                if *pid == self.endpoint.id() || is_revoked(nid, *pid) {
+                    continue;
+                }
+                let alias_taken = combined_peers
+                    .keys()
+                    .any(|k| k.eq_ignore_ascii_case(&meta.alias));
+                if !alias_taken {
+                    combined_peers.insert(meta.alias.clone(), EndpointAddr::new(*pid));
+                    combined_cfgs.insert(
+                        meta.alias.clone(),
+                        PeerConfig {
+                            network: Some(nid.clone()),
+                            ..Default::default()
+                        },
+                    );
+                }
+            }
+        }
+
+        if let Ok(next_plan) = UlaPlan::build_multi_network(
+            self.endpoint.id(),
+            &node_name,
+            default_prefix.as_deref(),
+            &networks,
+            &combined_peers,
+            &combined_cfgs,
+        ) {
+            *self.ula_plan.write().expect("rwlock poisoned") = Arc::new(next_plan);
+        }
+    }
+
+    ///立即掐断被踢节点的所有活跃QUIC多路复用连接、物理打洞句柄、动态发现缓存与ULA解析项
+    pub fn evict_revoked_peers(&self, network_id: &str, revoked_ids: &[EndpointId]) {
+        if revoked_ids.is_empty() {
+            return;
+        }
+        let nid = normalize_network_id(network_id);
+        let mut to_close: Vec<Arc<ConnectionMux>> = Vec::new();
+        let mut slot_locks_to_clear: Vec<Arc<Mutex<Option<Arc<ConnectionMux>>>>> = Vec::new();
+
+        for &pid in revoked_ids {
+            let remove_inbound = self
+                .inbound_meta
+                .read()
+                .expect("rwlock poisoned")
+                .get(&pid)
+                .is_none_or(|m| m.network_id == nid);
+            if remove_inbound {
+                self.inbound_meta
+                    .write()
+                    .expect("rwlock poisoned")
+                    .remove(&pid);
+                if let Some(mux) = self
+                    .inbound_muxes
+                    .write()
+                    .expect("rwlock poisoned")
+                    .remove(&pid)
+                {
+                    mux.conn().close(403u32.into(), b"revoked from group");
+                    to_close.push(mux);
+                }
+            }
+
+            self.discovered_members
+                .write()
+                .expect("rwlock poisoned")
+                .remove(&(nid.clone(), pid));
+
+            let removed_slot = {
+                let mut slots = self.slots.write().expect("rwlock poisoned");
+                if slots.get(&pid).is_some_and(|s| s.network_id == nid) {
+                    slots.remove(&pid)
+                } else {
+                    None
+                }
+            };
+            if let Some(slot) = removed_slot {
+                self.alias_to_id
+                    .write()
+                    .expect("rwlock poisoned")
+                    .remove(&slot.alias.to_ascii_lowercase());
+                if let Ok(mut g) = slot.mux_lock.try_lock() {
+                    if let Some(mux) = g.take() {
+                        mux.conn().close(403u32.into(), b"revoked from group");
+                        to_close.push(mux);
+                    }
+                } else {
+                    slot_locks_to_clear.push(slot.mux_lock.clone());
+                }
+                self.direct_registry.remove_peer_links(pid);
+            }
+        }
+
+        self.refresh_ula_plan();
+
+        if !to_close.is_empty() || !slot_locks_to_clear.is_empty() {
+            tokio::spawn(async move {
+                for lock in slot_locks_to_clear {
+                    if let Some(mux) = lock.lock().await.take() {
+                        mux.conn().close(403u32.into(), b"revoked from group");
+                        mux.shutdown().await;
+                    }
+                }
+                for mux in to_close {
+                    mux.shutdown().await;
+                }
+            });
+        }
     }
 
     pub fn ula_plan(&self) -> Arc<UlaPlan> {
@@ -1817,6 +2419,7 @@ impl PeerPool {
         let in_meta = self.inbound_meta.read().expect("rwlock poisoned");
         for (in_id, meta) in in_meta.iter() {
             if meta.network_id == nid
+                && !self.is_peer_revoked_in_network(*in_id, &nid)
                 && !members.iter().any(|m| m.peer_id == in_id.to_string())
                 && inbound_guard.get(in_id).is_some_and(|m| m.is_alive())
             {
@@ -1828,6 +2431,41 @@ impl PeerPool {
                 });
             }
         }
+        drop(in_meta);
+        drop(inbound_guard);
+
+        let mut genesis = None;
+        let mut gov_ops = Vec::new();
+        let mut join_voucher = None;
+        let mut known_vouchers = Vec::new();
+
+        if self.is_ledger_network(&nid)
+            && let Some(store) = self.ledgers.read().expect("rwlock poisoned").get(&nid)
+        {
+            genesis = Some(store.genesis.clone());
+            gov_ops = store.ops.values().cloned().collect();
+            let my_id_str = self.endpoint.id().to_string();
+            join_voucher = store.vouchers.get(&my_id_str).cloned();
+            known_vouchers = store
+                .vouchers
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            if let Ok(st) = store.fold_state() {
+                for (pid, entry) in st.active_members {
+                    if pid != self.endpoint.id()
+                        && !members.iter().any(|m| m.peer_id == pid.to_string())
+                    {
+                        members.push(MeshMemberBrief {
+                            alias: entry.alias,
+                            peer_id: pid.to_string(),
+                            ticket: entry.ticket_hint,
+                            connected: false,
+                        });
+                    }
+                }
+            }
+        }
 
         MeshSyncPayload {
             node_id: self.endpoint.id().to_string(),
@@ -1836,7 +2474,141 @@ impl PeerPool {
             network_name: net_name,
             ticket: self.ticket.encode().ok(),
             members,
+            genesis,
+            gov_ops,
+            join_voucher,
+            known_vouchers,
         }
+    }
+
+    ///处理对端MeshSync携带的CRDT治理操作与入组签名通行证，执行自动转正落账与踢人清退
+    fn apply_incoming_ledger_sync(
+        &self,
+        remote_id: EndpointId,
+        effective_net: &str,
+        incoming: &MeshSyncPayload,
+    ) -> Result<(bool, Vec<EndpointId>)> {
+        let nid = normalize_network_id(effective_net);
+        if !self.is_ledger_network(&nid) {
+            return Ok((false, Vec::new()));
+        }
+
+        let now = current_unix_secs();
+        let remote_clean_name = if incoming.node_name.trim().is_empty() {
+            format!("peer-{}", remote_id.fmt_short())
+        } else {
+            incoming.node_name.trim().to_string()
+        };
+
+        let mut ledger_changed = false;
+        let mut to_evict = Vec::new();
+        let mut unauthorized_reason: Option<String> = None;
+
+        {
+            let mut guard = self.ledgers.write().expect("rwlock poisoned");
+            let Some(store) = guard.get_mut(&nid) else {
+                bail!("本地网络组 [{nid}] 签名账本尚未就绪");
+            };
+
+            let outcome = store.merge_remote(
+                incoming.genesis.as_ref(),
+                &incoming.gov_ops,
+                &incoming.known_vouchers,
+                incoming.join_voucher.as_ref().map(|g| (remote_id, g)),
+                now,
+            )?;
+
+            if outcome.ops_added > 0 || outcome.vouchers_added > 0 {
+                ledger_changed = true;
+            }
+            to_evict.extend(outcome.newly_revoked);
+
+            let cur_state = outcome.state;
+            if cur_state.revoked_members.contains_key(&remote_id) {
+                if !to_evict.contains(&remote_id) {
+                    to_evict.push(remote_id);
+                }
+                unauthorized_reason = Some("对端节点处于网络组吊销名单中".to_string());
+            } else if !store.is_peer_authorized_for_data(remote_id, &cur_state, now) {
+                unauthorized_reason =
+                    Some("对端节点未持有有效的群主或管理员签名入组通行证".to_string());
+            } else {
+                //若本机为群主或管理员，自动将已验签通过的voucher新节点签发转正为正式Member操作
+                let my_role = cur_state.role_of(self.endpoint.id());
+                if my_role.is_some_and(GroupRole::can_invite) {
+                    let pending_vouchers: Vec<(EndpointId, SignedJoinGrant)> = store
+                        .vouchers
+                        .iter()
+                        .filter_map(|(pid_str, grant)| {
+                            pid_str.parse::<EndpointId>().ok().and_then(|pid| {
+                                (!cur_state.active_members.contains_key(&pid)
+                                    && !cur_state.revoked_members.contains_key(&pid)
+                                    && grant.verify_for_peer(pid, &cur_state, now).is_ok())
+                                .then(|| (pid, grant.clone()))
+                            })
+                        })
+                        .collect();
+
+                    for (v_pid, grant) in pending_vouchers {
+                        let alias_for_op = grant
+                            .assigned_alias
+                            .clone()
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| {
+                                if v_pid == remote_id {
+                                    remote_clean_name.clone()
+                                } else {
+                                    format!("peer-{}", v_pid.fmt_short())
+                                }
+                            });
+                        let hint = if v_pid == remote_id {
+                            incoming.ticket.clone()
+                        } else {
+                            None
+                        };
+                        if store
+                            .append_signed_action(
+                                &self.node_secret_key,
+                                GovAction::SetMemberRole {
+                                    target: v_pid,
+                                    alias: alias_for_op,
+                                    role: GroupRole::Member,
+                                    ticket_hint: hint,
+                                },
+                            )
+                            .is_ok()
+                        {
+                            store.vouchers.remove(&v_pid.to_string());
+                            ledger_changed = true;
+                        }
+                    }
+                }
+            }
+
+            if ledger_changed {
+                let _ = store.save_to_dir(&self.state_dir);
+            }
+        }
+
+        if !to_evict.is_empty() {
+            self.evict_revoked_peers(&nid, &to_evict);
+        }
+
+        if let Some(reason) = unauthorized_reason {
+            self.events.push(
+                "warn",
+                "ledger_acl",
+                format!(
+                    "拒绝节点 {} 加入账本托管组 [{}]: {}",
+                    remote_id.fmt_short(),
+                    nid,
+                    reason
+                ),
+            );
+            bail!("{reason}");
+        }
+
+        Ok((ledger_changed, to_evict))
     }
 
     pub fn ingest_mesh_sync_and_build_reply(
@@ -1844,7 +2616,7 @@ impl PeerPool {
         remote_id: EndpointId,
         authenticated_net_id: &str,
         incoming: MeshSyncPayload,
-    ) -> MeshSyncPayload {
+    ) -> Result<MeshSyncPayload> {
         let has_incoming_net = !incoming.network_id.trim().is_empty()
             && self
                 .networks
@@ -1857,61 +2629,89 @@ impl PeerPool {
             normalize_network_id(authenticated_net_id)
         };
 
+        let (ledger_changed, _) =
+            self.apply_incoming_ledger_sync(remote_id, &effective_net, &incoming)?;
+
         let inbound_changed = self.record_remote_mesh_payload(remote_id, &effective_net, incoming);
+        if inbound_changed || ledger_changed {
+            self.refresh_ula_plan();
+        }
         let reply = self.build_local_mesh_payload(&effective_net);
 
-        //星型拓扑实时收敛:当有新入站成员首次注册或变更元数据且不在静态slots中时，向同网络组其余已连入节点主动广播一次最新成员表
+        //星型拓扑与CRDT账本实时收敛:新入站成员变更或收到新签名治理操作时，向同网络组所有其他在线节点异步扩散
         let is_unconfigured_inbound = !self
             .slots
             .read()
             .expect("rwlock poisoned")
             .contains_key(&remote_id);
-        if inbound_changed && is_unconfigured_inbound {
-            self.fanout_mesh_update_to_group(&effective_net, remote_id, reply.clone());
+        if ledger_changed || (inbound_changed && is_unconfigured_inbound) {
+            self.fanout_mesh_update_to_group(&effective_net, Some(remote_id), reply.clone());
         }
 
-        reply
+        Ok(reply)
+    }
+
+    fn process_outbound_mesh_sync_reply(
+        self: &Arc<Self>,
+        remote_id: EndpointId,
+        net_id: &str,
+        reply: MeshSyncPayload,
+    ) {
+        let Ok((ledger_changed, _)) = self.apply_incoming_ledger_sync(remote_id, net_id, &reply)
+        else {
+            return;
+        };
+        let inbound_changed = self.record_remote_mesh_payload(remote_id, net_id, reply);
+        if ledger_changed || inbound_changed {
+            self.refresh_ula_plan();
+        }
+        if ledger_changed {
+            let next_payload = self.build_local_mesh_payload(net_id);
+            self.fanout_mesh_update_to_group(net_id, Some(remote_id), next_payload);
+        }
     }
 
     fn fanout_mesh_update_to_group(
         self: &Arc<Self>,
         net_id: &str,
-        exclude_peer: EndpointId,
+        exclude_peer: Option<EndpointId>,
         payload: MeshSyncPayload,
     ) {
-        let group_token = self
-            .networks
-            .read()
-            .expect("rwlock poisoned")
-            .get(net_id)
-            .and_then(|n| n.token.clone())
-            .filter(|t| !t.trim().is_empty())
-            .or_else(|| self.outbound_token());
+        let group_token = self.network_token(net_id);
 
-        let mut targets: Vec<(EndpointId, Arc<ConnectionMux>)> = Vec::new();
+        let mut inbound_targets: Vec<(EndpointId, Arc<ConnectionMux>)> = Vec::new();
+        let mut scheduled_ids: HashSet<EndpointId> = HashSet::new();
         {
             let in_meta = self.inbound_meta.read().expect("rwlock poisoned");
             let in_muxes = self.inbound_muxes.read().expect("rwlock poisoned");
+            let slots = self.slots.read().expect("rwlock poisoned");
             for (pid, mux) in in_muxes.iter() {
-                if *pid == exclude_peer || !mux.is_alive() {
+                if exclude_peer == Some(*pid) || !mux.is_alive() {
                     continue;
                 }
-                let in_same_net = in_meta
-                    .get(pid)
-                    .is_some_and(|m| m.network_id == net_id)
-                    || self
-                        .slots
-                        .read()
-                        .expect("rwlock poisoned")
-                        .get(pid)
-                        .is_some_and(|s| s.network_id == net_id);
+                let in_same_net = in_meta.get(pid).is_some_and(|m| m.network_id == net_id)
+                    || slots.get(pid).is_some_and(|s| s.network_id == net_id);
                 if in_same_net {
-                    targets.push((*pid, mux.clone()));
+                    scheduled_ids.insert(*pid);
+                    inbound_targets.push((*pid, mux.clone()));
                 }
             }
         }
 
-        for (pid, mux) in targets {
+        let outbound_slots: Vec<(EndpointId, Arc<PeerSlot>)> = self
+            .slots
+            .read()
+            .expect("rwlock poisoned")
+            .iter()
+            .filter(|(pid, slot)| {
+                exclude_peer != Some(**pid)
+                    && !scheduled_ids.contains(*pid)
+                    && slot.network_id == net_id
+            })
+            .map(|(pid, slot)| (*pid, slot.clone()))
+            .collect();
+
+        for (pid, mux) in inbound_targets {
             let pool_c = self.clone();
             let pay_c = payload.clone();
             let tok_c = group_token.clone();
@@ -1923,7 +2723,31 @@ impl PeerPool {
                 )
                 .await
                 {
-                    pool_c.record_remote_mesh_payload(pid, &nid_c, rep);
+                    pool_c.process_outbound_mesh_sync_reply(pid, &nid_c, rep);
+                }
+            });
+        }
+
+        for (pid, slot) in outbound_slots {
+            let pool_c = self.clone();
+            let pay_c = payload.clone();
+            let tok_c = group_token.clone();
+            let nid_c = net_id.to_string();
+            tokio::spawn(async move {
+                let maybe_mux = slot
+                    .mux_lock
+                    .lock()
+                    .await
+                    .clone()
+                    .filter(|m| m.is_alive());
+                if let Some(mux) = maybe_mux
+                    && let Ok(Ok(rep)) = tokio::time::timeout(
+                        Duration::from_secs(3),
+                        mux.exchange_mesh_sync(&pay_c, tok_c.as_deref()),
+                    )
+                    .await
+                {
+                    pool_c.process_outbound_mesh_sync_reply(pid, &nid_c, rep);
                 }
             });
         }
@@ -1970,6 +2794,9 @@ impl PeerPool {
             let Ok(parsed_id) = m.peer_id.parse::<EndpointId>() else {
                 continue;
             };
+            if self.is_peer_revoked_in_network(parsed_id, effective_net) {
+                continue;
+            }
             disc.insert(
                 (effective_net.to_string(), parsed_id),
                 DiscoveredPeerMeta {
@@ -2010,7 +2837,7 @@ impl PeerPool {
             )
             .await
             {
-                self.record_remote_mesh_payload(peer_id, &net_id, reply);
+                self.process_outbound_mesh_sync_reply(peer_id, &net_id, reply);
             }
         }
     }
@@ -2022,7 +2849,14 @@ impl PeerPool {
             .expect("rwlock poisoned")
             .get(&peer_id)
             .map(|s| s.network_id.clone())
-            .unwrap_or_else(|| DEFAULT_NETWORK_ID.to_string());
+            .unwrap_or_else(|| {
+                self.inbound_meta
+                    .read()
+                    .expect("rwlock poisoned")
+                    .get(&peer_id)
+                    .map(|m| m.network_id.clone())
+                    .unwrap_or_else(|| DEFAULT_NETWORK_ID.to_string())
+            });
         let token = self.outbound_token_for_peer(peer_id);
         let payload = self.build_local_mesh_payload(&net_id);
         let pool_c = self.clone();
@@ -2034,7 +2868,7 @@ impl PeerPool {
             )
             .await
             {
-                pool_c.record_remote_mesh_payload(peer_id, &net_id, reply);
+                pool_c.process_outbound_mesh_sync_reply(peer_id, &net_id, reply);
             }
         });
     }
@@ -2049,6 +2883,98 @@ impl PeerPool {
             ),
         );
         *self.physical_nic.write().expect("rwlock poisoned") = next;
+    }
+
+    ///解析<alias>.xlink或<alias>.<net>.xlink虚拟域名(涵盖静态配置、动态入站连接及MeshSync/签名账本发现的同组成员)
+    pub fn resolve_xlink_domain_peer(&self, raw_host: &str) -> Result<EndpointId> {
+        let plan = self.ula_plan();
+        if let Some(v6) = plan.resolve_domain(raw_host)
+            && let Some(entry) = plan.by_ip.get(&v6)
+        {
+            if self.is_peer_revoked_in_network(entry.peer_id, &entry.network_id) {
+                bail!("目标节点 {} 已被移出网络组并吊销访问权限", entry.alias);
+            }
+            self.ensure_dynamic_peer_slot(entry.peer_id, &entry.alias, &entry.network_id);
+            return Ok(entry.peer_id);
+        }
+        let id = self.resolve_or_register_peer(raw_host)?;
+        if self.is_peer_revoked_anywhere(id) {
+            bail!("目标节点已被移出网络组并吊销访问权限");
+        }
+        Ok(id)
+    }
+
+    fn find_dynamic_peer_hint(&self, peer_id: EndpointId) -> Option<(String, String)> {
+        if let Some(m) = self
+            .inbound_meta
+            .read()
+            .expect("rwlock poisoned")
+            .get(&peer_id)
+        {
+            return Some((m.network_id.clone(), m.node_name.clone()));
+        }
+        if let Some(((nid, _), d)) = self
+            .discovered_members
+            .read()
+            .expect("rwlock poisoned")
+            .iter()
+            .find(|((_, pid), _)| *pid == peer_id)
+        {
+            return Some((nid.clone(), d.alias.clone()));
+        }
+        self.ledgers
+            .read()
+            .expect("rwlock poisoned")
+            .iter()
+            .find_map(|(nid, store)| {
+                store.fold_state().ok().and_then(|st| {
+                    st.active_members
+                        .get(&peer_id)
+                        .map(|e| (nid.clone(), e.alias.clone()))
+                })
+            })
+    }
+
+    fn ensure_dynamic_peer_slot(&self, peer_id: EndpointId, alias_hint: &str, network_id: &str) {
+        let nid = normalize_network_id(network_id);
+        let ticket_str = self
+            .inbound_meta
+            .read()
+            .expect("rwlock poisoned")
+            .get(&peer_id)
+            .and_then(|m| m.ticket.clone())
+            .or_else(|| {
+                self.discovered_members
+                    .read()
+                    .expect("rwlock poisoned")
+                    .get(&(nid.clone(), peer_id))
+                    .and_then(|d| d.ticket.clone())
+            })
+            .or_else(|| {
+                self.ledgers
+                    .read()
+                    .expect("rwlock poisoned")
+                    .get(&nid)
+                    .and_then(|s| s.fold_state().ok())
+                    .and_then(|st| st.active_members.get(&peer_id).and_then(|e| e.ticket_hint.clone()))
+            });
+
+        let addr = ticket_str
+            .as_deref()
+            .and_then(|t| XlinkTicket::decode(t).ok())
+            .and_then(|t| t.to_endpoint_addr().ok())
+            .unwrap_or_else(|| EndpointAddr::new(peer_id));
+        let custom_token = self
+            .networks
+            .read()
+            .expect("rwlock poisoned")
+            .get(&nid)
+            .and_then(|n| n.token.as_deref())
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(ToString::to_string);
+
+        self.register_peer_in_network(alias_hint.to_string(), addr, nid, custom_token);
     }
 
     /// Resolves a peer alias (`office-mac`), raw `EndpointId`, or `xlk1:...` ticket into an `EndpointId`,
@@ -2076,6 +3002,57 @@ impl PeerPool {
             return Ok(id);
         }
 
+        let candidate_alias = stripped
+            .rsplit_once('.')
+            .map(|(a, _)| a)
+            .unwrap_or(stripped);
+        if let Some((pid, nid, alias)) = self
+            .inbound_meta
+            .read()
+            .expect("rwlock poisoned")
+            .iter()
+            .find_map(|(pid, m)| {
+                m.node_name
+                    .eq_ignore_ascii_case(candidate_alias)
+                    .then(|| (*pid, m.network_id.clone(), m.node_name.clone()))
+            })
+        {
+            self.ensure_dynamic_peer_slot(pid, &alias, &nid);
+            return Ok(pid);
+        }
+        if let Some((pid, nid, alias)) = self
+            .discovered_members
+            .read()
+            .expect("rwlock poisoned")
+            .iter()
+            .find_map(|((nid, pid), d)| {
+                d.alias
+                    .eq_ignore_ascii_case(candidate_alias)
+                    .then(|| (*pid, nid.clone(), d.alias.clone()))
+            })
+        {
+            self.ensure_dynamic_peer_slot(pid, &alias, &nid);
+            return Ok(pid);
+        }
+        if let Some((pid, nid, alias)) = self
+            .ledgers
+            .read()
+            .expect("rwlock poisoned")
+            .iter()
+            .find_map(|(nid, store)| {
+                store.fold_state().ok().and_then(|st| {
+                    st.active_members.values().find_map(|e| {
+                        (e.peer_id != self.endpoint.id()
+                            && e.alias.eq_ignore_ascii_case(candidate_alias))
+                        .then(|| (e.peer_id, nid.clone(), e.alias.clone()))
+                    })
+                })
+            })
+        {
+            self.ensure_dynamic_peer_slot(pid, &alias, &nid);
+            return Ok(pid);
+        }
+
         if trimmed.starts_with("xlk1:") {
             let addr = XlinkTicket::decode(trimmed)?.to_endpoint_addr()?;
             let id = addr.id;
@@ -2086,11 +3063,25 @@ impl PeerPool {
         let id: EndpointId = trimmed
             .parse()
             .with_context(|| format!("Unknown peer alias or invalid EndpointId '{trimmed}'"))?;
-        self.register_peer(id.fmt_short().to_string(), EndpointAddr::new(id));
+        if let Some((nid, alias)) = self.find_dynamic_peer_hint(id) {
+            self.ensure_dynamic_peer_slot(id, &alias, &nid);
+        } else {
+            self.register_peer(id.fmt_short().to_string(), EndpointAddr::new(id));
+        }
         Ok(id)
     }
 
     pub fn register_peer(&self, alias: String, addr: EndpointAddr) {
+        self.register_peer_in_network(alias, addr, DEFAULT_NETWORK_ID.to_string(), None);
+    }
+
+    fn register_peer_in_network(
+        &self,
+        alias: String,
+        addr: EndpointAddr,
+        network_id: String,
+        custom_token: Option<String>,
+    ) {
         let id = addr.id;
         self.alias_to_id
             .write()
@@ -2109,8 +3100,8 @@ impl PeerPool {
                 id,
                 Arc::new(PeerSlot {
                     alias,
-                    network_id: DEFAULT_NETWORK_ID.to_string(),
-                    custom_token: None,
+                    network_id,
+                    custom_token,
                     forward_count: 0,
                     route_count: 0,
                     addr: RwLock::new(addr),
@@ -2123,13 +3114,30 @@ impl PeerPool {
     /// Singleflight connection acquisition: returns an alive `ConnectionMux` or establishes a new
     /// P2P QUIC connection while coalescing concurrent callers for the same peer.
     pub async fn get_or_connect(self: &Arc<Self>, peer_id: EndpointId) -> Result<Arc<ConnectionMux>> {
+        if self.is_peer_revoked_anywhere(peer_id) {
+            bail!("目标节点 {} 已被移出网络组并处于吊销名单中", peer_id.fmt_short());
+        }
         let slot = {
-            let slots = self.slots.read().expect("rwlock poisoned");
-            slots.get(&peer_id).cloned()
+            let existing = self
+                .slots
+                .read()
+                .expect("rwlock poisoned")
+                .get(&peer_id)
+                .cloned();
+            if let Some(ref s) = existing
+                && s.addr.read().expect("rwlock poisoned").addrs.is_empty()
+            {
+                self.ensure_dynamic_peer_slot(peer_id, &s.alias, &s.network_id);
+            }
+            existing
         }
         .unwrap_or_else(|| {
-            let addr = EndpointAddr::new(peer_id);
-            self.register_peer(peer_id.fmt_short().to_string(), addr);
+            if let Some((nid, alias)) = self.find_dynamic_peer_hint(peer_id) {
+                self.ensure_dynamic_peer_slot(peer_id, &alias, &nid);
+            } else {
+                let addr = EndpointAddr::new(peer_id);
+                self.register_peer(peer_id.fmt_short().to_string(), addr);
+            }
             self.slots
                 .read()
                 .expect("rwlock poisoned")
@@ -2137,6 +3145,13 @@ impl PeerPool {
                 .cloned()
                 .expect("just registered peer slot")
         });
+        if self.is_peer_revoked_in_network(peer_id, &slot.network_id) {
+            bail!(
+                "目标节点 {} 已被移出网络组 [{}] 并吊销访问权限",
+                slot.alias,
+                slot.network_id
+            );
+        }
 
         //快速无锁路径:若inbound_muxes中已存在活跃的物理直连Mux，直接返回
         let inbound_candidate = self
@@ -2218,9 +3233,46 @@ impl PeerPool {
             ),
         );
 
-        *guard = Some(mux.clone());
-        drop(guard);
-        self.spawn_background_mesh_sync(peer_id, mux.clone());
+        if self.is_ledger_network(&slot.network_id) {
+            let token = self.outbound_token_for_peer(peer_id);
+            let payload = self.build_local_mesh_payload(&slot.network_id);
+            match tokio::time::timeout(
+                Duration::from_secs(4),
+                mux.exchange_mesh_sync(&payload, token.as_deref()),
+            )
+            .await
+            {
+                Ok(Ok(reply)) => {
+                    if let Err(e) =
+                        self.apply_incoming_ledger_sync(peer_id, &slot.network_id, &reply)
+                    {
+                        mux.shutdown().await;
+                        return Err(e);
+                    }
+                    let inbound_changed =
+                        self.record_remote_mesh_payload(peer_id, &slot.network_id, reply);
+                    if inbound_changed {
+                        self.refresh_ula_plan();
+                    }
+                }
+                Ok(Err(sync_err)) => {
+                    mux.shutdown().await;
+                    return Err(sync_err).with_context(|| {
+                        format!("节点 {} 签名账本入组鉴权握手被对端拒绝", slot.alias)
+                    });
+                }
+                Err(_) => {
+                    mux.shutdown().await;
+                    bail!("节点 {} 签名账本入组鉴权握手超时", slot.alias);
+                }
+            }
+            *guard = Some(mux.clone());
+            drop(guard);
+        } else {
+            *guard = Some(mux.clone());
+            drop(guard);
+            self.spawn_background_mesh_sync(peer_id, mux.clone());
+        }
         if mux.is_relay_path() {
             self.maybe_spawn_direct_upgrade(peer_id, mux.clone());
         }
@@ -2521,6 +3573,406 @@ impl PeerPool {
         Ok((Some(direct_mux), false))
     }
 
+    ///解析群组治理操作指定的目标对等节点(支持别名、EndpointId或xlk1:凭证)
+    fn resolve_governance_target_peer(
+        &self,
+        network_id: &str,
+        target_peer: &str,
+    ) -> Result<(EndpointId, String, Option<String>)> {
+        let trimmed = target_peer.trim();
+        let nid = normalize_network_id(network_id);
+
+        if trimmed.starts_with("xlk1:") {
+            let decoded = XlinkTicket::decode(trimmed)?;
+            let addr = decoded.to_endpoint_addr()?;
+            return Ok((
+                addr.id,
+                format!("peer-{}", addr.id.fmt_short()),
+                Some(trimmed.to_string()),
+            ));
+        }
+
+        if let Ok(parsed_id) = trimmed.parse::<EndpointId>() {
+            if let Some(slot) = self.slots.read().expect("rwlock poisoned").get(&parsed_id) {
+                let addr = slot.addr.read().expect("rwlock poisoned").clone();
+                let t = XlinkTicket::from_endpoint_addr(&addr).encode().ok();
+                return Ok((parsed_id, slot.alias.clone(), t));
+            }
+            if let Some(meta) = self
+                .inbound_meta
+                .read()
+                .expect("rwlock poisoned")
+                .get(&parsed_id)
+            {
+                return Ok((parsed_id, meta.node_name.clone(), meta.ticket.clone()));
+            }
+            if let Some(d) = self
+                .discovered_members
+                .read()
+                .expect("rwlock poisoned")
+                .get(&(nid.clone(), parsed_id))
+            {
+                return Ok((parsed_id, d.alias.clone(), d.ticket.clone()));
+            }
+            if let Some(entry) = self
+                .ledgers
+                .read()
+                .expect("rwlock poisoned")
+                .get(&nid)
+                .and_then(|s| s.fold_state().ok())
+                .and_then(|st| st.active_members.get(&parsed_id).cloned())
+            {
+                return Ok((parsed_id, entry.alias, entry.ticket_hint));
+            }
+            return Ok((parsed_id, format!("peer-{}", parsed_id.fmt_short()), None));
+        }
+
+        let lower = trimmed.to_ascii_lowercase();
+        let clean = lower.strip_suffix(".xlink").unwrap_or(&lower);
+        if let Some(&pid) = self.alias_to_id.read().expect("rwlock poisoned").get(clean)
+            && let Some(slot) = self.slots.read().expect("rwlock poisoned").get(&pid)
+        {
+            let addr = slot.addr.read().expect("rwlock poisoned").clone();
+            let t = XlinkTicket::from_endpoint_addr(&addr).encode().ok();
+            return Ok((pid, slot.alias.clone(), t));
+        }
+        if let Some((pid, meta)) = self
+            .inbound_meta
+            .read()
+            .expect("rwlock poisoned")
+            .iter()
+            .find(|(_, m)| m.network_id == nid && m.node_name.eq_ignore_ascii_case(clean))
+        {
+            return Ok((*pid, meta.node_name.clone(), meta.ticket.clone()));
+        }
+        if let Some(((_, pid), d)) = self
+            .discovered_members
+            .read()
+            .expect("rwlock poisoned")
+            .iter()
+            .find(|((dnid, _), d)| dnid == &nid && d.alias.eq_ignore_ascii_case(clean))
+        {
+            return Ok((*pid, d.alias.clone(), d.ticket.clone()));
+        }
+        if let Some(entry) = self
+            .ledgers
+            .read()
+            .expect("rwlock poisoned")
+            .get(&nid)
+            .and_then(|s| s.fold_state().ok())
+            .and_then(|st| {
+                st.active_members
+                    .values()
+                    .find(|e| e.alias.eq_ignore_ascii_case(clean))
+                    .cloned()
+            })
+        {
+            return Ok((entry.peer_id, entry.alias, entry.ticket_hint));
+        }
+
+        bail!("未在网络组 [{nid}] 中找到目标节点 '{trimmed}'")
+    }
+
+    ///签发网络组入组邀请码:PSK组生成xlknet1:，签名账本组由群主或管理员签发含多引导节点与离线通行证的xlknet2:
+    pub fn export_group_invite(
+        &self,
+        cfg: &XlinkConfig,
+        network_id: &str,
+        bound_peer: Option<&str>,
+        assigned_alias: Option<String>,
+        ttl_secs: Option<u64>,
+    ) -> Result<String> {
+        let nid = normalize_network_id(network_id);
+        let eff_nets = cfg.effective_networks();
+        let net = eff_nets
+            .get(&nid)
+            .ok_or_else(|| anyhow!("未找到Overlay网络组 '{nid}'"))?;
+        let token = cfg
+            .effective_token_for_network(&nid)
+            .filter(|t| !t.trim().is_empty())
+            .ok_or_else(|| anyhow!("该网络组未配置有效密钥，无法生成邀请码"))?;
+
+        let my_ticket = self.ticket.encode()?;
+        let my_alias = self.node_name.read().expect("rwlock poisoned").clone();
+
+        if net.governance == NetworkGovernanceMode::Psk {
+            return OverlayInviteTicket {
+                network_id: nid,
+                network_name: net.name.clone(),
+                ula_subnet: net.ula_subnet.clone(),
+                token: Some(token),
+                bootstrap_alias: my_alias,
+                bootstrap_ticket: my_ticket,
+            }
+            .encode();
+        }
+
+        let bound_peer_id = match bound_peer.map(str::trim).filter(|s| !s.is_empty()) {
+            None => None,
+            Some(raw) if raw.starts_with("xlk1:") => {
+                Some(XlinkTicket::decode(raw)?.to_endpoint_addr()?.id)
+            }
+            Some(raw) => Some(
+                raw.parse::<EndpointId>()
+                    .with_context(|| format!("无效的目标设备公钥或Ticket '{raw}'"))?,
+            ),
+        };
+
+        let mut bootstrap_peers = vec![BootstrapPeerEntry {
+            alias: my_alias.clone(),
+            ticket: my_ticket.clone(),
+        }];
+        let mut seen_boot_ids: HashSet<EndpointId> = HashSet::from([self.endpoint.id()]);
+
+        for slot in self.slots.read().expect("rwlock poisoned").values() {
+            if bootstrap_peers.len() >= 4 || slot.network_id != nid {
+                continue;
+            }
+            let addr = slot.addr.read().expect("rwlock poisoned").clone();
+            if seen_boot_ids.insert(addr.id)
+                && !self.is_peer_revoked_in_network(addr.id, &nid)
+                && let Ok(t) = XlinkTicket::from_endpoint_addr(&addr).encode()
+            {
+                bootstrap_peers.push(BootstrapPeerEntry {
+                    alias: slot.alias.clone(),
+                    ticket: t,
+                });
+            }
+        }
+
+        for (pid, meta) in self.inbound_meta.read().expect("rwlock poisoned").iter() {
+            if bootstrap_peers.len() >= 4 || meta.network_id != nid {
+                continue;
+            }
+            if seen_boot_ids.insert(*pid)
+                && !self.is_peer_revoked_in_network(*pid, &nid)
+                && let Some(ref t) = meta.ticket
+            {
+                bootstrap_peers.push(BootstrapPeerEntry {
+                    alias: meta.node_name.clone(),
+                    ticket: t.clone(),
+                });
+            }
+        }
+
+        let mut guard = self.ledgers.write().expect("rwlock poisoned");
+        let store = guard
+            .get_mut(&nid)
+            .ok_or_else(|| anyhow!("网络组 [{nid}] 签名账本尚未初始化"))?;
+        let join_grant = store.issue_join_grant(
+            &self.node_secret_key,
+            bound_peer_id,
+            assigned_alias,
+            ttl_secs,
+        )?;
+        store.save_to_dir(&self.state_dir)?;
+
+        let genesis = store.genesis.clone();
+        let gov_ops = store.ops.values().cloned().collect();
+
+        OverlayLedgerInviteTicket {
+            network_id: nid,
+            network_name: net.name.clone(),
+            ula_subnet: net.ula_subnet.clone(),
+            token,
+            bootstrap_alias: my_alias,
+            bootstrap_ticket: my_ticket,
+            bootstrap_peers,
+            genesis,
+            gov_ops,
+            join_grant,
+        }
+        .encode()
+    }
+
+    ///任免联合群主、管理员或普通成员角色，签发CRDT操作并立即向全组广播
+    pub fn set_group_member_role(
+        self: &Arc<Self>,
+        network_id: &str,
+        target_peer: &str,
+        alias_override: Option<String>,
+        role: GroupRole,
+    ) -> Result<FoldedGovernanceState> {
+        let nid = normalize_network_id(network_id);
+        let (target_id, resolved_alias, ticket_hint) =
+            self.resolve_governance_target_peer(&nid, target_peer)?;
+        let final_alias = alias_override
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(resolved_alias);
+
+        let after = {
+            let mut guard = self.ledgers.write().expect("rwlock poisoned");
+            let store = guard
+                .get_mut(&nid)
+                .ok_or_else(|| anyhow!("网络组 [{nid}] 未启用群主签名账本治理模式"))?;
+            let (_, state) = store.append_signed_action(
+                &self.node_secret_key,
+                GovAction::SetMemberRole {
+                    target: target_id,
+                    alias: final_alias.clone(),
+                    role,
+                    ticket_hint,
+                },
+            )?;
+            store.save_to_dir(&self.state_dir)?;
+            state
+        };
+
+        self.refresh_ula_plan();
+        let payload = self.build_local_mesh_payload(&nid);
+        self.fanout_mesh_update_to_group(&nid, None, payload);
+        self.events.push(
+            "info",
+            "ledger",
+            format!(
+                "已在组 [{}] 将节点 {} ({}) 角色设为 {}",
+                nid,
+                final_alias,
+                target_id.fmt_short(),
+                role.as_str()
+            ),
+        );
+        Ok(after)
+    }
+
+    ///从签名账本托管组中移出并吊销成员:签发RevokeMember、广播全组并毫秒级断开该节点所有QUIC连接
+    pub fn kick_group_member(
+        self: &Arc<Self>,
+        network_id: &str,
+        target_peer: &str,
+        reason: Option<String>,
+    ) -> Result<EndpointId> {
+        let nid = normalize_network_id(network_id);
+        let (target_id, resolved_alias, _) =
+            self.resolve_governance_target_peer(&nid, target_peer)?;
+
+        {
+            let mut guard = self.ledgers.write().expect("rwlock poisoned");
+            let store = guard
+                .get_mut(&nid)
+                .ok_or_else(|| anyhow!("网络组 [{nid}] 未启用群主签名账本治理模式"))?;
+            let _ = store.append_signed_action(
+                &self.node_secret_key,
+                GovAction::RevokeMember {
+                    target: target_id,
+                    reason: reason.clone(),
+                },
+            )?;
+            store.save_to_dir(&self.state_dir)?;
+        }
+
+        let payload = self.build_local_mesh_payload(&nid);
+        self.fanout_mesh_update_to_group(&nid, Some(target_id), payload);
+        self.evict_revoked_peers(&nid, &[target_id]);
+        self.events.push(
+            "info",
+            "ledger",
+            format!(
+                "已从组 [{}] 移出并吊销节点 {} ({})",
+                nid,
+                resolved_alias,
+                target_id.fmt_short()
+            ),
+        );
+        Ok(target_id)
+    }
+
+    ///作废一张已签发的入组邀请通行证并立即同步全组
+    pub fn revoke_group_grant(self: &Arc<Self>, network_id: &str, grant_id: &str) -> Result<()> {
+        let nid = normalize_network_id(network_id);
+        let clean_gid = grant_id.trim();
+        if clean_gid.is_empty() {
+            bail!("邀请码标识不能为空");
+        }
+        {
+            let mut guard = self.ledgers.write().expect("rwlock poisoned");
+            let store = guard
+                .get_mut(&nid)
+                .ok_or_else(|| anyhow!("网络组 [{nid}] 未启用群主签名账本治理模式"))?;
+            let _ = store.append_signed_action(
+                &self.node_secret_key,
+                GovAction::RevokeGrant {
+                    grant_id: clean_gid.to_string(),
+                },
+            )?;
+            store.save_to_dir(&self.state_dir)?;
+        }
+        let payload = self.build_local_mesh_payload(&nid);
+        self.fanout_mesh_update_to_group(&nid, None, payload);
+        self.events.push(
+            "info",
+            "ledger",
+            format!("已在组 [{nid}] 作废入组邀请码 {clean_gid}"),
+        );
+        Ok(())
+    }
+
+    ///将既有PSK对等网络组原地升级为零服务器群主签名账本托管(自动吸纳当前全部已连接与已配置成员)
+    pub fn upgrade_group_to_ledger(
+        self: &Arc<Self>,
+        network_id: &str,
+        net_name: &str,
+        ula_subnet: Option<String>,
+    ) -> Result<String> {
+        let nid = normalize_network_id(network_id);
+        let my_alias = self.node_name.read().expect("rwlock poisoned").clone();
+        let my_ticket = self.ticket.encode().ok();
+
+        let mut initial_members: Vec<(EndpointId, String, Option<String>)> = Vec::new();
+        let mut seen: HashSet<EndpointId> = HashSet::from([self.endpoint.id()]);
+
+        for slot in self.slots.read().expect("rwlock poisoned").values() {
+            if slot.network_id == nid {
+                let addr = slot.addr.read().expect("rwlock poisoned").clone();
+                if seen.insert(addr.id) {
+                    let t = XlinkTicket::from_endpoint_addr(&addr).encode().ok();
+                    initial_members.push((addr.id, slot.alias.clone(), t));
+                }
+            }
+        }
+        for (pid, meta) in self.inbound_meta.read().expect("rwlock poisoned").iter() {
+            if meta.network_id == nid && seen.insert(*pid) {
+                initial_members.push((*pid, meta.node_name.clone(), meta.ticket.clone()));
+            }
+        }
+        for ((dnid, pid), d) in self
+            .discovered_members
+            .read()
+            .expect("rwlock poisoned")
+            .iter()
+        {
+            if dnid == &nid && seen.insert(*pid) {
+                initial_members.push((*pid, d.alias.clone(), d.ticket.clone()));
+            }
+        }
+
+        let store = GroupLedgerStore::create_new(
+            &nid,
+            net_name,
+            ula_subnet,
+            &my_alias,
+            my_ticket,
+            &self.node_secret_key,
+            &initial_members,
+        )?;
+        let g_hash = store.genesis.genesis_hash();
+        store.save_to_dir(&self.state_dir)?;
+        self.ledgers
+            .write()
+            .expect("rwlock poisoned")
+            .insert(nid.clone(), store);
+        self.events.push(
+            "info",
+            "ledger",
+            format!(
+                "网络组 [{nid}] 已升级为群主签名账本托管，初始纳入 {} 个成员节点",
+                1 + initial_members.len()
+            ),
+        );
+        Ok(g_hash)
+    }
+
     pub async fn collect_status(
         &self,
         socks5_listen: Option<SocketAddr>,
@@ -2546,6 +3998,9 @@ impl PeerPool {
 
         for slot in slots {
             let addr = slot.addr.read().expect("rwlock poisoned").clone();
+            if self.is_peer_revoked_in_network(addr.id, &slot.network_id) {
+                continue;
+            }
             seen_ids.push(addr.id);
             let slot_cand = slot
                 .mux_lock
@@ -2596,6 +4051,7 @@ impl PeerPool {
                     peer_id: telem.peer_id.clone(),
                     network_id: slot.network_id.clone(),
                     role: "configured".to_string(),
+                    member_role: None,
                     via_peer: None,
                     ticket,
                     domain,
@@ -2635,8 +4091,12 @@ impl PeerPool {
                 let net_id = meta
                     .map(|m| m.network_id.clone())
                     .unwrap_or_else(|| DEFAULT_NETWORK_ID.to_string());
+                if self.is_peer_revoked_in_network(id, &net_id) {
+                    continue;
+                }
                 let telem = mux.collect_telemetry(&display_alias).await;
                 let clean_slug = display_alias.to_ascii_lowercase();
+                let ula_entry = ula_plan.by_alias.get(&clean_slug);
 
                 members_by_net
                     .entry(net_id.clone())
@@ -2646,11 +4106,12 @@ impl PeerPool {
                         peer_id: telem.peer_id.clone(),
                         network_id: net_id.clone(),
                         role: "inbound".to_string(),
+                        member_role: None,
                         via_peer: None,
                         ticket: meta.and_then(|m| m.ticket.clone()),
                         domain: format!("{clean_slug}{VIRTUAL_DOMAIN_SUFFIX}"),
                         network_domain: format!("{clean_slug}.{net_id}{VIRTUAL_DOMAIN_SUFFIX}"),
-                        ula_ipv6: None,
+                        ula_ipv6: ula_entry.map(|u| u.ula_ip.to_string()),
                         connected: telem.connected,
                         path_kind: telem.path_kind.clone(),
                         selected_addr: telem.selected_addr.clone(),
@@ -2682,7 +4143,13 @@ impl PeerPool {
             if seen_id_strings.contains(&d.peer_id) {
                 continue;
             }
+            if let Ok(pid) = d.peer_id.parse::<EndpointId>()
+                && self.is_peer_revoked_in_network(pid, &d.network_id)
+            {
+                continue;
+            }
             let slug = d.alias.to_ascii_lowercase();
+            let ula_entry = ula_plan.by_alias.get(&slug);
             members_by_net
                 .entry(d.network_id.clone())
                 .or_default()
@@ -2691,11 +4158,12 @@ impl PeerPool {
                     peer_id: d.peer_id,
                     network_id: d.network_id.clone(),
                     role: "discovered".to_string(),
+                    member_role: None,
                     via_peer: Some(d.via_alias),
                     ticket: d.ticket,
                     domain: format!("{slug}{VIRTUAL_DOMAIN_SUFFIX}"),
                     network_domain: format!("{slug}.{}{VIRTUAL_DOMAIN_SUFFIX}", d.network_id),
-                    ula_ipv6: None,
+                    ula_ipv6: ula_entry.map(|u| u.ula_ip.to_string()),
                     connected: false,
                     path_kind: "DISCOVERED".to_string(),
                     selected_addr: None,
@@ -2707,6 +4175,9 @@ impl PeerPool {
                     route_count: 0,
                 });
         }
+
+        let ledgers_snapshot = self.ledgers.read().expect("rwlock poisoned").clone();
+        let now_unix = current_unix_secs();
 
         let mut overlay_networks = Vec::new();
         for (nid, ncfg) in &networks {
@@ -2721,7 +4192,99 @@ impl PeerPool {
             let dns_zone = slice
                 .map(|s| format!("*.{}", s.dns_zone))
                 .unwrap_or_else(|| "*.xlink".to_string());
-            let auth_mode = if ncfg.token.as_ref().is_some_and(|t| !t.trim().is_empty()) {
+
+            let mut members = members_by_net.remove(nid).unwrap_or_default();
+            let mut genesis_hash = ncfg.genesis_hash.clone();
+            let mut local_role = None;
+            let mut can_invite = true;
+            let mut can_manage_roles = false;
+            let mut can_kick = false;
+            let mut ledger_seq = 0u64;
+            let mut ledger_ops = 0usize;
+            let mut owner_count = 0usize;
+            let mut revoked_count = 0usize;
+            let mut issued_grants = Vec::new();
+
+            let auth_mode = if ncfg.governance == NetworkGovernanceMode::Ledger {
+                if let Some(store) = ledgers_snapshot.get(nid)
+                    && let Ok(st) = store.fold_state()
+                {
+                    genesis_hash = Some(st.genesis_hash.clone());
+                    let my_role = st.role_of(self.endpoint.id());
+                    local_role = my_role.map(|r| r.as_str().to_string()).or_else(|| {
+                        store
+                            .vouchers
+                            .contains_key(&self.endpoint.id().to_string())
+                            .then(|| "member".to_string())
+                    });
+                    can_invite = my_role.is_some_and(GroupRole::can_invite);
+                    can_manage_roles = my_role.is_some_and(GroupRole::can_manage_roles);
+                    can_kick = my_role.is_some_and(GroupRole::can_kick);
+                    ledger_seq = st.max_lamport_seq;
+                    ledger_ops = st.applied_op_count;
+                    owner_count = st.owner_count();
+                    revoked_count = st.revoked_members.len();
+                    issued_grants = store.issued_grant_briefs(&st, now_unix);
+
+                    //补齐账本中存在但当前离线且未在本地静态peers中的正式成员，支持离线任免与故障设备吊销
+                    for (pid, entry) in &st.active_members {
+                        if *pid == self.endpoint.id() {
+                            continue;
+                        }
+                        let pid_str = pid.to_string();
+                        if !members.iter().any(|m| m.peer_id == pid_str) {
+                            let slug = entry.alias.to_ascii_lowercase();
+                            let ula_entry = ula_plan.by_alias.get(&slug);
+                            members.push(OverlayMemberReport {
+                                alias: entry.alias.clone(),
+                                peer_id: pid_str,
+                                network_id: nid.clone(),
+                                role: "discovered".to_string(),
+                                member_role: Some(entry.role.as_str().to_string()),
+                                via_peer: None,
+                                ticket: entry.ticket_hint.clone(),
+                                domain: format!("{slug}{VIRTUAL_DOMAIN_SUFFIX}"),
+                                network_domain: format!("{slug}.{nid}{VIRTUAL_DOMAIN_SUFFIX}"),
+                                ula_ipv6: ula_entry.map(|u| u.ula_ip.to_string()),
+                                connected: false,
+                                path_kind: "IDLE".to_string(),
+                                selected_addr: None,
+                                rtt_ms: None,
+                                max_datagram_mtu: None,
+                                tx_mbps: 0.0,
+                                rx_mbps: 0.0,
+                                forward_count: 0,
+                                route_count: 0,
+                            });
+                        }
+                    }
+
+                    members.retain(|m| {
+                        m.peer_id
+                            .parse::<EndpointId>()
+                            .ok()
+                            .is_none_or(|pid| !st.revoked_members.contains_key(&pid))
+                    });
+                    for m in &mut members {
+                        if m.member_role.is_none()
+                            && let Ok(pid) = m.peer_id.parse::<EndpointId>()
+                        {
+                            m.member_role = st
+                                .role_of(pid)
+                                .map(|r| r.as_str().to_string())
+                                .or_else(|| {
+                                    store
+                                        .vouchers
+                                        .contains_key(&m.peer_id)
+                                        .then(|| "member".to_string())
+                                });
+                        }
+                    }
+                } else {
+                    can_invite = false;
+                }
+                "ledger".to_string()
+            } else if ncfg.token.as_ref().is_some_and(|t| !t.trim().is_empty()) {
                 "group_psk".to_string()
             } else if has_global_psk {
                 "global_psk".to_string()
@@ -2729,7 +4292,6 @@ impl PeerPool {
                 "locked".to_string()
             };
 
-            let mut members = members_by_net.remove(nid).unwrap_or_default();
             members.sort_by(|a, b| a.alias.cmp(&b.alias));
             let online_peers = members.iter().filter(|m| m.connected).count();
             let configured_peers = members.iter().filter(|m| m.role == "configured").count();
@@ -2744,6 +4306,17 @@ impl PeerPool {
                 local_ula,
                 dns_zone,
                 auth_mode,
+                governance: ncfg.governance,
+                genesis_hash,
+                local_role,
+                can_invite,
+                can_manage_roles,
+                can_kick,
+                ledger_seq,
+                ledger_ops,
+                owner_count,
+                revoked_count,
+                issued_grants,
                 total_members,
                 online_peers,
                 configured_peers,
@@ -2833,20 +4406,22 @@ impl PeerPool {
                     match accepting.await {
                         Ok(conn) => {
                             let remote_id = conn.remote_id();
-                            if !pool_clone.current_acl().is_peer_allowed(&remote_id) {
+                            if !pool_clone.current_acl().is_peer_allowed(&remote_id)
+                                || pool_clone.is_peer_revoked_anywhere(remote_id)
+                            {
                                 warn!(
                                     remote = %remote_id,
-                                    "Closing connection from non-whitelisted peer"
+                                    "Closing connection from non-whitelisted or revoked peer"
                                 );
                                 pool_clone.events.push(
                                     "warn",
                                     "auth",
                                     format!(
-                                        "拦截未在 allow_peers 白名单中的入站节点 {}",
+                                        "拦截未授权或已被吊销的入站节点 {}",
                                         remote_id.fmt_short()
                                     ),
                                 );
-                                conn.close(403u32.into(), b"peer not allowed");
+                                conn.close(403u32.into(), b"peer not allowed or revoked");
                                 return;
                             }
                             info!(

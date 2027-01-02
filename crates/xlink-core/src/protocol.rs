@@ -223,7 +223,7 @@ pub struct MeshMemberBrief {
     pub connected: bool,
 }
 
-///连接建立后在同组对等节点间双向交换的Overlay拓扑声明载荷
+///连接建立后在同组对等节点间双向交换的Overlay拓扑与签名治理账本声明载荷
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MeshSyncPayload {
     pub node_id: String,
@@ -234,6 +234,14 @@ pub struct MeshSyncPayload {
     pub ticket: Option<String>,
     #[serde(default)]
     pub members: Vec<MeshMemberBrief>,
+    #[serde(default)]
+    pub genesis: Option<crate::ledger::GroupGenesis>,
+    #[serde(default)]
+    pub gov_ops: Vec<crate::ledger::SignedGovOp>,
+    #[serde(default)]
+    pub join_voucher: Option<crate::ledger::SignedJoinGrant>,
+    #[serde(default)]
+    pub known_vouchers: Vec<(String, crate::ledger::SignedJoinGrant)>,
 }
 
 ///双向自适应NAT穿透协商报文(通过已鉴权的QUIC控制流双向交换)
