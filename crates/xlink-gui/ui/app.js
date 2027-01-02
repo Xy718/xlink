@@ -29,7 +29,7 @@
 
   //全局前端状态快照
   const appState = {
-    version: "0.1.17",
+    version: "0.1.18",
     mode: "stopped",
     daemonPid: null,
     configPath: "",
@@ -1949,7 +1949,7 @@
       error: "",
     };
 
-    const curVer = normalizeVer(u.current_version || appState.version || "0.1.17");
+    const curVer = normalizeVer(u.current_version || appState.version || "0.1.18");
     const curSem = parseSemver(curVer);
     const repo = u.repo || appState.config?.update?.repo || "Xy718/xlink";
     const repoTextEl = $("upd-repo-text");
@@ -2356,7 +2356,7 @@
           } else if (st.has_update && st.latest_version) {
             showToast(`检查完成，发现新版本v${normalizeVer(st.latest_version)}`);
           } else {
-            const cur = normalizeVer(st.current_version || appState.version || "0.1.17");
+            const cur = normalizeVer(st.current_version || appState.version || "0.1.18");
             showToast(`检查完成，当前v${cur}已是最新正式版`);
           }
         }

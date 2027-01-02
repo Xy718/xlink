@@ -2936,15 +2936,108 @@ fn locate_flat_binaries_dir(extract_dir: &Path, required_bin: &str) -> Option<Pa
     None
 }
 
+///剥离Windows std::fs::canonicalize产生的\\?\扩展设备路径前缀，避免Win32 Shell与进度提示出现非法前缀
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn strip_windows_verbatim_prefix(raw: &str) -> String {
+    if raw.len() >= 8 && raw[..8].eq_ignore_ascii_case(r"\\?\UNC\") {
+        format!(r"\\{}", &raw[8..])
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw.to_string()
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn ps_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+///生成零cmd转义、零黑框且精确等待旧进程释放端口的Windows PowerShell重启脚本
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn build_windows_restart_powershell_script(
+    old_pid: u32,
+    install_dir_str: &str,
+    target_exe_str: &str,
+    gui_exe_str: &str,
+    args: &[String],
+    has_elevated_task: bool,
+    is_daemon_proc: bool,
+) -> String {
+    let clean_dir = strip_windows_verbatim_prefix(install_dir_str);
+    let clean_target = strip_windows_verbatim_prefix(target_exe_str);
+    let clean_gui = strip_windows_verbatim_prefix(gui_exe_str);
+
+    let q_dir = ps_single_quote(&clean_dir);
+    let q_target = ps_single_quote(&clean_target);
+    let q_gui = ps_single_quote(&clean_gui);
+
+    let args_clause = if args.is_empty() {
+        String::new()
+    } else {
+        let joined = args
+            .iter()
+            .map(|a| ps_single_quote(a))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(" -ArgumentList @({joined})")
+    };
+
+    let mut lines = vec![
+        "$ErrorActionPreference = 'SilentlyContinue'".to_string(),
+        format!("$dir = {q_dir}"),
+        format!("$target = {q_target}"),
+        format!("$gui = {q_gui}"),
+        format!("Wait-Process -Id {old_pid} -Timeout 8 -ErrorAction SilentlyContinue"),
+        "Start-Sleep -Milliseconds 180".to_string(),
+        "Get-ChildItem -LiteralPath $dir -Filter '*.old*' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue".to_string(),
+    ];
+
+    if has_elevated_task {
+        if is_daemon_proc {
+            lines.push(format!(
+                "Get-Process -Name 'xlink-gui' -ErrorAction SilentlyContinue | Where-Object {{ $_.Id -ne {old_pid} }} | Stop-Process -Force -ErrorAction SilentlyContinue"
+            ));
+            lines.push("& schtasks.exe /End /TN 'XlinkDaemon' | Out-Null".to_string());
+            lines.push("& schtasks.exe /Run /TN 'XlinkDaemon' | Out-Null".to_string());
+            lines.push("Start-Sleep -Milliseconds 350".to_string());
+            lines.push("Start-Process -FilePath $gui -WorkingDirectory $dir".to_string());
+        } else {
+            lines.push("& schtasks.exe /End /TN 'XlinkDaemon' | Out-Null".to_string());
+            lines.push("& schtasks.exe /Run /TN 'XlinkDaemon' | Out-Null".to_string());
+            lines.push("Start-Sleep -Milliseconds 350".to_string());
+            lines.push(format!(
+                "Start-Process -FilePath $target -WorkingDirectory $dir{args_clause}"
+            ));
+        }
+    } else {
+        lines.push(format!(
+            "Start-Process -FilePath $target -WorkingDirectory $dir{args_clause}"
+        ));
+    }
+
+    lines.join("; ")
+}
+
+///将PowerShell脚本编码为-EncodedCommand所需的UTF-16LE Base64字符串，彻底消除命令行引号与中文编码问题
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn encode_powershell_utf16le_base64(script: &str) -> String {
+    let mut utf16le = Vec::with_capacity(script.len() * 2);
+    for unit in script.encode_utf16() {
+        utf16le.extend_from_slice(&unit.to_le_bytes());
+    }
+    data_encoding::BASE64.encode(&utf16le)
+}
+
 #[cfg(not(target_os = "macos"))]
 fn resolve_binary_install_dir(override_path: Option<&Path>) -> PathBuf {
     if let Some(p) = override_path {
-        return p.to_path_buf();
+        return PathBuf::from(strip_windows_verbatim_prefix(&p.to_string_lossy()));
     }
     if let Ok(exe) = std::env::current_exe() {
         let resolved = fs::canonicalize(&exe).unwrap_or(exe);
         if let Some(dir) = resolved.parent() {
-            return dir.to_path_buf();
+            return PathBuf::from(strip_windows_verbatim_prefix(&dir.to_string_lossy()));
         }
     }
     PathBuf::from(".")
@@ -3011,61 +3104,78 @@ fn spawn_windows_restart_sequence(
 ) {
     use std::os::windows::process::CommandExt;
 
-    let current_exe = std::env::current_exe().unwrap_or_else(|_| install_dir.join("xlink-gui.exe"));
+    let clean_install_dir = PathBuf::from(strip_windows_verbatim_prefix(
+        &install_dir.to_string_lossy(),
+    ));
+    let current_exe =
+        std::env::current_exe().unwrap_or_else(|_| clean_install_dir.join("xlink-gui.exe"));
     let exe_name = current_exe
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "xlink-gui.exe".to_string());
-    let target_exe = install_dir.join(&exe_name);
-    let gui_exe = install_dir.join("xlink-gui.exe");
+    let target_exe = clean_install_dir.join(&exe_name);
+    let gui_exe = clean_install_dir.join("xlink-gui.exe");
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let is_daemon_proc = args.iter().any(|a| a == "--daemon") || exe_name.eq_ignore_ascii_case("xlink.exe");
+    let is_daemon_proc =
+        args.iter().any(|a| a == "--daemon") || exe_name.eq_ignore_ascii_case("xlink.exe");
     let has_elevated_task = std::process::Command::new("schtasks.exe")
         .args(["/Query", "/TN", "XlinkDaemon"])
         .creation_flags(0x0800_0000)
         .output()
         .is_ok_and(|o| o.status.success());
+    let old_pid = std::process::id();
+
+    let ps_script = build_windows_restart_powershell_script(
+        old_pid,
+        &clean_install_dir.to_string_lossy(),
+        &target_exe.to_string_lossy(),
+        &gui_exe.to_string_lossy(),
+        &args,
+        has_elevated_task,
+        is_daemon_proc,
+    );
+    let encoded_cmd = encode_powershell_utf16le_base64(&ps_script);
+
+    let ps_bin = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .map(|root| root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe"))
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from("powershell.exe"));
 
     std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(350));
+        std::thread::sleep(Duration::from_millis(300));
         if let Some(h) = shutdown_hook {
             h();
         }
-        let quoted_args = args
-            .iter()
-            .map(|a| format!("\"{}\"", a.replace('"', "\\\"")))
-            .collect::<Vec<_>>()
-            .join(" ");
-
-        let cmd_line = if has_elevated_task {
-            //若已注册单次UAC计划任务XlinkDaemon，更新后直接通过计划任务零UAC重拉起特权后台，并重开前端面板
-            if is_daemon_proc {
-                format!(
-                    "ping 127.0.0.1 -n 2 > nul & schtasks.exe /Run /TN \"XlinkDaemon\" > nul 2>&1 & taskkill /F /IM xlink-gui.exe /FI \"WINDOWTITLE eq Xlink*\" > nul 2>&1 & start \"\" \"{}\"",
-                    gui_exe.display()
-                )
-            } else {
-                format!(
-                    "ping 127.0.0.1 -n 2 > nul & schtasks.exe /End /TN \"XlinkDaemon\" > nul 2>&1 & schtasks.exe /Run /TN \"XlinkDaemon\" > nul 2>&1 & start \"\" \"{}\" {}",
-                    target_exe.display(),
-                    quoted_args
-                )
-            }
-        } else {
-            format!(
-                "ping 127.0.0.1 -n 2 > nul & start \"\" \"{}\" {}",
-                target_exe.display(),
-                quoted_args
-            )
-        };
-
-        let _ = std::process::Command::new("cmd.exe")
-            .args(["/C", &cmd_line])
+        let spawned = std::process::Command::new(&ps_bin)
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-WindowStyle",
+                "Hidden",
+                "-EncodedCommand",
+                &encoded_cmd,
+            ])
             .creation_flags(0x0800_0000)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn();
+
+        if spawned.is_err() {
+            //精简系统缺失PowerShell时，直接通过Win32 CreateProcessW原生重拉起目标程序(零cmd.exe与start转义)
+            let _ = std::process::Command::new(&target_exe)
+                .args(&args)
+                .current_dir(&clean_install_dir)
+                .creation_flags(0x0000_0008)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+        }
+
         std::thread::sleep(Duration::from_millis(120));
         std::process::exit(0);
     });
@@ -3726,5 +3836,60 @@ mod tests {
         let snap = upd.snapshot().await;
         assert!(!snap.gh_installed, "updater must not probe or expose GitHub CLI");
         assert_ne!(snap.auth_source, "gh_cli");
+    }
+
+    #[test]
+    fn windows_verbatim_prefix_strip_and_powershell_restart_encoding_eliminate_cmd_backslash_bug() {
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\C:\Users\Alice\AppData\Local\Xlink"),
+            r"C:\Users\Alice\AppData\Local\Xlink"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\UNC\fileserver\share\Xlink"),
+            r"\\fileserver\share\Xlink"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"C:\Users\Alice\AppData\Local\Xlink"),
+            r"C:\Users\Alice\AppData\Local\Xlink"
+        );
+
+        let script = build_windows_restart_powershell_script(
+            4242,
+            r"\\?\C:\Users\测试 & O'Neil\AppData\Local\Xlink",
+            r"\\?\C:\Users\测试 & O'Neil\AppData\Local\Xlink\xlink-gui.exe",
+            r"\\?\C:\Users\测试 & O'Neil\AppData\Local\Xlink\xlink-gui.exe",
+            &["--config".to_string(), r"C:\Users\测试 & O'Neil\.xlink\xlink.toml".to_string()],
+            false,
+            false,
+        );
+        assert!(!script.contains(r"\\?\"), "restart script must strip \\\\?\\ verbatim prefix");
+        assert!(!script.contains("start \"\""), "restart script must never invoke cmd start \"\"");
+        assert!(script.contains("Wait-Process -Id 4242"));
+        assert!(script.contains(r"'C:\Users\测试 & O''Neil\AppData\Local\Xlink\xlink-gui.exe'"));
+        assert!(script.contains("Start-Process -FilePath $target -WorkingDirectory $dir -ArgumentList @('--config', 'C:\\Users\\测试 & O''Neil\\.xlink\\xlink.toml')"));
+
+        let b64 = encode_powershell_utf16le_base64(&script);
+        let decoded_bytes = data_encoding::BASE64.decode(b64.as_bytes()).unwrap();
+        assert_eq!(decoded_bytes.len() % 2, 0);
+        let u16_units: Vec<u16> = decoded_bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let roundtrip = String::from_utf16(&u16_units).unwrap();
+        assert_eq!(roundtrip, script);
+
+        //验证特权计划任务模式下先等待旧进程并执行/End再执行/Run，避免IgnoreNew丢弃启动请求
+        let daemon_script = build_windows_restart_powershell_script(
+            9001,
+            r"C:\Users\demo\AppData\Local\Xlink",
+            r"C:\Users\demo\AppData\Local\Xlink\xlink-gui.exe",
+            r"C:\Users\demo\AppData\Local\Xlink\xlink-gui.exe",
+            &["--daemon".to_string()],
+            true,
+            true,
+        );
+        let end_pos = daemon_script.find("/End /TN 'XlinkDaemon'").unwrap();
+        let run_pos = daemon_script.find("/Run /TN 'XlinkDaemon'").unwrap();
+        assert!(end_pos < run_pos);
     }
 }

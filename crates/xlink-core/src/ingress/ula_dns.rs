@@ -532,15 +532,31 @@ pub async fn spawn_ula_dns_server(
     listen_addr: SocketAddr,
     plan: Arc<UlaPlan>,
 ) -> Result<(SocketAddr, Vec<JoinHandle<()>>)> {
-    let udp = Arc::new(
-        UdpSocket::bind(listen_addr)
+    let max_tries = if listen_addr.port() == 0 { 16 } else { 1 };
+    let mut last_tcp_err = None;
+    let mut bound_pair = None;
+    for _ in 0..max_tries {
+        let udp = UdpSocket::bind(listen_addr)
             .await
-            .with_context(|| format!("绑定本地.xlink UDP DNS端口 {listen_addr} 失败"))?,
-    );
-    let actual_addr = udp.local_addr()?;
-    let tcp = TcpListener::bind(actual_addr)
-        .await
-        .with_context(|| format!("绑定本地.xlink TCP DNS端口 {actual_addr} 失败"))?;
+            .with_context(|| format!("绑定本地.xlink UDP DNS端口 {listen_addr} 失败"))?;
+        let actual_addr = udp.local_addr()?;
+        match TcpListener::bind(actual_addr).await {
+            Ok(tcp) => {
+                bound_pair = Some((Arc::new(udp), actual_addr, tcp));
+                break;
+            }
+            Err(e) => {
+                last_tcp_err = Some((actual_addr, e));
+            }
+        }
+    }
+    let (udp, actual_addr, tcp) = match bound_pair {
+        Some(t) => t,
+        None => {
+            let (addr, err) = last_tcp_err.unwrap();
+            return Err(err).with_context(|| format!("绑定本地.xlink TCP DNS端口 {addr} 失败"));
+        }
+    };
 
     info!(
         listen = %actual_addr,

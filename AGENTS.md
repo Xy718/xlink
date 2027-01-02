@@ -31,3 +31,10 @@
 3. **桌面端GUI真机视觉验收（`cua-driver`）**：
    - 启动或重开真实的`/Applications/Xlink.app`，调用`cua-driver`获取窗口可访问性树与真实窗口截图，并用`read_file`亲自查看截图：
    - 必须确认顶部胶囊显示`已接管后台服务`（配独立`PID ...`等宽芯片）或`内嵌引擎运行中`、无`#error-banner`报错横幅、拓扑SVG连线正常贴合锚点、所有卡片标题与地址端口无异常折行或裁切且零圆括号承载数据；如发现任何视觉或状态异常，当轮修复复验通过后方可交付。
+
+## 4. 本机双端打包与发版规范（严禁使用GitHub Actions）
+- **全面本机打包，禁用云端CI/CD流水线**：本项目后续所有版本均在本机macOS上直接完成macOS（`aarch64-apple-darwin`、`x86_64-apple-darwin`）与Windows（`x86_64-pc-windows-gnu` + `mingw-w64` + `makensis`）双端编译与安装包生成；严禁在仓库中新增或恢复`.github/workflows`任何GitHub Actions构建流水线。
+- **标准本机打包与GitHub Release发版步骤**：
+  1. 同步递增`Cargo.toml`、`crates/xlink-gui/tauri.conf.json`、`crates/xlink-gui/ui/index.html`、`crates/xlink-gui/ui/app.js`中的版本号；
+  2. 执行`bash scripts/package-local.sh`：自动完成全仓隐私脱敏扫描、前端四合一UI门禁、Rust全工作区测试，并在`dist/`目录直出`Xlink_<ver>_aarch64.dmg`、`xlink-macos-arm64.tar.gz`、`Xlink_<ver>_x64.dmg`、`xlink-macos-x64.tar.gz`、`Xlink_<ver>_x64-setup.exe`、`xlink-windows-x64-portable.zip`（含`xlink-gui.exe`、`xlink.exe`、`wintun.dll`与`WebView2Loader.dll`以确保Windows在线热更新完整可用）以及经自检通过的`SHA256SUMS.txt`；
+  3. 提交代码、打标签`v<ver>`并推送至远端仓库后，直接通过`gh release create v<ver> dist/*`将本机产出的双端安装包与`SHA256SUMS.txt`上传发布至GitHub Releases。
